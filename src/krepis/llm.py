@@ -30,7 +30,10 @@ import time as _time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, List, Mapping, Optional, cast
+from typing import (
+    Callable, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence,
+    TypeVar, cast,
+)
 
 from krepis.anthropic_payload import (
     build_messages_payload,
@@ -62,6 +65,9 @@ from krepis.session_dlp import (
 
 from krepis.llm_trace import (
     TraceContext,
+    RenderedSource,
+    RenderedSources,
+    SourceBlock,
     bind_sources,
     build_trace_record,
     new_span_id,
@@ -74,6 +80,55 @@ from krepis.llm_trace import (
 logger = logging.getLogger(__name__)
 
 
+# PEP 544 protocols describe the SDK surface used here without importing either
+# optional provider at module load time. Compatible endpoints and injected clients
+# use the same surface; provider extensions remain opaque objects.
+class _Message(Protocol):
+    content: str | None
+
+
+class _Choice(Protocol):
+    message: _Message
+
+
+class _CreateEndpoint(Protocol):
+    def create(self, **kwargs: object) -> object: ...
+
+
+class _RawResponse(Protocol):
+    def parse(self) -> object: ...
+
+
+class _Completions(_CreateEndpoint, Protocol):
+    with_raw_response: _CreateEndpoint
+
+
+class _Chat(Protocol):
+    completions: _Completions
+
+
+class _Transport(Protocol):
+    messages: _CreateEndpoint
+    chat: _Chat
+
+
+class _ParsedModel(Protocol):
+    def model_dump(self) -> dict[str, object]: ...
+
+
+class _ModelSchema(Protocol):
+    def model_json_schema(self) -> dict[str, object]: ...
+
+    def model_validate(self, obj: object) -> _ParsedModel: ...
+
+
+_Parsed = _ParsedModel | dict[str, object]
+
+
+class _AnthropicMessage(Protocol):
+    content: list[object]
+
+
 def _utcnow() -> datetime:
     """The wall clock trace timestamps read. A seam for tests."""
     return datetime.now(timezone.utc)
@@ -81,7 +136,7 @@ def _utcnow() -> datetime:
 
 # Module-level, not per client: a consumer may build a client per request, and
 # the condition belongs to the process. Each result records it in `dlp_verdict`.
-_DLP_DISABLED_WARNED = False
+_DLP_DISABLED_WARNED: bool = False
 
 
 def _warn_dlp_disabled_once() -> None:
@@ -89,7 +144,8 @@ def _warn_dlp_disabled_once() -> None:
     global _DLP_DISABLED_WARNED
     if _DLP_DISABLED_WARNED:
         return
-    _DLP_DISABLED_WARNED = True
+    # This legacy name is mutable; callers reset it to re-enable the warning.
+    _DLP_DISABLED_WARNED = True  # pyright: ignore[reportConstantRedefinition]
     logger.warning(
         "dlp: DISABLED for this process — KREPIS_DLP_DISABLED is set. "
         "krepis.session_dlp is the only DLP control on paths that cannot "
@@ -174,7 +230,7 @@ def _check_fallback_transition(
         return detail
 
 
-def _resolve_group_served_model(resp: Any, *, spec: Any) -> str:
+def _resolve_group_served_model(resp: object, *, spec: ModelSpec) -> str:
     """Return the real model that served a call through a router, or raise.
 
     ``spec.model`` can be a group alias ("low", "med") or a deployment name
@@ -304,7 +360,7 @@ class NullChoicesError(Exception):
     """
 
 
-def _first_choice(resp: Any) -> Any:
+def _first_choice(resp: object) -> _Choice:
     """Return ``resp.choices[0]`` or raise :class:`NullChoicesError`."""
     choices = getattr(resp, "choices", None)
     if not choices:
@@ -314,10 +370,10 @@ def _first_choice(resp: Any) -> Any:
             f"id={getattr(resp, 'id', None)!r}, "
             f"model={getattr(resp, 'model', None)!r})"
         )
-    return choices[0]
+    return cast(_Choice, choices[0])
 
 
-def _empty_content_diagnostics(resp: Any, choice: Any) -> str:
+def _empty_content_diagnostics(resp: object, choice: object) -> str:
     """One line on why ``message.content`` came back empty.
 
     ``max_tokens`` bounds reasoning and content together, so a reasoning model
@@ -336,7 +392,10 @@ def _empty_content_diagnostics(resp: Any, choice: Any) -> str:
         )
         # A provider's non-standard fields, such as `reasoning_content`, live
         # in pydantic's extras and are missing from `vars()`.
-        attrs = dict(vars(msg)) if msg is not None and hasattr(msg, "__dict__") else {}
+        attrs = (
+            dict(cast(dict[str, object], vars(msg)))
+            if msg is not None and hasattr(msg, "__dict__") else {}
+        )
         attrs.update(getattr(msg, "model_extra", None) or {})
         fields = sorted(k for k, v in attrs.items() if v not in (None, "", [], {}))
         return (
@@ -360,7 +419,7 @@ def _empty_content_diagnostics(resp: Any, choice: Any) -> str:
         )
 
 
-def _choice_text(resp: Any, *, caller_raises_on_empty: bool = False) -> str:
+def _choice_text(resp: object, *, caller_raises_on_empty: bool = False) -> str:
     """First choice's message content, stripped. Raises on null choices.
 
     Empty content is logged with its diagnostics and returned as ``""``. The
@@ -387,13 +446,16 @@ def _choice_text(resp: Any, *, caller_raises_on_empty: bool = False) -> str:
     return text
 
 
-def _has_tool_calls(message: Any) -> bool:
+def _has_tool_calls(message: object) -> bool:
     """Whether ``message`` carries at least one structured tool call.
 
     Only a non-empty list or tuple counts.
     """
     tool_calls = getattr(message, "tool_calls", None)
-    return isinstance(tool_calls, (list, tuple)) and len(tool_calls) > 0
+    return (
+        isinstance(tool_calls, (list, tuple))
+        and len(cast(Sequence[object], tool_calls)) > 0
+    )
 
 
 class LLMError(RuntimeError):
@@ -423,7 +485,7 @@ def _budget_exhausted_error(
     spec: "ModelSpec",
     max_tokens: int,
     stop_signal: str,
-    reasoning_tokens: Any = None,
+    reasoning_tokens: object = None,
     usage: "Optional[LLMUsage]" = None,
 ) -> "BudgetExhaustedError":
     """Build the error, with one message for every transport."""
@@ -519,7 +581,7 @@ def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
 
 
 def _reject_budget_exhausted(
-    resp: Any,
+    resp: object,
     text: str,
     *,
     spec: "ModelSpec",
@@ -633,7 +695,7 @@ class _StreamTotalExceeded(Exception):
     """Internal signal: the stream ran past its total wall-clock budget."""
 
 
-def _close_stream(stream: Any) -> None:
+def _close_stream(stream: Iterable[object]) -> None:
     """Release an abandoned stream's connection.
 
     An error on closing is logged at DEBUG, so that it cannot replace the
@@ -649,7 +711,7 @@ def _close_stream(stream: Any) -> None:
 
 
 def _iter_with_idle_timeout(
-    stream: Any, *, idle_timeout: float, total_timeout: Optional[float] = None
+    stream: Iterable[object], *, idle_timeout: float, total_timeout: Optional[float] = None
 ) -> Iterator[object]:
     """Yield items from *stream*, bounding the silence between them.
 
@@ -662,7 +724,7 @@ def _iter_with_idle_timeout(
     then fails. Each wait is capped by the remaining total, because a stream
     that keeps producing chunks never goes idle.
     """
-    q: "queue.Queue" = queue.Queue()
+    q: queue.Queue[tuple[str, object]] = queue.Queue()
 
     def _pump() -> None:
         try:
@@ -696,7 +758,7 @@ def _iter_with_idle_timeout(
         if kind == _STREAM_ITEM:
             yield payload
         elif kind == _STREAM_ERROR:
-            raise payload
+            raise cast(BaseException, payload)
         else:
             return
 
@@ -705,7 +767,7 @@ def _iter_with_idle_timeout(
 class _StreamedChoice:
     """``ChatCompletion.choices[0]``-shaped view of an accumulated stream."""
 
-    message: Any
+    message: object
     finish_reason: Optional[str] = None
     index: int = 0
 
@@ -724,7 +786,7 @@ class _StreamedChatCompletion:
         text: str,
         finish_reason: Optional[str],
         model: Optional[str],
-        usage: Any,
+        usage: object,
         served_provider: Optional[str],
         chunks: int,
         response_id: Optional[str] = None,
@@ -754,11 +816,11 @@ class _StreamedAnthropicUsage:
     final event never arrived, which is not zero.
     """
 
-    def __init__(self, base: Any, *, output_tokens: Optional[int]) -> None:
+    def __init__(self, base: object, *, output_tokens: Optional[int]) -> None:
         self._base = base
         self.output_tokens = output_tokens
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         base = self.__dict__.get("_base")
         if base is None:
             raise AttributeError(name)
@@ -774,9 +836,9 @@ class _StreamedMessage:
     def __init__(
         self,
         *,
-        content: List[Any],
+        content: List[object],
         model: Optional[str],
-        usage: Any,
+        usage: object,
         stop_reason: Optional[str],
         chunks: int,
         message_id: Optional[str] = None,
@@ -790,7 +852,7 @@ class _StreamedMessage:
         self.krepis_stream_chunks = chunks
 
 
-def _reasoning_delta_len(delta: Any) -> int:
+def _reasoning_delta_len(delta: object) -> int:
     """Length of the reasoning text carried by one OpenAI-wire delta.
 
     Providers use ``reasoning_content`` or ``reasoning`` beside ``content``.
@@ -817,7 +879,7 @@ def _reasoning_clause(reasoning_chars: int) -> str:
 
 
 def _accumulate_openai_stream(
-    stream: Any,
+    stream: Iterable[object],
     *,
     idle_timeout: float,
     total_timeout: Optional[float] = None,
@@ -829,7 +891,7 @@ def _accumulate_openai_stream(
     model: Optional[str] = None
     served_provider: Optional[str] = None
     response_id: Optional[str] = None
-    usage_obj: Any = None
+    usage_obj: object = None
     chunks = 0
     # Counted, never joined into the answer: a structured parse must not see
     # reasoning text.
@@ -848,7 +910,7 @@ def _accumulate_openai_stream(
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
                 usage_obj = chunk_usage
-            for choice in getattr(chunk, "choices", None) or []:
+            for choice in cast(Iterable[object], getattr(chunk, "choices", None) or []):
                 delta = getattr(choice, "delta", None)
                 piece = getattr(delta, "content", None) if delta is not None else None
                 if piece:
@@ -968,7 +1030,7 @@ class _AnthropicEvents:
 
 
 def _accumulate_anthropic_stream(
-    stream: Any,
+    stream: Iterable[object],
     *,
     idle_timeout: float,
     total_timeout: Optional[float] = None,
@@ -1021,13 +1083,13 @@ def _accumulate_anthropic_stream(
             elapsed=elapsed,
         ) from None
 
-    content: List[Any] = []
+    content: List[object] = []
     for index in events.order:
         block = events.blocks[index]
         joined = "".join(cast(list[str], block["parts"]))
         if block["type"] == "tool_use":
             try:
-                tool_input = json.loads(joined) if joined.strip() else {}
+                tool_input: object = json.loads(joined) if joined.strip() else {}
             except json.JSONDecodeError as exc:
                 # ``None``, not ``{}``: the structured path treats a missing
                 # tool input as a failure and retries.
@@ -1063,12 +1125,12 @@ def _accumulate_anthropic_stream(
     )
 
 
-def _finish_reason_of(resp: Any) -> Optional[str]:
+def _finish_reason_of(resp: object) -> Optional[str]:
     """The provider's stop signal, on either wire, or ``None``."""
     stop_reason = getattr(resp, "stop_reason", None)
     if stop_reason:
         return str(stop_reason)
-    choices = getattr(resp, "choices", None) or []
+    choices = cast(Sequence[object], getattr(resp, "choices", None) or [])
     if not choices:
         return None
     reason = getattr(choices[0], "finish_reason", None)
@@ -1120,8 +1182,8 @@ class LLMResult:
     usage: LLMUsage
     # The exact request kwargs and the raw response. Not changed by the client
     # after the call.
-    raw_request: dict
-    raw_response: Any = None
+    raw_request: dict[str, object]
+    raw_response: object = None
     # The backend that served the request behind an aggregator, distinct from
     # ``provider``. ``None`` where the response does not name one.
     served_provider: Optional[str] = None
@@ -1182,9 +1244,9 @@ class LLMResult:
 class StructuredResult(LLMResult):
     """Outcome of :meth:`LLMClient.structured` — validated payload."""
 
-    data: dict = field(default_factory=dict)
+    data: dict[str, object] = field(default_factory=dict)
     # Pydantic instance when ``schema`` was a BaseModel subclass.
-    parsed: Any = None
+    parsed: object = None
     # The structured-output rung that produced this payload: "native",
     # "tool_emulation" or "prompt_only". Always set.
     structured_output_rung: str = ""
@@ -1223,101 +1285,144 @@ class GroundedResult(LLMResult):
 # ── Client ────────────────────────────────────────────────────────────────
 
 
-def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyright: ignore[reportExplicitAny]
-    """Wrap a public call: trace context, result facts, cost and trace records.
+_ResultMethod = TypeVar("_ResultMethod", bound=Callable[..., LLMResult])
 
-    Applied to the method and not at each ``return``, so that no return path can
-    miss it. Facts kept on the client during a call (``dropped_params``, the DLP
-    facts) are cleared afterwards, so they cannot appear on a later result.
 
-    The trace context is created before the call, because a router-edge request
-    carries its ids. ``sources`` are rendered here, so that their offsets are
-    into the user content that is sent. A call that raises is traced too.
-    """
+class _CallState(Protocol):
+    """Client state shared with the result decorator (PEP 544)."""
 
-    @functools.wraps(method)
-    def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
-        # A per-call level must not affect the next call: use a copy that shares
-        # the root client's transport.
-        requested_thinking = kwargs.get("thinking")
-        if requested_thinking is not None:
-            owner = self._transport_owner or self
-            self = copy(self)
-            self._transport_owner = owner
-            self.thinking_level = requested_thinking
-        self.dropped_params = []
-        self._dlp_facts = {}
-        # Before the method builds a payload, which carries these ids.
-        self._trace_ctx = self._new_trace_context()
-        rendered_sources: tuple = ()
-        if kwargs.get("sources") is not None and "user_content" in kwargs:
-            kwargs["user_content"], rendered_sources = bind_sources(
-                kwargs["user_content"], kwargs["sources"]
-            )
-            kwargs["sources"] = None
-        self._trace_last_request = None
-        started_at = _utcnow()
-        t0 = _time.perf_counter()
-        error: Optional[BaseException] = None
-        try:
+    _transport_owner: LLMClient | None
+    thinking_level: str
+    dropped_params: list[str]
+    _dlp_facts: dict[str, object]
+    _trace_ctx: tuple[TraceContext, str] | None
+    _trace_last_request: dict[str, object] | None
+    _thinking_params: dict[str, object]
+
+    def _new_trace_context(self) -> tuple[TraceContext, str]: ...
+
+    def _select_thinking(self, level: Optional[str]) -> tuple[str, dict[str, object]]: ...
+
+    def _emit_cost_record(self, result: LLMResult) -> None: ...
+
+    def _emit_failed_call_trace(
+        self, error: BaseException, *, trace_ctx: tuple[TraceContext, str],
+        started_at: datetime, duration_ms: float, dlp_facts: dict[str, object],
+        dropped: list[str], last_request: dict[str, object] | None,
+        kwargs: dict[str, object], sources: tuple[RenderedSource, ...],
+    ) -> None: ...
+
+    def _emit_trace_record(
+        self, result: LLMResult, *, context: TraceContext,
+        started_at: datetime, ended_at: datetime,
+        sources: tuple[RenderedSource, ...] = (), system: Optional[str] = None,
+        subject: Optional[dict[str, object]] = None,
+        prompt_id: Optional[str] = None, prompt_version: Optional[str] = None,
+        error: Optional[BaseException] = None,
+    ) -> None: ...
+
+    @staticmethod
+    def finalize_result(method: _ResultMethod) -> _ResultMethod:
+        """Wrap a public call: trace context, result facts, cost and trace records.
+
+        Applied to the method and not at each ``return``, so that no return path can
+        miss it. Facts kept on the client during a call (``dropped_params``, the DLP
+        facts) are cleared afterwards, so they cannot appear on a later result.
+
+        The trace context is created before the call, because a router-edge request
+        carries its ids. ``sources`` are rendered here, so that their offsets are
+        into the user content that is sent. A call that raises is traced too.
+        """
+
+        @functools.wraps(method)
+        def _wrapped(self: _CallState, *args: object, **kwargs: object) -> LLMResult:
+            # A per-call level must not affect the next call: use a copy that shares
+            # the root client's transport.
+            requested_thinking = cast(Optional[str], kwargs.get("thinking"))
             if requested_thinking is not None:
-                self.thinking_level, self._thinking_params = self._select_thinking(requested_thinking)
-            result = method(self, *args, **kwargs)
-        except Exception as exc:
-            error = exc
-            raise
-        finally:
-            # Cleared also when the call raises, so that its facts do not end up on
-            # the next result.
-            dropped = self.dropped_params
+                owner = self._transport_owner or cast(LLMClient, self)
+                self = copy(self)
+                self._transport_owner = owner
+                self.thinking_level = requested_thinking
             self.dropped_params = []
-            dlp_facts = self._dlp_facts
             self._dlp_facts = {}
-            trace_ctx = self._trace_ctx
-            self._trace_ctx = None
-            last_request = self._trace_last_request
-            self._trace_last_request = None
-            if error is not None:
-                self._emit_failed_call_trace(
-                    error,
-                    trace_ctx=trace_ctx,
-                    started_at=started_at,
-                    duration_ms=(_time.perf_counter() - t0) * 1000.0,
-                    dlp_facts=dlp_facts,
-                    dropped=dropped,
-                    last_request=last_request,
-                    kwargs=kwargs,
-                    sources=rendered_sources,
+            # Before the method builds a payload, which carries these ids.
+            self._trace_ctx = self._new_trace_context()
+            rendered_sources: tuple[RenderedSource, ...] = ()
+            if kwargs.get("sources") is not None and "user_content" in kwargs:
+                kwargs["user_content"], rendered_sources = bind_sources(
+                    cast(str, kwargs["user_content"]),
+                    cast(
+                        RenderedSources | Sequence[SourceBlock | Mapping[str, object]],
+                        kwargs["sources"],
+                    ),
                 )
-        duration_ms = (_time.perf_counter() - t0) * 1000.0
-        ended_at = _utcnow()
-        result.dropped_params = dropped
-        result.thinking_level = self.thinking_level
-        for _field, _value in dlp_facts.items():
-            setattr(result, _field, _value)
-        _stamp_response_facts(result)
-        context, span_id = trace_ctx
-        result.trace_id = context.trace_id
-        result.span_id = span_id
-        result.duration_ms = round(duration_ms, 3)
-        self._emit_cost_record(result)
-        self._emit_trace_record(
-            result,
-            context=context,
-            started_at=started_at,
-            ended_at=ended_at,
-            sources=rendered_sources,
-            system=kwargs.get("system"),
-            subject=kwargs.get("subject"),
-            prompt_id=kwargs.get("prompt_id"),
-            prompt_version=kwargs.get("prompt_version"),
-        )
-        return result
+                kwargs["sources"] = None
+            self._trace_last_request = None
+            started_at = _utcnow()
+            t0 = _time.perf_counter()
+            error: Optional[BaseException] = None
+            try:
+                if requested_thinking is not None:
+                    self.thinking_level, self._thinking_params = self._select_thinking(requested_thinking)
+                result = method(self, *args, **kwargs)
+            except Exception as exc:
+                error = exc
+                raise
+            finally:
+                # Cleared also when the call raises, so that its facts do not end up on
+                # the next result.
+                dropped = self.dropped_params
+                self.dropped_params = []
+                dlp_facts = self._dlp_facts
+                self._dlp_facts = {}
+                trace_ctx = self._trace_ctx
+                self._trace_ctx = None
+                last_request = self._trace_last_request
+                self._trace_last_request = None
+                if error is not None:
+                    self._emit_failed_call_trace(
+                        error,
+                        trace_ctx=trace_ctx,
+                        started_at=started_at,
+                        duration_ms=(_time.perf_counter() - t0) * 1000.0,
+                        dlp_facts=dlp_facts,
+                        dropped=dropped,
+                        last_request=last_request,
+                        kwargs=kwargs,
+                        sources=rendered_sources,
+                    )
+            duration_ms = (_time.perf_counter() - t0) * 1000.0
+            ended_at = _utcnow()
+            result.dropped_params = dropped
+            result.thinking_level = self.thinking_level
+            for _field, _value in dlp_facts.items():
+                setattr(result, _field, _value)
+            _stamp_response_facts(result)
+            context, span_id = trace_ctx
+            result.trace_id = context.trace_id
+            result.span_id = span_id
+            result.duration_ms = round(duration_ms, 3)
+            self._emit_cost_record(result)
+            self._emit_trace_record(
+                result,
+                context=context,
+                started_at=started_at,
+                ended_at=ended_at,
+                sources=rendered_sources,
+                system=cast(Optional[str], kwargs.get("system")),
+                subject=cast(Optional[dict[str, object]], kwargs.get("subject")),
+                prompt_id=cast(Optional[str], kwargs.get("prompt_id")),
+                prompt_version=cast(Optional[str], kwargs.get("prompt_version")),
+            )
+            return result
 
-    return _wrapped
+        return cast(_ResultMethod, _wrapped)
 
 
-def _stamp_response_facts(result: Any) -> None:
+_finalize_result = _CallState.finalize_result
+
+def _stamp_response_facts(result: LLMResult) -> None:
     """Copy the transport-level facts off the raw response onto the result."""
     resp = getattr(result, "raw_response", None)
     if resp is None:
@@ -1369,10 +1474,10 @@ class LLMClient:
         *,
         callsite_id: str,
         api_key: Optional[str] = None,
-        client_factory: Optional[Callable[[ModelSpec, str], Any]] = None,
+        client_factory: Optional[Callable[[ModelSpec, str], object]] = None,
         timeout: float = 180.0,
         max_retries: int = 3,
-        cost_sink: Optional[Callable[[dict], None]] = None,
+        cost_sink: Optional[Callable[[dict[str, object]], None]] = None,
         stream_idle_timeout: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
         stream_total_timeout: Optional[float] = None,
         budget_escalation_factor: float = _BUDGET_ESCALATION_FACTOR,
@@ -1380,7 +1485,7 @@ class LLMClient:
         trace_capture: Optional[str] = None,
         thinking: Optional[str] = None,
     ) -> None:
-        if not isinstance(callsite_id, str) or not callsite_id.strip():
+        if not isinstance(cast(object, callsite_id), str) or not callsite_id.strip():
             raise ValueError(
                 "LLMClient requires a non-empty callsite_id — it is the join "
                 "key between spend and the call site that caused it. Pass the "
@@ -1449,11 +1554,11 @@ class LLMClient:
                 )
         self._trace_capture = trace_capture
         self._trace_sink = trace_sink
-        self._trace_last_request: Any = None
+        self._trace_last_request: dict[str, object] | None = None
         # (TraceContext, span_id) for the in-flight public call, set and
         # cleared by ``_finalize_result``.
-        self._trace_ctx: Any = None
-        self._client: Any = None
+        self._trace_ctx: tuple[TraceContext, str] | None = None
+        self._client: object = None
         # Per-call thinking views share this client's lazily created transport.
         self._transport_owner: Optional[LLMClient] = None
         if spec.supports_automatic_prefix_caching:
@@ -1466,11 +1571,11 @@ class LLMClient:
         self.dropped_params: list[str] = []
         # DLP facts for the in-flight call. `_finalize_result` moves both onto
         # the result.
-        self._dlp_facts: dict[str, Any] = {}
+        self._dlp_facts: dict[str, object] = {}
 
     # ── cost emission ─────────────────────────────────────────────────
 
-    def _dlp_scan_request(self, payload: dict, *, context: str = "") -> None:
+    def _dlp_scan_request(self, payload: dict[str, object], *, context: str = "") -> None:
         """Scan *payload* (the exact dict about to be sent) for secrets.
 
         Raises :exc:`LLMError` when the scan blocks, fails, or cannot serialize
@@ -1567,7 +1672,7 @@ class LLMClient:
             ) if result.fallback_used else "",
         )
 
-    def _emit_cost_record(self, result: Any) -> None:
+    def _emit_cost_record(self, result: LLMResult) -> None:
         """Build a priced cost record for *result* and hand it to the sink.
 
         No-op when no ``cost_sink`` is configured. **Never raises.**
@@ -1613,7 +1718,7 @@ class LLMClient:
             return run_id
         return os.environ.get("KREPIS_RUN_ID", "").strip() or None
 
-    def _new_trace_context(self) -> tuple:
+    def _new_trace_context(self) -> tuple[TraceContext, str]:
         """``(TraceContext, span_id)`` for one public call. Never raises.
 
         A context that cannot be resolved becomes a random one.
@@ -1626,7 +1731,7 @@ class LLMClient:
             logger.error("llm trace: could not resolve trace context: %s", exc)
             return TraceContext(trace_id=os.urandom(16).hex()), new_span_id()
 
-    def _edge_metadata(self) -> Optional[dict]:
+    def _edge_metadata(self) -> Optional[dict[str, object]]:
         """Call site, run and trace ids for a router-edge request, else ``None``.
 
         Sent as the LiteLLM proxy's request ``metadata``. ``tags`` and
@@ -1635,7 +1740,7 @@ class LLMClient:
         """
         if self.spec.provider != ROUTER_EDGE_PROVIDER:
             return None
-        fields: dict = {"callsite_id": self.callsite_id}
+        fields: dict[str, object] = {"callsite_id": self.callsite_id}
         run_id = self._trace_run_id()
         if run_id:
             fields["run_id"] = run_id
@@ -1653,14 +1758,14 @@ class LLMClient:
         self,
         error: BaseException,
         *,
-        trace_ctx: Any,
+        trace_ctx: tuple[TraceContext, str],
         started_at: datetime,
         duration_ms: float,
-        dlp_facts: dict,
-        dropped: list,
-        last_request: Any,
-        kwargs: dict,
-        sources: tuple,
+        dlp_facts: dict[str, object],
+        dropped: list[str],
+        last_request: dict[str, object] | None,
+        kwargs: dict[str, object],
+        sources: tuple[RenderedSource, ...],
     ) -> None:
         """Trace a call that raised. Never raises."""
         if getattr(self, "_trace_sink", None) is None:
@@ -1689,10 +1794,10 @@ class LLMClient:
                 started_at=started_at,
                 ended_at=_utcnow(),
                 sources=sources,
-                system=kwargs.get("system"),
-                subject=kwargs.get("subject"),
-                prompt_id=kwargs.get("prompt_id"),
-                prompt_version=kwargs.get("prompt_version"),
+                system=cast(Optional[str], kwargs.get("system")),
+                subject=cast(Optional[dict[str, object]], kwargs.get("subject")),
+                prompt_id=cast(Optional[str], kwargs.get("prompt_id")),
+                prompt_version=cast(Optional[str], kwargs.get("prompt_version")),
                 error=error,
             )
         except Exception as exc:  # noqa: BLE001 — never mask the call's own error
@@ -1705,14 +1810,14 @@ class LLMClient:
 
     def _emit_trace_record(
         self,
-        result: Any,
+        result: LLMResult,
         *,
-        context: Any,
+        context: TraceContext,
         started_at: datetime,
         ended_at: datetime,
-        sources: tuple = (),
+        sources: tuple[RenderedSource, ...] = (),
         system: Optional[str] = None,
-        subject: Optional[dict] = None,
+        subject: Optional[dict[str, object]] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
         error: Optional[BaseException] = None,
@@ -1736,7 +1841,7 @@ class LLMClient:
                 result,
                 callsite_id=self.callsite_id,
                 context=context,
-                span_id=result.span_id,
+                span_id=cast(str, result.span_id),
                 started_at=started_at,
                 ended_at=ended_at,
                 duration_ms=result.duration_ms or 0.0,
@@ -1802,11 +1907,11 @@ class LLMClient:
             )
         return key
 
-    def _transport_client(self) -> Any:
+    def _transport_client(self) -> _Transport:
         if self._transport_owner is not None:
             return self._transport_owner._transport_client()
         if self._client is not None:
-            return self._client
+            return cast(_Transport, self._client)
         api_key = self._resolve_api_key()
         if self._client_factory is not None:
             self._client = self._client_factory(self.spec, api_key)
@@ -1832,7 +1937,7 @@ class LLMClient:
                 timeout=self._timeout,
                 default_headers=self._upstream_headers(),
             )
-        return self._client
+        return cast(_Transport, self._client)
 
     def _upstream_headers(self) -> "Optional[dict[str, str]]":
         """``X-Upstream-Host`` for a spec that names one, else ``None``."""
@@ -1840,7 +1945,7 @@ class LLMClient:
             return None
         return {"X-Upstream-Host": self.spec.upstream_host}
 
-    def _call_transport(self, fn: Callable[..., Any], /, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
+    def _call_transport(self, fn: Callable[..., object], /, **kwargs: object) -> object:
         """Issue one provider call and classify its failure.
 
         A 4xx that refuses the request is permanent and raises an exception that
@@ -1932,7 +2037,7 @@ class LLMClient:
         return False
 
     @staticmethod
-    def _openai_system_message(system: str, *, cache_breakpoint: bool) -> dict:
+    def _openai_system_message(system: str, *, cache_breakpoint: bool) -> dict[str, object]:
         """The system message, in the OpenAI-compatible wire shape.
 
         With a breakpoint, the content is a list of typed parts with
@@ -2050,13 +2155,13 @@ class LLMClient:
     # ``stream`` itself.
     def _openai_completion(
         self,
-        completions: Any,  # pyright: ignore[reportExplicitAny]  # SDK or injected transport
+        completions: _Completions,
         kwargs: dict[str, object],
         *,
         stream: bool,
         idle_timeout: float,
         total_timeout: Optional[float] = None,
-    ) -> tuple[Any, Mapping[str, str]]:  # pyright: ignore[reportExplicitAny]  # SDK or injected response
+    ) -> tuple[object, Mapping[str, str]]:
         """Return the parsed completion and its transport headers."""
         headers: Mapping[str, str] = {}
         # getattr_static: a mock would synthesize the attribute.
@@ -2066,30 +2171,30 @@ class LLMClient:
         ):
             response = self._call_transport(completions.with_raw_response.create, **kwargs)
             headers = getattr(response, "headers", None) or {}
-            raw = response.parse()
+            raw = cast(_RawResponse, response).parse()
         else:
             raw = self._call_transport(completions.create, **kwargs)
         if stream:
             raw = _accumulate_openai_stream(
-                raw, idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
+                cast(Iterable[object], raw), idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
             )
         return raw, headers
 
     def _anthropic_message(
         self,
-        create: Any,
-        payload: dict,
+        create: Callable[..., object],
+        payload: dict[str, object],
         *,
         stream: bool,
         idle_timeout: float,
         total_timeout: Optional[float] = None,
-    ) -> Any:
+    ) -> object:
         """One Anthropic-wire message, streamed or not, same return shape."""
         raw = self._call_transport(create, **payload)
         if not stream:
             return raw
         return _accumulate_anthropic_stream(
-            raw, idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
+            cast(Iterable[object], raw), idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
         )
 
     def _select_thinking(self, level: Optional[str]) -> "tuple[str, dict[str, object]]":
@@ -2129,7 +2234,7 @@ class LLMClient:
     # ── usage extraction ──────────────────────────────────────────────
 
     @staticmethod
-    def _usage_from_anthropic(msg: Any, into: Optional[LLMUsage] = None) -> LLMUsage:
+    def _usage_from_anthropic(msg: object, into: Optional[LLMUsage] = None) -> LLMUsage:
         usage = _count_attempt(msg, into)
         _reasoning_before = usage.reasoning_tokens
         u = getattr(msg, "usage", None)
@@ -2175,7 +2280,7 @@ class LLMClient:
         return usage
 
     @staticmethod
-    def _usage_from_openai(resp: Any, into: Optional[LLMUsage] = None) -> LLMUsage:
+    def _usage_from_openai(resp: object, into: Optional[LLMUsage] = None) -> LLMUsage:
         usage = _count_attempt(resp, into)
         _reasoning_before = usage.reasoning_tokens
         u = getattr(resp, "usage", None)
@@ -2188,7 +2293,7 @@ class LLMClient:
         completion_details = getattr(u, "completion_tokens_details", None)
         if isinstance(completion_details, dict):
             usage.reasoning_tokens += int(
-                completion_details.get("reasoning_tokens", 0) or 0
+                cast(Mapping[str, int | str | float | None], completion_details).get("reasoning_tokens", 0) or 0
             )
         elif completion_details is not None:
             usage.reasoning_tokens += int(
@@ -2205,7 +2310,7 @@ class LLMClient:
         # always read 0.
         stu = getattr(u, "server_tool_use_details", None)
         if isinstance(stu, dict):
-            usage.web_search_requests += int(stu.get("web_search_requests", 0) or 0)
+            usage.web_search_requests += int(cast(Mapping[str, int | str | float | None], stu).get("web_search_requests", 0) or 0)
         elif stu is not None:
             usage.web_search_requests += int(
                 getattr(stu, "web_search_requests", 0) or 0
@@ -2268,7 +2373,7 @@ class LLMClient:
             body["metadata"] = edge_metadata
         return body or None
 
-    def _choice_text_or_llm_error(self, resp: Any) -> str:
+    def _choice_text_or_llm_error(self, resp: object) -> str:
         """``_choice_text``, with a null-choices body raised as :exc:`LLMError`."""
         try:
             return _choice_text(resp)
@@ -2293,8 +2398,8 @@ class LLMClient:
         stream: bool = False,
         idle_timeout: Optional[float] = None,
         total_timeout: Optional[float] = None,
-        sources: Optional[Any] = None,
-        subject: Optional[dict] = None,
+        sources: Optional[RenderedSources | Sequence[SourceBlock | Mapping[str, object]]] = None,
+        subject: Optional[dict[str, object]] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
         thinking: Optional[str] = None,
@@ -2434,16 +2539,16 @@ class LLMClient:
         *,
         system: str,
         user_content: str,
-        schema: Any,
+        schema: _ModelSchema | Mapping[str, object],
         schema_name: str,
-        validate: Optional[Callable[[Any], None]] = None,
+        validate: Optional[Callable[[object], None]] = None,
         attempts: int = 2,
         max_tokens: Optional[int] = None,
         stream: bool = False,
         idle_timeout: Optional[float] = None,
         total_timeout: Optional[float] = None,
-        sources: Optional[Any] = None,
-        subject: Optional[dict] = None,
+        sources: Optional[RenderedSources | Sequence[SourceBlock | Mapping[str, object]]] = None,
+        subject: Optional[dict[str, object]] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
         thinking: Optional[str] = None,
@@ -2489,19 +2594,23 @@ class LLMClient:
         )
 
         is_pydantic = hasattr(schema, "model_json_schema")
-        schema_dict = schema.model_json_schema() if is_pydantic else dict(schema)
+        schema_dict = (
+            cast(_ModelSchema, schema).model_json_schema()
+            if is_pydantic else dict(cast(Mapping[str, object], schema))
+        )
         limit = self._effective_max_tokens(max_tokens)
 
-        def _parse_and_validate(raw_data: Any) -> object:
+        def _parse_and_validate(raw_data: object) -> _Parsed:
+            parsed: _Parsed
             if is_pydantic:
-                parsed = schema.model_validate(raw_data)
+                parsed = cast(_ModelSchema, schema).model_validate(raw_data)
             else:
                 if not isinstance(raw_data, dict):
                     raise ValueError(
                         f"structured output is not a JSON object: "
                         f"{type(raw_data).__name__}"
                     )
-                parsed = raw_data
+                parsed = cast(dict[str, object], raw_data)
             if validate is not None:
                 validate(parsed)
             return parsed
@@ -2569,9 +2678,9 @@ class LLMClient:
         *,
         system: str,
         user_content: str,
-        schema_dict: dict,
+        schema_dict: dict[str, object],
         schema_name: str,
-        parse_and_validate: Callable[[Any], Any],
+        parse_and_validate: Callable[[object], _Parsed],
         is_pydantic: bool,
         attempts: int,
         max_tokens: int,
@@ -2645,7 +2754,7 @@ class LLMClient:
                     usage=usage,
                     raw_request=payload,
                     raw_response=msg,
-                    data=parsed.model_dump() if is_pydantic else parsed,
+                    data=cast(_ParsedModel, parsed).model_dump() if is_pydantic else cast(dict[str, object], parsed),
                     parsed=parsed if is_pydantic else None,
                 )
             except Exception as exc:  # noqa: BLE001 — re-raised loud on exhaustion
@@ -2659,7 +2768,7 @@ class LLMClient:
                     exc,
                 )
                 messages = messages + [
-                    {"role": "assistant", "content": msg.content},
+                    {"role": "assistant", "content": cast(_AnthropicMessage, msg).content},
                     {
                         "role": "user",
                         "content": (
@@ -2682,9 +2791,9 @@ class LLMClient:
         *,
         system: str,
         user_content: str,
-        schema_dict: dict,
+        schema_dict: dict[str, object],
         schema_name: str,
-        parse_and_validate: Callable[[Any], Any],
+        parse_and_validate: Callable[[object], _Parsed],
         is_pydantic: bool,
         attempts: int,
         max_tokens: int,
@@ -2696,9 +2805,9 @@ class LLMClient:
         # Decided once per call, so that a descent does not record it twice.
         cache_breakpoint = self._emit_cache_breakpoints(True, record=False)
 
-        def _build(rung: str) -> tuple[List[dict], dict[str, object]]:
+        def _build(rung: str) -> tuple[List[dict[str, object]], dict[str, object]]:
             """Messages and request kwargs for one structured-output rung."""
-            msgs: List[dict] = [
+            msgs: List[dict[str, object]] = [
                 self._openai_system_message(
                     system, cache_breakpoint=cache_breakpoint
                 )
@@ -2736,7 +2845,7 @@ class LLMClient:
         messages, kwargs = _build(rung)
 
         usage = LLMUsage()
-        last_error: Any = None  # Exception (validation) or str (transport decode)
+        last_error: Exception | str | None = None  # Exception (validation) or str (transport decode)
         raw_text = ""
         client = self._transport_client()
 
@@ -2749,7 +2858,7 @@ class LLMClient:
             attempt += 1
             try:
                 if attempt == 0:
-                    scan_payload: dict = {"messages": messages, **kwargs}
+                    scan_payload: dict[str, object] = {"messages": messages, **kwargs}
                     self._dlp_scan_request(scan_payload, context=f"structured openai model={self.spec.model}")
                 resp, headers = self._openai_completion(
                     client.chat.completions,
@@ -2838,7 +2947,7 @@ class LLMClient:
                     usage=usage,
                     raw_request={"messages": messages, **kwargs},
                     raw_response=resp,
-                    data=parsed.model_dump() if is_pydantic else parsed,
+                    data=cast(_ParsedModel, parsed).model_dump() if is_pydantic else cast(dict[str, object], parsed),
                     parsed=parsed if is_pydantic else None,
                 )
                 self._stamp_fallback_facts(result, headers)
@@ -2872,15 +2981,15 @@ class LLMClient:
         )
 
     @staticmethod
-    def _extract_tool_input(msg: Any, tool_name: str) -> Optional[dict]:
-        for block in getattr(msg, "content", None) or []:
+    def _extract_tool_input(msg: object, tool_name: str) -> Optional[dict[str, object]]:
+        for block in cast(Iterable[object], getattr(msg, "content", None) or []):
             if (
                 getattr(block, "type", None) == "tool_use"
                 and getattr(block, "name", None) == tool_name
             ):
                 tool_input = getattr(block, "input", None)
                 if isinstance(tool_input, dict):
-                    return tool_input
+                    return cast(dict[str, object], tool_input)
         return None
 
     # ── grounded completion ───────────────────────────────────────────
@@ -2909,8 +3018,7 @@ class LLMClient:
             extra=extra,
         )
         self._add_anthropic_thinking(payload)
-        # The shared scanner retains its existing unparameterized payload type.
-        self._dlp_scan_request(payload, context=f"grounded anthropic model={self.spec.model}")  # pyright: ignore[reportUnknownMemberType]
+        self._dlp_scan_request(payload, context=f"grounded anthropic model={self.spec.model}")
         msg = self._call_transport(self._transport_client().messages.create, **payload)
         return GroundedResult(
             text=final_text_after_last_tool(getattr(msg, "content", [])),
@@ -2935,17 +3043,17 @@ class LLMClient:
         attempts: int,
     ) -> GroundedResult:
         """Generate a grounded answer with bounded OpenRouter retries."""
-        tool_params: dict = {}
+        tool_params: dict[str, object] = {}
         if search.engine:
             tool_params["engine"] = search.engine
         if search.max_results is not None:
             tool_params["max_results"] = search.max_results
-        web_tool: dict = {"type": "openrouter:web_search"}
+        web_tool: dict[str, object] = {"type": "openrouter:web_search"}
         if tool_params:
             web_tool["parameters"] = tool_params
 
-        extra_body: dict = {**(self._openai_extra_body() or {}), "tools": [web_tool]}
-        kwargs: dict = {
+        extra_body: dict[str, object] = {**(self._openai_extra_body() or {}), "tools": [web_tool]}
+        kwargs: dict[str, object] = {
             "model": self.spec.model,
             "max_tokens": limit,
             "messages": [
@@ -3062,9 +3170,8 @@ class LLMClient:
         max_tokens: Optional[int] = None,
         cache_system: bool = True,
         attempts: int = 2,
-        # Preserve the public signature; these legacy types move with the method.
-        sources: Optional[Any] = None,  # pyright: ignore[reportExplicitAny]
-        subject: Optional[dict] = None,  # pyright: ignore[reportUnknownParameterType, reportMissingTypeArgument]
+        sources: Optional[RenderedSources | Sequence[SourceBlock | Mapping[str, object]]] = None,
+        subject: Optional[dict[str, object]] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
         thinking: Optional[str] = None,
@@ -3127,7 +3234,7 @@ class LLMClient:
 # ── JSON extraction ───────────────────────────────────────────────────────
 
 
-def _extract_json(text: str) -> Any:
+def _extract_json(text: str) -> object:
     """Parse a JSON object out of model text.
 
     Tolerates markdown fences and text around the object. Raises
