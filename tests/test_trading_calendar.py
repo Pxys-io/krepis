@@ -344,3 +344,30 @@ class TestCalendarLowerBound:
                 )
             except trading_calendar.TradingCalendarExpiredError as error:  # pragma: no cover
                 raise AssertionError("below-range date raised the EXPIRED error") from error
+
+
+def test_expected_last_close_requires_canonical_iso_day():
+    """Only canonical ``YYYY-MM-DD`` strings and date objects resolve a close.
+
+    ``date.fromisoformat`` also accepts basic (``20260524``) and ISO week
+    (``2026-W21-7``) forms, and ``datetime.strptime`` accepted an unpadded
+    ``2026-5-24``; the canonical round-trip check must refuse all of them
+    instead of silently resolving the wrong day.
+    """
+    from krepis.dates import expected_last_close
+
+    assert expected_last_close("2026-05-24") == date(2026, 5, 22)
+    assert expected_last_close(date(2026, 5, 24)) == date(2026, 5, 22)
+
+    for bad in (
+        "20260524",
+        "2026-W21-7",
+        "2026-5-24",
+        "2026-05-24T00:00:00Z",
+        "2026-02-30",
+        " 2026-05-24",
+        "2026-05-24 ",
+        "2026-05-24\n",
+    ):
+        with pytest.raises(ValueError):
+            expected_last_close(bad)

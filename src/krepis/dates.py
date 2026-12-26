@@ -121,10 +121,22 @@ def expected_last_close(run_date: date | str) -> date:
 
     The anchor is 23:00 UTC, past the close in both summer and winter time, so a
     trading day resolves to itself and a weekend or holiday to the session before
-    it. ``run_date`` is a date or an ISO string.
+    it. ``run_date`` is a date or a canonical ``YYYY-MM-DD`` ISO string; any other
+    string raises ``ValueError``.
     """
     if isinstance(run_date, str):
-        run_date = datetime.strptime(run_date, "%Y-%m-%d").date()
+        try:
+            parsed = date.fromisoformat(run_date)
+        except ValueError as exc:
+            raise ValueError(
+                "expected_last_close: run_date is not a valid ISO date "
+                "(expected yyyy-mm-dd)"
+            ) from exc
+        if parsed.isoformat() != run_date:
+            raise ValueError(
+                "expected_last_close: run_date must be a canonical yyyy-mm-dd date"
+            )
+        run_date = parsed
     anchor = datetime.combine(run_date, time(23, 0), tzinfo=timezone.utc)
     return last_closed_trading_day(anchor)
 
