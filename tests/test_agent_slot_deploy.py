@@ -119,7 +119,7 @@ def test_second_agent_renders_and_upserts_with_its_configured_identity(
     }
     assert write_health_record(sample, connect=Connection, health=health) is None
     [(sql, parameters)] = writes
-    row = dict(zip(HEALTH_COLUMNS, parameters))
+    row = dict(zip(HEALTH_COLUMNS, parameters, strict=True))
     assert "INSERT INTO praxis.runs" in sql
     assert row["run_id"] == "worker-checks:2025-01-02"
     assert row["key"] == row["kind"] == "worker-heartbeat"

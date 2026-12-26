@@ -108,6 +108,7 @@ def test_flow_doctor_extra_resolves_without_anthropic():
             capture_output=True,
             text=True,
             timeout=180,
+            check=False,
         )
         assert proc.returncode == 0, (
             f"pip resolution of krepis[flow_doctor] failed "

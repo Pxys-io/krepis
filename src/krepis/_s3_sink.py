@@ -88,10 +88,10 @@ class BufferedS3Sink(ABC):
     def _put(self, key: str, body: bytes) -> None:
         """Send one object. It stands in the sink's own module, beside the ``S3_SURFACE`` that declares the write."""
 
-    def _put_done(self, key: str) -> None:
+    def _put_done(self, key: str) -> None:  # noqa: B027 — optional hook: most sinks have nothing to do here
         """Called with the lock held after a group was written."""
 
-    def _put_failed(self, error: Exception) -> None:
+    def _put_failed(self, error: Exception) -> None:  # noqa: B027 — optional hook, as above
         """Called after the PUT of a group failed."""
 
     def _write_groups(self) -> tuple[int, int]:

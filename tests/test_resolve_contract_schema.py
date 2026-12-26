@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from krepis import resolve_contract as _rc
 from krepis import router as _router
@@ -121,7 +122,7 @@ class TestProducerSatisfiesTheModel:
         finally:
             _router._router = None
         del info["api_base_url"]
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError, match="api_base_url"):
             _rc.ResolveContract.model_validate(info)
 
     def test_an_undeclared_exec_context_is_rejected(
@@ -136,7 +137,7 @@ class TestProducerSatisfiesTheModel:
         finally:
             _router._router = None
         info["exec_context"] = "lambda_vpc"
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError, match="exec_context"):
             _rc.ResolveContract.model_validate(info)
 
     def test_compat_aliases_do_not_fail_validation(self, registry_file, monkeypatch):

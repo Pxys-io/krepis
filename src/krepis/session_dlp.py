@@ -532,6 +532,7 @@ class _Scanner:
                     # the config's directory or the extend chain silently fails
                     # to load, and every outbound call in the fleet is blocked.
                     cwd=GITLEAKS_DIR,
+                    check=False,
                 )
             except subprocess.TimeoutExpired:
                 if len(batch) == 1:
@@ -564,7 +565,7 @@ class _Scanner:
                   if (name := os.path.basename(str(f.get("File")))) in by_file]
         if len(placed) != len(findings) or bool(findings) != (result.returncode == 1):
             return failed("the gitleaks report does not say which request each finding is in")
-        for turn, found in zip(batch, by_file.values()):
+        for turn, found in zip(batch, by_file.values(), strict=True):
             turn.findings, turn.error = found, ""
 
 
@@ -914,7 +915,7 @@ def _binary_probe() -> Tuple[Optional[str], Optional[str], Optional[str]]:
         return None, None, "gitleaks binary not found on PATH"
     try:
         proc = subprocess.run(
-            [path, "version"], capture_output=True, text=True, timeout=10,
+            [path, "version"], capture_output=True, text=True, timeout=10, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return path, None, f"gitleaks binary at {path!r} is not runnable ({exc})"

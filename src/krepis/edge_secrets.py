@@ -266,7 +266,8 @@ def _keep_keys(config: Config, owners: dict[str, str]) -> Keys | None:
             if left <= 0:
                 raise
             time.sleep(min(left, INTERVAL))
-    wanted = [(token, consumer.name, consumer.key or Limits()) for token, consumer in zip(tokens, config.consumers)]
+    wanted = [(token, consumer.name, consumer.key or Limits())
+              for token, consumer in zip(tokens, config.consumers, strict=True)]
     for token, name, _ in wanted:
         if key_id(token) in keys.records and keys.owner(key_id(token)) is None:
             raise Refused("router_key_not_ours", name)  # a limit that someone else set would go

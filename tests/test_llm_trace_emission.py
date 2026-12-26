@@ -186,7 +186,7 @@ class TestSourcesReachTheWire:
         sent = fake.kwargs[0]["messages"][1]["content"]
         assert sent.endswith("What happened?")
         (row,) = sink.rows
-        for citation, block in zip(row["krepis"]["citations"], _blocks()):
+        for citation, block in zip(row["krepis"]["citations"], _blocks(), strict=True):
             span = citation["span"]
             assert sent[span["char_start"]:span["char_end"]] == block.text
             assert citation["content_sha256"] == lt.sha256_hex(block.text)

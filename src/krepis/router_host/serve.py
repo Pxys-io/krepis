@@ -200,8 +200,8 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
         if upstream.budget is None:
             continue
         key = f"os.environ/{upstream_key_name(host)}"
-        spoken = {wire for wire, row in zip(wires, rows) if row["litellm_params"]["api_key"] == key}
-        for wire, row in zip(wires, rows):
+        spoken = {wire for wire, row in zip(wires, rows, strict=True) if row["litellm_params"]["api_key"] == key}
+        for wire, row in zip(wires, rows, strict=True):
             if wire not in spoken:
                 continue
             params = row["litellm_params"]

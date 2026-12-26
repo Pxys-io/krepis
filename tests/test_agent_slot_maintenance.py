@@ -125,7 +125,7 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
         heartbeat.write_text(json.dumps({"updated": now.timestamp() - 60, "connected": True,
                                          "inference_available": True,
                                          "jobs": {"delivered": index, "failed": False}}))
-        record = publish_agens_health.health_record(heartbeat, lambda: now, 60, 300, health.details_key,
+        record = publish_agens_health.health_record(heartbeat, lambda now=now: now, 60, 300, health.details_key,
                                                      isolation=ISOLATED)
         if index >= 2:
             window = NOW

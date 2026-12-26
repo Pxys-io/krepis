@@ -93,6 +93,6 @@ def test_alerts_import_without_litellm_or_loading_the_publisher():
         [sys.executable, "-c", "import sys; sys.modules['litellm'] = None; "
          "from krepis.router_host.scan_alert import Told; Told(); "
          "assert 'krepis.alerts' not in sys.modules"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stderr

@@ -203,7 +203,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     def sh(script, *args):
         return subprocess.run(["sh", "-c", script, "step", *args], capture_output=True, text=True,
                               env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "1",
-                                   "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}).returncode
+                                   "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}, check=False).returncode
 
     who = ["-c", "user.name=a", "-c", "user.email=a@example.com"]
     remote, seed, key, state = tmp_path / "remote.git", tmp_path / "seed", tmp_path / "key", tmp_path / "state"

@@ -233,7 +233,7 @@ def test_image_lost_after_pass_re_pulls_and_re_benches_then_swap_promotes(candid
             return super().__call__(argv, timeout=timeout)
 
     def steps(run):
-        return ["exists" if argv[1:3] == ["image", "exists"] else step for argv, step in zip(run.calls, run.steps())]
+        return ["exists" if argv[1:3] == ["image", "exists"] else step for argv, step in zip(run.calls, run.steps(), strict=True)]
 
     first = Store(settings.cosign)
     record, _ = bench(tmp_path, settings, candidate[0], first)

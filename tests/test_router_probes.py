@@ -155,6 +155,9 @@ def _answers(status="ok", **call):
         mid, "api", "api", status, calls=[{"measured": True, "status": status, **call}])
 
 
+ALL_OK = _answers()
+
+
 # --- exit 2: empty, malformed and partly unexaminable input, every CLI --------------------------
 
 def _fd_case(registry, offered, verdicts=None):
@@ -195,10 +198,13 @@ def _prepare_partial(tmp_path):
     return host.main(["--config", str(cfg), "prepare"], resolve=resolve)
 
 
+LATEST = datetime.max.replace(tzinfo=timezone.utc)
+
+
 class Cur:
     """A connection to the table of the router's calls: *rows*, or None when it is absent. *newest* starts the newest call."""
 
-    def __init__(self, rows, newest=datetime.max.replace(tzinfo=timezone.utc)):
+    def __init__(self, rows, newest=LATEST):
         self.rows, self.newest, self.result = rows, newest, None
 
     def connection(self):
@@ -815,7 +821,7 @@ class Lanes:
     def native(self, client=None):
         return self.step("native", native=client or Native())
 
-    def publish(self, api=_answers()):
+    def publish(self, api=ALL_OK):
         """``(exit code, check status, {id: result})``."""
         rec = self.rec = Recorder()
         code = self.step("publish", io=rec.io(), api=api)
@@ -904,13 +910,13 @@ REPORTED = {"output_tokens": 0, "usage_unknown": False}
 def test_a_stored_row_says_whether_its_token_sums_are_complete(calls, unknown):
     row = host.store_rows([{"id": "m", "status": "fail", "detail": "stream: stream_broken", "calls": calls}],
                           run_id="r", ran_at="t", context="ec2")[0]
-    assert dict(zip(host.COLUMNS, row))["usage_unknown"] is unknown
-    assert dict(zip(host.COLUMNS, row))["detail"] == "stream: stream_broken"
+    assert dict(zip(host.COLUMNS, row, strict=True))["usage_unknown"] is unknown
+    assert dict(zip(host.COLUMNS, row, strict=True))["detail"] == "stream: stream_broken"
 
 
 def _stored(lane_result):
     published = mp.build_record([host.LaneResult.parse(lane_result).probe_result()])["results"]
-    return dict(zip(host.COLUMNS, host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0]))
+    return dict(zip(host.COLUMNS, host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0], strict=True))
 
 
 def _turn(**usage):
@@ -1989,7 +1995,7 @@ ROW_SAYS = {
 
 def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gives_one(declared, monkeypatch):
     """Every kind of row, alone in a group and behind a live row that is not reachable from here."""
-    rows = [{"id": f"row-{n}", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said) if v is not DROP}}
+    rows = [{"id": f"row-{n}", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said, strict=True) if v is not DROP}}
             for n, said in enumerate(itertools.product(*ROW_SAYS.values()))]
     away = {"id": "away", "provider": "p1", "model": "m", "status": "active", "route": "direct", "reachable_from": [], "api_base": "http://x"}
     groups = {**{f"alone-{r['id']}": [r["id"]] for r in rows}, **{f"behind-{r['id']}": ["away", r["id"]] for r in rows}}

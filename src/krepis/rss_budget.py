@@ -711,7 +711,7 @@ def _selftest() -> int:
     with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as fh:
         fh.write(wrapped)
         path = fh.name
-    proc = subprocess.run(["bash", path], capture_output=True, text=True)
+    proc = subprocess.run(["bash", path], capture_output=True, text=True, check=False)
     print(proc.stdout, end="")
     if proc.stderr:
         print(proc.stderr, end="", file=sys.stderr)
