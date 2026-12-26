@@ -305,7 +305,7 @@ def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]]
                       "served": result.get("served"), "error": result.get("error")})
         replies.append(reply if isinstance(reply, str) else None)
     _compare(cases, replies, compared)
-    for event, case, reply in zip(events, cases, replies):
+    for event, case, reply in zip(events, cases, replies, strict=True):
         if not case["passed"] or case["style"]:
             # The reply goes to the journal only, never into the record: bench prompts are fixed, so
             # it holds no person's conversation, but the S3 and Postgres records carry no reply text.
@@ -356,7 +356,7 @@ STYLE_RISE_RUNS = 3
 
 def style_rising(trend: Sequence[int]) -> bool:
     recent = list(trend)[-(STYLE_RISE_RUNS + 1):]
-    return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:]))
+    return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:], strict=False))  # each with the next: the last has none
 
 
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:

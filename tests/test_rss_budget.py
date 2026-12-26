@@ -100,7 +100,7 @@ def _run_wrapped(body, tmp_path):
 
     path = tmp_path / "wrapped.sh"
     path.write_text(rb.wrap_script(body))
-    return subprocess.run(["bash", str(path)], capture_output=True, text=True)
+    return subprocess.run(["bash", str(path)], capture_output=True, text=True, check=False)
 
 
 # ── Sentinel parsing ─────────────────────────────────────────────────────────

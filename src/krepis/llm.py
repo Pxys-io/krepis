@@ -3140,4 +3140,4 @@ def _extract_json(text: str) -> Any:
         start, end = cleaned.find("{"), cleaned.rfind("}")
         if start != -1 and end > start:
             return json.loads(cleaned[start : end + 1])
-        raise ValueError(f"no JSON object found in response: {text[:200]!r}")
+        raise ValueError(f"no JSON object found in response: {text[:200]!r}") from None

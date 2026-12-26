@@ -171,7 +171,7 @@ def spend_records(conn: Connection, table: str) -> Iterator[Record]:
     with closing(conn.cursor("spend_export")) as cur:
         _ = cur.execute(f"select {', '.join(SPEND_FIELDS)} from {table}")
         for row in cur:
-            rec: Record = dict(zip(SPEND_FIELDS.values(), map(_jsonable, row)))
+            rec: Record = dict(zip(SPEND_FIELDS.values(), map(_jsonable, row), strict=True))
             for field, shape in DECLARED.items():
                 if not (isinstance(value := rec[field], str) and shape.fullmatch(value)):
                     rec[field] = None

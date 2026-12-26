@@ -373,7 +373,7 @@ class TestRecordContract:
     def test_spans_index_the_sent_user_message(self):
         (row, _), result = _build_complete()
         sent = result.raw_request["messages"][1]["content"]
-        for citation, block in zip(row["krepis"]["citations"], _blocks()):
+        for citation, block in zip(row["krepis"]["citations"], _blocks(), strict=True):
             span = citation["span"]
             assert span["message_index"] == 1
             assert sent[span["char_start"]:span["char_end"]] == block.text

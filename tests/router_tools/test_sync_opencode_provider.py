@@ -120,6 +120,7 @@ def _run(cfg: Path, reg: Path, *flags: str) -> subprocess.CompletedProcess:
             "HOME": str(cfg.parent),
             "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
         },
+        check=False,
     )
 
 
@@ -280,6 +281,7 @@ def test_default_mode_consumes_the_committed_registry(tmp_path):
         text=True,
         timeout=120,
         env={**os.environ, "LLM_MODEL_REGISTRY_PATH": str(_registry(tmp_path))},
+        check=False,
     )
     assert bare.returncode != 0
     assert "--working-tree" in (bare.stderr + bare.stdout), (
