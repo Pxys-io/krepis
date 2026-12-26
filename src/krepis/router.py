@@ -986,7 +986,8 @@ def _cache_pricing_fields(entry: RegistryRow) -> dict[str, object]:
 
 def _params_copy(entry: RegistryRow) -> RegistryParams:
     """A mutable copy of *entry*'s params block."""
-    return cast("RegistryParams", dict(entry.get("params", {})))
+    params = entry.get("params")
+    return params.copy() if params else RegistryParams()
 
 
 def _caching_flags(entry: RegistryRow) -> tuple[bool, bool]:

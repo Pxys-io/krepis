@@ -3123,6 +3123,13 @@ class TestResolveModel:
         assert info["cache_pricing"]["cost_per_1m_input"] == 0.14
         assert info["automatic_prefix_caching"] is True
 
+    def test_null_params_use_default_max_tokens(self, monkeypatch, pinned_registry):
+        pinned_registry.write_text(_PINNED_REGISTRY.replace(
+            "params:\n      max_tokens: 8192\n      structured_outputs: false", "params: null", 1,
+        ))
+        info = self._resolve(monkeypatch, pinned_registry, "in-a-group")
+        assert info["params"] == {"max_tokens": 8192}
+
     def test_conforms_to_the_resolve_schema(
         self, monkeypatch, pinned_registry
     ):
