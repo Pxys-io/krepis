@@ -21,8 +21,7 @@ from typing import Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import JsonSchemaValue
 
-from .model_registry import ExecContext
-from .router import RESOLVE_SCHEMA_VERSION
+from .router import EXEC_CONTEXTS, RESOLVE_SCHEMA_VERSION, WIRE_FORMATS
 
 __all__ = [
     "ResolveCapabilities",
@@ -41,8 +40,6 @@ SCHEMA_ID = (
 
 #: Routes that a resolution can name. The registry's ``route`` field decides.
 ResolveRoute = Literal["litellm_proxy", "egress_proxy", "openrouter", "direct"]
-#: Wire formats a resolution can name. Keep in step with ``krepis.router.WIRE_FORMATS``.
-WireFormat = Literal["anthropic", "openai"]
 #: What kind of name ``model`` and ``deployment_id`` carry.
 WireAddressing = Literal["group", "capability_group", "deployment"]
 #: Which credential the caller must present. Keep in step with the table of secret
@@ -302,7 +299,7 @@ class ResolveContract(BaseModel):
             "exclude_route constraint."
         ),
     )
-    exec_context: Optional[ExecContext] = Field(
+    exec_context: Optional[Literal[EXEC_CONTEXTS]] = Field(  # type: ignore[valid-type]
         default=None,
         description=(
             "The execution context this resolution was performed for. "
@@ -314,7 +311,7 @@ class ResolveContract(BaseModel):
             "a context added there cannot be missing here."
         ),
     )
-    wire: Optional[WireFormat] = Field(
+    wire: Optional[Literal[WIRE_FORMATS]] = Field(  # type: ignore[valid-type]
         default=None,
         description=(
             "The wire format api_base_url speaks. 'anthropic' is the Claude CLI's "
