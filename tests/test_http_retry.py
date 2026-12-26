@@ -330,7 +330,7 @@ def test_call_with_retry_honors_retry_after_hint():
     def rate_limited():
         raise _fake_boto_client_error("ThrottlingException")
 
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="ThrottlingException"):
         call_with_retry(
             rate_limited,
             is_retryable=is_transient_boto_error,

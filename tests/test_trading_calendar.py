@@ -342,5 +342,5 @@ class TestCalendarLowerBound:
                 trading_calendar.is_trading_day(
                     trading_calendar.NYSE_CALENDAR_COVERS_FROM - timedelta(days=1)
                 )
-            except trading_calendar.TradingCalendarExpiredError:  # pragma: no cover
-                raise AssertionError("below-range date raised the EXPIRED error")
+            except trading_calendar.TradingCalendarExpiredError as error:  # pragma: no cover
+                raise AssertionError("below-range date raised the EXPIRED error") from error

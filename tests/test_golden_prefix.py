@@ -115,6 +115,7 @@ def _run_subprocess(seed: str) -> tuple[str, str]:
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     stdout = result.stdout.strip()
     stderr = result.stderr.strip()
@@ -185,6 +186,7 @@ class TestGoldenPrefix:
             capture_output=True,
             text=True,
             timeout=15,
+            check=False,
         )
         broken_digest = result.stdout.strip()
         assert len(broken_digest) == 64, (
@@ -216,6 +218,7 @@ class TestGoldenPrefix:
             capture_output=True,
             text=True,
             timeout=15,
+            check=True,
         )
         broken_digest = result.stdout.strip()
         canonical, _ = _run_subprocess("0")

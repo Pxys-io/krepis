@@ -112,7 +112,8 @@ def api_projection(path: Path) -> bytes:
     keys = [cast(ScalarNode, key) for key, _ in root.value]
     starts = [key.start_mark.index for key in keys] + [len(text)]
     kept = text[:starts[0]] + "".join(
-        text[start:end] for key, start, end in zip(keys, starts, starts[1:]) if key.value not in PRIVATE_SECTIONS)
+        # Each section ends where the next starts; the extra start is the end of the text.
+        text[start:end] for key, start, end in zip(keys, starts, starts[1:], strict=False) if key.value not in PRIVATE_SECTIONS)
     if yaml_document(kept) != {name: value for name, value in sections.items() if name not in PRIVATE_SECTIONS}:
         raise ValueError("the projection would lose or change a section")
     return kept.encode("utf-8")

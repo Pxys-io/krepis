@@ -380,7 +380,7 @@ class TestParseRegistry:
             "ultra": "ultra-glm-5.2",
         }
         model_names = {m["model_name"] for m in model_list}
-        for alias, target in aliases.items():
+        for target in aliases.values():
             assert target in model_names
 
     def test_no_deployment_is_named_with_a_bare_group_name(self, registry_file):
@@ -1431,7 +1431,7 @@ class TestCLIResolveShellEnv:
                 + 'echo "AUTH_TYPE=$AUTH_TYPE"\n'
             )
             proc = subprocess.run(
-                ["/bin/sh", "-c", script], capture_output=True, text=True, timeout=10
+                ["/bin/sh", "-c", script], capture_output=True, text=True, timeout=10, check=False
             )
             assert proc.returncode == 0, proc.stderr
             assert "RESOLVED_MODEL=deepseek-v4-pro" in proc.stdout
@@ -1463,7 +1463,7 @@ class TestCLIResolveShellEnv:
                     "argv",
                     ["krepis.router", "resolve-shell-env", "not-a-real-group"],
                 ):
-                    with pytest.raises(Exception):
+                    with pytest.raises(ValueError, match="'not-a-real-group' not found"):
                         _router._cli()
             captured = capsys.readouterr()
             assert captured.out == ""

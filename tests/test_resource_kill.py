@@ -241,6 +241,7 @@ class TestCli:
             [sys.executable, "-m", "krepis.resource_kill", "classify", *args],
             capture_output=True,
             text=True,
+            check=False,
         )
 
     def test_exit_zero_and_cause_on_stdout_when_classified(self):

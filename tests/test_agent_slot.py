@@ -1403,7 +1403,7 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
     events = [{"event_id": "slot-abc-dm-merged", "kind": "dm", "text": prompts[0].text},
               {"event_id": "slot-abc-ch-merged", "kind": "mention", "text": prompts[0].text}]
     results = [{"event_id": e["event_id"], "status": "delivered", "reply": r, "seconds": 3}
-               for e, r in zip(events, (dm, mention))]
+               for e, r in zip(events, (dm, mention), strict=True)]
     cases = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts),
                        compared=frozenset({"merged"}))
     assert [reply_check.PAIR_CHECK in c["failed"] for c in cases] == [not agrees] * 2

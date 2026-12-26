@@ -38,6 +38,7 @@ def test_swallowed_request():
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output

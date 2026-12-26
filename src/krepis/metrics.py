@@ -121,7 +121,7 @@ def derive_trend_decoration(
     if not values or len(values) < 2:
         return "→"
     window = values[-4:]
-    steps = [b - a for a, b in zip(window, window[1:])]
+    steps = [b - a for a, b in zip(window, window[1:], strict=False)]  # each with the next: the last has none
     if not higher_is_better:
         steps = [-s for s in steps]
 

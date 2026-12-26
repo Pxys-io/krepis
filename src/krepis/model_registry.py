@@ -880,7 +880,7 @@ class Keyword(Strict):
         if current.until is not None or any(version.until is None for version in earlier):
             raise refused("only the first version has no until")
         if any(version.until and version.until < version.since for version in earlier) or any(
-                newer.since < older.since for newer, older in zip(self.versions, earlier)):
+                newer.since < older.since for newer, older in zip(self.versions, earlier, strict=False)):  # the oldest has none
             raise refused("versions must be in order, the newest first")
         names = [entry.offered_as for entry in (*self.versions, *self.skip)]
         try:
