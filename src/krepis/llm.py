@@ -39,6 +39,7 @@ from krepis.anthropic_payload import (
     build_messages_payload,
     build_web_search_tool,
 )
+from krepis.cost import usage_count, usage_field
 from krepis.llm_config import (
     ROUTER_EDGE_PROVIDER,
     TRANSPORT_ANTHROPIC,
@@ -2293,31 +2294,19 @@ class LLMClient:
         usage.output_tokens += int(getattr(u, "completion_tokens", 0) or 0)
         # Can be a raw dict behind a proxy, where ``getattr`` would silently
         # return the default.
-        completion_details = getattr(u, "completion_tokens_details", None)
-        if isinstance(completion_details, dict):
-            usage.reasoning_tokens += int(
-                cast(Mapping[str, int | str | float | None], completion_details).get("reasoning_tokens", 0) or 0
-            )
-        elif completion_details is not None:
-            usage.reasoning_tokens += int(
-                getattr(completion_details, "reasoning_tokens", 0) or 0
-            )
-        details = getattr(u, "prompt_tokens_details", None)
-        if details is not None:
-            usage.cache_read_tokens += int(getattr(details, "cached_tokens", 0) or 0)
+        completion_details = usage_field(u, "completion_tokens_details")
+        usage.reasoning_tokens += usage_count(completion_details, "reasoning_tokens")
+        details = usage_field(u, "prompt_tokens_details")
+        usage.cache_read_tokens += usage_count(details, "cached_tokens")
         # DeepSeek reports its cache counters at the top level of the usage.
         usage.cache_read_tokens += int(getattr(u, "prompt_cache_hit_tokens", 0) or 0)
         usage.prompt_cache_miss_tokens += int(getattr(u, "prompt_cache_miss_tokens", 0) or 0)
         # OpenRouter's count of server-side searches. The SDK does not declare
         # this field and keeps it as a plain dict, so ``getattr`` alone would
         # always read 0.
-        stu = getattr(u, "server_tool_use_details", None)
-        if isinstance(stu, dict):
-            usage.web_search_requests += int(cast(Mapping[str, int | str | float | None], stu).get("web_search_requests", 0) or 0)
-        elif stu is not None:
-            usage.web_search_requests += int(
-                getattr(stu, "web_search_requests", 0) or 0
-            )
+        stu = usage_field(u, "server_tool_use_details")
+        if stu is not None:
+            usage.web_search_requests += usage_count(stu, "web_search_requests")
         else:
             usage.web_search_requests += int(getattr(u, "web_search_requests", 0) or 0)
         _add_provider_cost(
