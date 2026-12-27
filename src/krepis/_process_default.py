@@ -14,7 +14,7 @@ The environment is the memo key: a process has one sink per run, so a lane that 
 gets the same buffer back rather than one PUT per call. The builder runs only when the process's bucket, prefix, run
 id or extra variable changed, and the replaced sink is flushed under the run id it was built for.
 
-The modules supply the builder and the counter text. A replaced S3 sink releases its exit hook once drained.
+The modules supply the builder and the counter text.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import threading
 from collections.abc import Callable
 from typing import Generic, Optional, TypeVar, cast
 
-from krepis._s3_sink import P, R, BufferedS3Sink
+from krepis._s3_sink import P, R
 
 __all__ = ["ProcessDefault"]
 
@@ -110,8 +110,6 @@ class ProcessDefault(Generic[S]):
         if previous is not None:
             try:
                 self._flush_sink(previous)
-                if isinstance(previous, BufferedS3Sink):
-                    previous.unregister_if_empty()
             except Exception as exc:  # noqa: BLE001 — replacing the sink must not fail on telemetry
                 self._logger.error("%s: flush of replaced sink failed: %s", self._label, exc)
         return sink

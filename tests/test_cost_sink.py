@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import threading
-import weakref
 
 import pytest
 
@@ -369,9 +368,6 @@ class TestDefaultSinkFromEnv:
         second = default_sink_from_env(s3_client=s3)
         assert second is not first
         assert second.run_id == "two"
-        replaced = weakref.ref(first)
-        del first
-        assert replaced() is None, "the exit hook still holds the flushed sink"
         second(_record(callsite_id="c"))
         second.flush()
         keys = [p["Key"] for p in s3.puts]
