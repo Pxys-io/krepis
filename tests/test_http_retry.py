@@ -100,6 +100,74 @@ def _session(*side_effect):
 _NOSLEEP = lambda *_a, **_k: None  # noqa: E731
 
 
+def test_network_failures_sleep_exactly_between_attempts():
+    # Without the sleep a provider is hit many times within a second.
+    delays: list[float] = []
+    s = _session(requests.ConnectionError("a"), requests.ConnectionError("b"), _resp(200))
+    out = request_with_retry("https://x", session=s, max_attempts=5, sleep=delays.append)
+    assert out.status_code == 200
+    assert s.request.call_count == 3
+    assert len(delays) == 2
+
+
+def test_transient_statuses_sleep_exactly_between_attempts():
+    delays: list[float] = []
+    s = _session(_resp(503), _resp(503), _resp(200))
+    out = request_with_retry("https://x", session=s, max_attempts=5, sleep=delays.append)
+    assert out.status_code == 200
+    assert s.request.call_count == 3
+    assert len(delays) == 2
+
+
+def test_no_sleep_after_the_last_attempt_returns_a_transient_status():
+    # A sleep after the final attempt is a wait for a request that never comes.
+    delays: list[float] = []
+    s = _session(_resp(503), _resp(503))
+    out = request_with_retry("https://x", session=s, max_attempts=2, sleep=delays.append)
+    assert out.status_code == 503
+    assert s.request.call_count == 2
+    assert len(delays) == 1
+
+
+def test_no_sleep_after_the_last_attempt_raises_a_network_error():
+    delays: list[float] = []
+    s = _session(requests.ConnectionError("a"), requests.ConnectionError("b"))
+    with pytest.raises(HttpRetryError):
+        request_with_retry("https://x", session=s, max_attempts=2, sleep=delays.append)
+    assert s.request.call_count == 2
+    assert len(delays) == 1
+
+
+def test_honor_retry_after_false_ignores_the_header():
+    # With the flag off the wait is the exponential term (attempt 0: 1s + <1s
+    # of jitter), not the 5s the header asks for.
+    delays: list[float] = []
+    s = _session(_resp(429, {"Retry-After": "5"}), _resp(200))
+    out = request_with_retry(
+        "https://x", session=s, max_attempts=3, honor_retry_after=False,
+        sleep=delays.append,
+    )
+    assert out.status_code == 200
+    assert len(delays) == 1
+    assert 1.0 <= delays[0] < 2.0
+
+
+def test_max_attempts_one_asks_once_without_sleeping():
+    # max_attempts=1 is a valid limit: one ask, no retry, no wait.
+    delays: list[float] = []
+    s = _session(_resp(200))
+    out = request_with_retry("https://x", session=s, max_attempts=1, sleep=delays.append)
+    assert out.status_code == 200
+    assert s.request.call_count == 1
+    assert delays == []
+
+    s2 = _session(_resp(503))
+    out2 = request_with_retry("https://x", session=s2, max_attempts=1, sleep=delays.append)
+    assert out2.status_code == 503
+    assert s2.request.call_count == 1
+    assert delays == []
+
+
 def test_success_first_try_returns_response():
     s = _session(_resp(200))
     out = request_with_retry("https://x", session=s, sleep=_NOSLEEP, label="x")
@@ -256,28 +324,66 @@ def test_custom_transient_status_set():
 # ── call_with_retry + transient classifiers ──────────────────────────────────
 
 
-def _fake_google_service_unavailable(
-    msg: str = "503 The service is currently unavailable.",
+def _fake_google_error(
+    name: str = "ServiceUnavailable",
+    module: str = "google.api_core.exceptions",
 ) -> BaseException:
-    cls = type("ServiceUnavailable", (Exception,), {"__module__": "google.api_core.exceptions"})
-    return cls(msg)
+    # Compared by name, so that the google packages are not needed here.
+    cls = type(name, (Exception,), {"__module__": module})
+    return cls("503 The service is currently unavailable.")
 
 
-def _fake_boto_client_error(code: str) -> BaseException:
-    cls = type("ClientError", (Exception,), {"__module__": "botocore.exceptions"})
+def _fake_boto_error(
+    code: str = "ThrottlingException",
+    name: str = "ClientError",
+    module: str = "botocore.exceptions",
+    *,
+    response: bool = True,
+) -> BaseException:
+    cls = type(name, (Exception,), {"__module__": module})
     exc = cls(f"An error occurred ({code})")
-    exc.response = {"Error": {"Code": code, "Message": "boom"}}  # type: ignore[attr-defined]
+    if response:  # a real ClientError always carries the provider's error mapping
+        exc.response = {"Error": {"Code": code, "Message": "boom"}}  # type: ignore[attr-defined]
     return exc
 
 
 def test_is_transient_google_error_matches_api_core_names():
-    assert is_transient_google_error(_fake_google_service_unavailable())
+    assert is_transient_google_error(_fake_google_error())
     assert not is_transient_google_error(ValueError("bad voice"))
 
 
+def test_is_transient_google_error_requires_the_api_core_module():
+    # The right name from another module is not a google.api_core error.
+    assert not is_transient_google_error(_fake_google_error(module="myapp.errors"))
+    assert not is_transient_google_error(_fake_google_error(module="google.cloud.exceptions"))
+
+
+def test_is_transient_google_error_requires_a_transient_name():
+    # A google.api_core error that is not passing must not be retried.
+    assert not is_transient_google_error(_fake_google_error(name="NotFound"))
+    assert not is_transient_google_error(_fake_google_error(name="PermissionDenied"))
+
+
 def test_is_transient_boto_error_matches_throttle_codes():
-    assert is_transient_boto_error(_fake_boto_client_error("ThrottlingException"))
-    assert not is_transient_boto_error(_fake_boto_client_error("AccessDeniedException"))
+    assert is_transient_boto_error(_fake_boto_error("ThrottlingException"))
+    assert not is_transient_boto_error(_fake_boto_error("AccessDeniedException"))
+
+
+def test_is_transient_boto_error_requires_the_botocore_module():
+    # A class named ClientError carrying a throttle code, but not botocore's.
+    assert not is_transient_boto_error(_fake_boto_error("ThrottlingException", module="myapp.errors"))
+
+
+def test_is_transient_boto_error_requires_a_client_error():
+    # botocore's per-service exceptions subclass ClientError and carry a
+    # response; they are not the bare ClientError this classifier is for.
+    assert not is_transient_boto_error(
+        _fake_boto_error("ThrottlingException", name="ThrottlingException", module="botocore.errorfactory"),
+    )
+
+
+def test_is_transient_boto_error_without_a_response_is_not_transient():
+    assert not is_transient_boto_error(_fake_boto_error("ThrottlingException", response=False))
 
 
 def test_call_with_retry_succeeds_after_transient_blip():
@@ -286,7 +392,7 @@ def test_call_with_retry_succeeds_after_transient_blip():
     def flaky():
         calls["n"] += 1
         if calls["n"] < 3:
-            raise _fake_google_service_unavailable()
+            raise _fake_google_error()
         return "ok"
 
     out = call_with_retry(
@@ -301,7 +407,7 @@ def test_call_with_retry_succeeds_after_transient_blip():
 
 def test_call_with_retry_raises_after_exhaustion():
     def always_503():
-        raise _fake_google_service_unavailable()
+        raise _fake_google_error()
 
     with pytest.raises(Exception, match="503"):
         call_with_retry(
@@ -313,22 +419,62 @@ def test_call_with_retry_raises_after_exhaustion():
 
 
 def test_call_with_retry_skips_non_retryable():
+    # A deterministic error is raised on the first call: repeating it cannot work.
+    calls = {"n": 0}
+
     def deterministic():
+        calls["n"] += 1
         raise ValueError("deterministic")
 
+    delays: list[float] = []
     with pytest.raises(ValueError, match="deterministic"):
         call_with_retry(
             deterministic,
             is_retryable=is_transient_google_error,
-            sleep=_NOSLEEP,
+            max_attempts=5,
+            sleep=delays.append,
         )
+    assert calls["n"] == 1 and delays == []
+
+
+def test_call_with_retry_max_attempts_one_asks_once():
+    # max_attempts=1 is a valid limit: one call, no retry, no wait.
+    calls = {"n": 0}
+    delays: list[float] = []
+
+    def once():
+        calls["n"] += 1
+        return "ok"
+
+    out = call_with_retry(
+        once, is_retryable=is_transient_google_error, max_attempts=1, sleep=delays.append,
+    )
+    assert out == "ok" and calls["n"] == 1 and delays == []
+
+
+def test_call_with_retry_with_one_attempt_raises_at_once():
+    calls = {"n": 0}
+    delays: list[float] = []
+
+    def always_503():
+        calls["n"] += 1
+        raise _fake_google_error()
+
+    with pytest.raises(Exception, match="503"):
+        call_with_retry(
+            always_503,
+            is_retryable=is_transient_google_error,
+            max_attempts=1,
+            sleep=delays.append,
+        )
+    assert calls["n"] == 1 and delays == []
 
 
 def test_call_with_retry_honors_retry_after_hint():
     delays: list[float] = []
 
     def rate_limited():
-        raise _fake_boto_client_error("ThrottlingException")
+        raise _fake_boto_error("ThrottlingException")
 
     with pytest.raises(Exception, match="ThrottlingException"):
         call_with_retry(
@@ -344,3 +490,4 @@ def test_call_with_retry_honors_retry_after_hint():
 def test_call_with_retry_max_attempts_must_be_positive():
     with pytest.raises(ValueError, match="max_attempts must be >= 1"):
         call_with_retry(lambda: 1, is_retryable=lambda _e: True, max_attempts=0)
+
