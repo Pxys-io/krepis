@@ -16,6 +16,10 @@ class Unmeasured(Exception):
     """An input was missing or empty; the message names what was not measured."""
 
 
+class Partial(Unmeasured):
+    """Everything was read, written and exported, and a day that was due is not complete."""
+
+
 class Busy(Exception):
     """Another run holds the lock, and with it what it publishes and the check record."""
 
@@ -35,8 +39,8 @@ class Connection(Protocol):
 def _sql(name: str, settings: DailySettings) -> str:
     text = Path(__file__).with_name(name).read_text(encoding="utf-8")
     return (text.replace("{schema}", settings.table.split(".")[0]).replace("{table}", settings.table)
-            .replace("{trace_table}", settings.trace_table).replace("{view}", settings.view)
-            .replace("{console_schema}", settings.console_schema))
+            .replace("{trace_table}", settings.trace_table).replace("{router_calls_table}", settings.router_calls_table)
+            .replace("{view}", settings.view).replace("{console_schema}", settings.console_schema))
 
 
 def lock(connection: Connection, settings: DailySettings) -> None:
@@ -59,7 +63,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
         now: datetime, since: date | None = None) -> str:
     """Compute the days that `days.sql` picks, and export. The caller holds `lock`.
 
-    Raises Unmeasured, after exporting, while a day that was due is partial, or a source holds fewer calls for it than were
+    Raises Partial, after exporting, while a day that was due is partial, or a source holds fewer calls for it than were
     stored.
     """
     cursor = connection.cursor()
@@ -93,5 +97,5 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     if kept:
         problems.append(f"stored days kept, a source has fewer calls for them than before: {_span(kept)}")
     if problems:
-        raise Unmeasured("; ".join(problems) + earlier)
+        raise Partial("; ".join(problems) + earlier)
     return f"wrote {_span(written)}; {len(rows)} row(s) exported{earlier}"

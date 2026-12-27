@@ -51,21 +51,241 @@ import os
 import re
 import sys
 import urllib.parse
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, cast, get_args
+from typing import TYPE_CHECKING, Literal, NotRequired, Optional, Protocol, TextIO, TypedDict, TypeVar, cast, get_args
 
 if TYPE_CHECKING:
+    from _thread import LockType
+
     from .cursor_runner import AgentResult
+    from krepis.llm_config import ModelSpec
+    from krepis.model_registry import RegistryMapping
 
 from krepis import thinking as _th
 from krepis.model_registry import ExecContext
 
-if TYPE_CHECKING:
-    from krepis.llm_config import ModelSpec
-    from krepis.model_registry import RegistryMapping
-
 logger = logging.getLogger(__name__)
+
+
+class RegistryCapabilities(TypedDict, total=False):
+    """A registry row's ``capabilities`` block (``model_registry.Capabilities``)."""
+
+    web_search: bool | None
+    tool_choice: bool | None
+    prompt_caching: bool | None
+    automatic_prefix_caching: bool | None
+    batches: bool | None
+    streaming: bool | None
+    cache_min_tokens: int | None
+    cache_min_tokens_source: str | None
+    cache_ttl_seconds: int | None
+    # Forward-compatible single enum the registry is moving to; read first by
+    # `_caching_flags` before falling back to the two legacy booleans.
+    caching_mechanism: str | None
+
+
+class RegistryParams(TypedDict, total=False):
+    """A registry row's ``params`` block (``model_registry.RequestParams``)."""
+
+    max_tokens: int
+    structured_outputs: bool | None
+    reasoning: dict[str, object] | None
+    thinking: dict[str, object] | None
+    cache_control: bool | None
+    store: bool | None
+
+
+class RegistryRow(TypedDict):
+    """One API deployment row as ``model_registry.ModelRow`` defines it."""
+
+    id: str
+    name: str
+    provider: str
+    route: str
+    model: str
+    status: str
+    reachable_from: list[str]
+    endpoints: dict[str, str]
+    params: RegistryParams
+    capabilities: RegistryCapabilities
+    execution_transport: NotRequired[str | None]
+    native_egress: NotRequired[bool | None]
+    chaos_probe: NotRequired[bool | None]
+    api_key_env: NotRequired[str | None]
+    api_base: NotRequired[str | None]
+    upstream_host: NotRequired[str | None]
+    openrouter_provider_pinning: NotRequired[dict[str, object] | None]
+    rpm: NotRequired[int | None]
+    tpm: NotRequired[int | None]
+    cost_per_1m_input: NotRequired[float | None]
+    cost_per_1m_output: NotRequired[float | None]
+    cost_per_1m_cache_read: NotRequired[float | None]
+    cost_per_1m_cache_write: NotRequired[float | None]
+    long_prompt: NotRequired[dict[str, object] | None]
+    max_context_tokens: NotRequired[int | None]
+    max_output_tokens: NotRequired[int | None]
+    pricing_overrides: NotRequired[dict[str, str]]
+    thinking: NotRequired[dict[str, object] | str | None]
+    group: NotRequired[str | None]
+    group_role: NotRequired[str | None]
+    excluded_from_group: NotRequired[str | None]
+    excluded_from_group_reason: NotRequired[str | None]
+    notes: NotRequired[str | None]
+
+
+_EMPTY_ROW: RegistryRow = cast("RegistryRow", {})
+
+
+class SkippedEntry(TypedDict):
+    """One registry entry the resolver did not use, and why."""
+
+    registry_id: str
+    provider: str
+    reason: str
+
+
+class RouteThinking(TypedDict):
+    """The chosen thinking level and its request-body fields."""
+
+    level: str
+    params: dict[str, object]
+
+
+class Route(TypedDict):
+    """The resolve-contract dict described by ``resolve_schema.json``."""
+
+    schema_version: int
+    model: str
+    display_name: str
+    provider: str
+    route: str
+    api_base_url: str
+    deployment_id: str
+    auth_token_type: str
+    group: str
+    registry_id: str
+    capabilities: RegistryCapabilities
+    params: RegistryParams
+    wire_addressing: NotRequired[str | None]
+    anthropic_base_url: NotRequired[str | None]
+    primary_model: NotRequired[str | None]
+    primary_registry_id: NotRequired[str | None]
+    upstream_host: NotRequired[str | None]
+    thinking_levels: NotRequired[dict[str, object] | str | None]
+    thinking: NotRequired[RouteThinking]
+    cache_pricing: NotRequired[dict[str, object] | None]
+    supports_prompt_caching: NotRequired[bool | None]
+    automatic_prefix_caching: NotRequired[bool | None]
+    supports_automatic_prefix_caching: NotRequired[bool | None]
+    skipped_entries: NotRequired[list[SkippedEntry]]
+    exec_context: NotRequired[str | None]
+    wire: NotRequired[str | None]
+    primary_deployment_id: NotRequired[str | None]
+
+
+class NativeRoute(TypedDict):
+    """The route subset returned by :func:`_native_egress_route`."""
+
+    registry_id: str
+    route: str
+    provider: str
+    api_base_url: str
+    deployment_id: str
+    wire: str
+    upstream_host: str
+    thinking_levels: dict[str, object] | str
+    cache_pricing: dict[str, object]
+    thinking: NotRequired[RouteThinking]
+
+
+_RouteT = TypeVar("_RouteT", Route, NativeRoute)
+
+
+class DeploymentParams(TypedDict):
+    """The ``litellm_params`` mapping for one Router deployment."""
+
+    model: str
+    api_key: str
+    api_base: NotRequired[str]
+    extra_headers: NotRequired[dict[str, str]]
+    max_tokens: NotRequired[int]
+    extra_body: NotRequired[dict[str, object]]
+    rpm: NotRequired[int | None]
+    tpm: NotRequired[int]
+
+
+class Deployment(TypedDict):
+    """One entry in ``litellm.Router(model_list=...)``."""
+
+    model_name: str
+    litellm_params: DeploymentParams
+
+
+FallbackMap = dict[str, list[str]]
+
+
+class _SSMParameter(TypedDict):
+    Value: str
+
+
+class _SSMParameterResponse(TypedDict):
+    Parameter: _SSMParameter
+
+
+class _SSMClient(Protocol):
+    def get_parameter(
+        self, *, Name: str, WithDecryption: bool
+    ) -> _SSMParameterResponse: ...
+
+
+class _AppConfigBody(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _AppConfigSession(TypedDict):
+    InitialConfigurationToken: str
+
+
+class _AppConfigResponse(TypedDict):
+    Configuration: _AppConfigBody
+    NextPollIntervalInSeconds: NotRequired[int]
+
+
+class _AppConfigClient(Protocol):
+    def start_configuration_session(
+        self,
+        *,
+        ApplicationIdentifier: str,
+        ConfigurationProfileIdentifier: str,
+        EnvironmentIdentifier: str,
+        RequiredMinimumPollIntervalInSeconds: int,
+    ) -> _AppConfigSession: ...
+
+    def get_latest_configuration(
+        self, *, ConfigurationToken: str
+    ) -> _AppConfigResponse: ...
+
+
+class _Router(Protocol):
+    model_list: list[Deployment]
+    fallbacks: list[FallbackMap]
+    model_group_alias: dict[str, str | dict[str, str]]
+    cooldown_deployments: Mapping[str, object]
+
+    def __init__(
+        self,
+        *,
+        model_list: list[Deployment],
+        fallbacks: list[FallbackMap],
+        model_group_alias: dict[str, str],
+    ) -> None: ...
+
+
+class _LitellmFallbackBase(Protocol):
+    async def async_function_with_fallbacks_common_utils(
+        self, e: Exception, disable_fallbacks: bool | None, *args: object, **kwargs: object
+    ) -> object: ...
 
 # ── Resolution contract version ──────────────────────────────────────────
 # The dict returned by resolve_group_structured() / `resolve <group> --json`
@@ -110,7 +330,7 @@ def capability_group_name(group: str, capabilities: Iterable[str]) -> str:
     return f"{group}-{CAPABILITY_NAME_INFIX}-" + "-".join(sorted(capabilities))
 
 
-def _capability_subsets() -> list:
+def _capability_subsets() -> list[tuple[str, ...]]:
     """Every non-empty subset of :data:`ROUTABLE_CAPABILITIES`, each sorted.
 
     A consumer may declare more than one capability at once, so a name it can
@@ -121,7 +341,7 @@ def _capability_subsets() -> list:
     from . import model_registry as _mr
 
     caps = tuple(sorted(_mr.ROUTABLE_CAPABILITIES))
-    out = []
+    out: list[tuple[str, ...]] = []
     for r in range(1, len(caps) + 1):
         out.extend(itertools.combinations(caps, r))
     return out
@@ -150,7 +370,7 @@ _DEPRECATED_RESOLVE_ALIASES = (
 )
 
 
-def _with_compat_aliases(info: dict) -> dict:
+def _with_compat_aliases(info: Route) -> Route:
     """Add deprecated field aliases to a resolve-contract dict.
 
     Keeps consumers that have not yet migrated working through one release,
@@ -305,7 +525,7 @@ def _resolve_exec_context(exec_context: str | None = None) -> str:
     return ctx
 
 
-def _entry_reachable_from(entry: RegistryMapping, exec_context: str) -> bool:
+def _entry_reachable_from(entry: RegistryRow, exec_context: str) -> bool:
     """Thin alias for :func:`krepis.model_registry.entry_reachable_from`.
 
     The predicate itself — including the rule that an entry declaring no
@@ -319,7 +539,7 @@ def _entry_reachable_from(entry: RegistryMapping, exec_context: str) -> bool:
     return _mr.entry_reachable_from(entry, exec_context)
 
 
-def _entry_endpoint(entry: dict, wire: str) -> str:
+def _entry_endpoint(entry: RegistryRow, wire: str) -> str:
     """Return *entry*'s declared base URL for the *wire* format.
 
     The registry owns endpoints, so this reads them rather than deciding them:
@@ -348,18 +568,20 @@ def _entry_endpoint(entry: dict, wire: str) -> str:
                 return override
 
     # 2. Declared per-wire endpoint.
-    endpoints = entry.get("endpoints")
+    endpoints = cast("object", entry.get("endpoints"))
     if isinstance(endpoints, dict):
-        if wire in endpoints:
-            return endpoints[wire] or ""
+        declared = cast("dict[str, str]", endpoints)
+        if wire in declared:
+            return declared[wire] or ""
         raise ValueError(
             f"registry entry {entry.get('id', '<unknown>')!r} declares no "
-            f"{wire!r}-wire endpoint (declared: {sorted(endpoints)})"
+            f"{wire!r}-wire endpoint (declared: {sorted(declared)})"
         )
 
     # 3. Pre-`endpoints` spelling: bare `api_base` is the OpenAI-wire endpoint.
-    if wire == WIRE_OPENAI and entry.get("api_base"):
-        return entry["api_base"]
+    api_base = entry.get("api_base")
+    if wire == WIRE_OPENAI and api_base:
+        return api_base
 
     raise ValueError(
         f"registry entry {entry.get('id', '<unknown>')!r} "
@@ -533,7 +755,7 @@ def _litellm_master_key_from_ssm(name: str = "LITELLM_MASTER_KEY") -> Optional[s
             param = f"{SSM_PREFIX.rstrip('/')}/{name}"
 
     try:
-        import boto3  # noqa: PLC0415 - optional, resolved at call time
+        import boto3  # noqa: PLC0415 - optional, resolved at call time  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
     except ImportError:
         logger.warning(
             "LiteLLM master key: boto3 is not installed, so SSM parameter %r "
@@ -544,7 +766,7 @@ def _litellm_master_key_from_ssm(name: str = "LITELLM_MASTER_KEY") -> Optional[s
     try:
         from krepis.aws_region import resolve_region
 
-        _ssm = boto3.client("ssm", region_name=resolve_region())
+        _ssm = cast("_SSMClient", boto3.client("ssm", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         _val = _ssm.get_parameter(
             Name=param, WithDecryption=True)["Parameter"]["Value"].strip()
     except Exception as exc:  # noqa: BLE001 - reason is logged, see docstring
@@ -599,9 +821,10 @@ _APPCONFIG_ENV_APPLICATION = "KREPIS_APPCONFIG_APPLICATION"
 _APPCONFIG_ENV_CONFIG_PROFILE = "KREPIS_APPCONFIG_CONFIG_PROFILE"
 _APPCONFIG_ENV_ENVIRONMENT = "KREPIS_APPCONFIG_ENVIRONMENT"
 
-# Cache: the temp file path and its next-poll time (monotonic seconds).
+# Cache: the temp file path, when it was polled and when to poll next (monotonic seconds).
 # Thread-safe behind _router_lock (reused from the Router singleton).
 _appconfig_cached_path: Optional[Path] = None
+_appconfig_polled_s: float = 0.0
 _appconfig_next_poll_s: float = 0.0
 # Minimum poll interval enforced by AppConfig (the service returns a
 # RequiredMinimumPollIntervalInSeconds on start_configuration_session).
@@ -621,7 +844,7 @@ def _find_registry_from_appconfig() -> Optional[Path]:
     callers don't race on the cache file.  Errors are logged and swallowed —
     an existing cached registry can still be served on polling errors.
     """
-    global _appconfig_cached_path, _appconfig_next_poll_s
+    global _appconfig_cached_path, _appconfig_polled_s, _appconfig_next_poll_s
 
     app_id = os.environ.get(_APPCONFIG_ENV_APPLICATION)
     if not app_id:
@@ -650,9 +873,9 @@ def _find_registry_from_appconfig() -> Optional[Path]:
 
         # ── Cache miss or expired — poll AppConfig ───────────────────────
         try:
-            import boto3 as _boto3
+            import boto3 as _boto3  # noqa: PLC0415 - optional, resolved at call time  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
             from krepis.aws_region import resolve_region
-            client = _boto3.client("appconfigdata", region_name=resolve_region())
+            client = cast("_AppConfigClient", _boto3.client("appconfigdata", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
 
             # Start a configuration session.
             session = client.start_configuration_session(
@@ -693,6 +916,7 @@ def _find_registry_from_appconfig() -> Optional[Path]:
             cache_file.write_bytes(content)
 
             _appconfig_cached_path = cache_file
+            _appconfig_polled_s = now
             _appconfig_next_poll_s = now + max(
                 poll_interval, _APPCONFIG_MIN_POLL_SECONDS
             )
@@ -739,11 +963,9 @@ def _find_registry_from_appconfig() -> Optional[Path]:
             ):
                 logger.warning(
                     "AppConfig unreachable; serving stale cached registry "
-                    "from %s (last poll was %ss ago)",
+                    "from %s (last poll was %ds ago)",
                     _appconfig_cached_path,
-                    now - (_appconfig_next_poll_s - poll_interval)
-                    if poll_interval
-                    else "unknown",
+                    now - _appconfig_polled_s,
                 )
                 return _appconfig_cached_path
             return None
@@ -751,7 +973,24 @@ def _find_registry_from_appconfig() -> Optional[Path]:
 
 # ── CLI endpoint helpers ──────────────────────────────────────────────────
 
-def _caching_flags(entry: dict) -> tuple[bool, bool]:
+def _cache_pricing_fields(entry: RegistryRow) -> dict[str, object]:
+    """Copy the price fields *entry* declares, keeping only present keys."""
+    from . import model_registry as _mr
+
+    out: dict[str, object] = {}
+    for key in _mr.ROW_PRICE_KEYS:
+        if key in entry:
+            out[key] = cast("object", entry[key])
+    return out
+
+
+def _params_copy(entry: RegistryRow) -> RegistryParams:
+    """A mutable copy of *entry*'s params block."""
+    params = entry.get("params")
+    return params.copy() if params else RegistryParams()
+
+
+def _caching_flags(entry: RegistryRow) -> tuple[bool, bool]:
     """Return ``(explicit_breakpoints, automatic_prefix)`` for one model entry.
 
     The two caching mechanisms are **mutually exclusive** and impose opposite
@@ -801,7 +1040,7 @@ def _caching_flags(entry: dict) -> tuple[bool, bool]:
     return explicit, automatic
 
 
-def _cli_deployment_id(entry: dict) -> str:
+def _cli_deployment_id(entry: RegistryRow) -> str:
     """Return the model string to set as the CLI model identifier.
 
     * For *egress_proxy* routes: bare model name (e.g. ``deepseek-v4-flash``)
@@ -828,7 +1067,7 @@ def _cli_deployment_id(entry: dict) -> str:
 
 def _parse_registry(
     path: Path, openrouter_key: str = ""
-) -> tuple[list[dict], list[dict], dict[str, str]]:
+) -> tuple[list[Deployment], list[FallbackMap], dict[str, str]]:
     """Parse LLM_MODEL_REGISTRY.yaml into litellm Router config.
 
     Returns ``(model_list, fallbacks, group_aliases)`` ready for
@@ -861,8 +1100,8 @@ def _parse_registry(
 
     registry = _mr.load_registry(path)
 
-    model_list: list[dict] = []
-    fallbacks: list[dict] = []
+    model_list: list[Deployment] = []
+    fallbacks: list[FallbackMap] = []
     group_aliases: dict[str, str] = {}
     seen_models: set[str] = set()
 
@@ -872,14 +1111,19 @@ def _parse_registry(
         fallback_chain: list[str] = []
         primary_name: str | None = None
         for mid in live_ids:
-            entry = registry.models[mid]
+            entry: RegistryRow = cast("RegistryRow", registry.models[mid])
 
             # All deployments get the qualified name — "low-deepseek-v4-flash",
             # "low-gemini-2.5-flash", … The FIRST live entry is the primary;
             # the bare group name aliases to it below.
             model_name = f"{group_name}-{mid}"
-            litellm_params = _mr.deployment_params(
-                entry, api_key_style="value", api_key_overrides=overrides
+            litellm_params: DeploymentParams = cast(
+                "DeploymentParams",
+                _mr.deployment_params(
+                    cast("RegistryMapping", entry),
+                    api_key_style="value",
+                    api_key_overrides=overrides,
+                ),
             )
             # rpm/tpm are per-surface rendering, not registry facts, so
             # deployment_params leaves them out. The in-process Router honours
@@ -959,7 +1203,7 @@ def _parse_registry(
 _LITELLM_LOGGER_NAMES = ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy")
 
 
-class _StderrOnlyHandler(logging.StreamHandler):
+class _StderrOnlyHandler(logging.StreamHandler[TextIO]):
     """A stream handler pinned to whatever ``sys.stderr`` is at emit time.
 
     Deliberately resolves the stream per record, exactly as litellm's own
@@ -1010,7 +1254,7 @@ def _pin_litellm_logs_to_stderr() -> None:
             log.addHandler(replacement)
 
 
-def _contract_aware_router_class() -> Any:
+def _contract_aware_router_class() -> type[_Router]:
     """Return a :class:`litellm.Router` subclass that never fails a 4xx over.
 
     litellm's fallback layer catches ``Exception`` and tries the next
@@ -1029,7 +1273,7 @@ def _contract_aware_router_class() -> Any:
     Built as a factory rather than a module-level class so importing
     :mod:`krepis.router` does not import litellm.
     """
-    from litellm import Router as _BaseRouter
+    from litellm.router import Router as _BaseRouter
 
     from .llm_errors import raise_if_permanent_contract_error
 
@@ -1044,8 +1288,8 @@ def _contract_aware_router_class() -> Any:
         # helper both all-keyword and all-positional, and its parameter list moves
         # between releases, so mirroring it would pin a litellm version here.
         async def async_function_with_fallbacks_common_utils(  # type: ignore[override]
-            self, e: Exception, disable_fallbacks: bool, *args: Any, **kwargs: Any  # pyright: ignore[reportExplicitAny]
-        ) -> Any:  # pyright: ignore[reportExplicitAny]
+            self, e: Exception, disable_fallbacks: bool | None, *args: object, **kwargs: object
+        ) -> object:
             # litellm calls this helper BOTH all-keyword and all-positional
             # (two call sites, one of each, in the installed release), so the
             # model group is read from whichever form arrived. Only used to
@@ -1054,21 +1298,21 @@ def _contract_aware_router_class() -> Any:
             model_group = kwargs.get("model_group")
             if model_group is None and len(args) > 3 and isinstance(args[3], str):
                 model_group = args[3]
-            raise_if_permanent_contract_error(e, model_group=model_group)
-            return await super().async_function_with_fallbacks_common_utils(
+            raise_if_permanent_contract_error(e, model_group=cast("str | None", model_group))
+            return await cast("_LitellmFallbackBase", super()).async_function_with_fallbacks_common_utils(
                 e, disable_fallbacks, *args, **kwargs
             )
 
-    return ContractAwareRouter
+    return cast("type[_Router]", ContractAwareRouter)
 
 
 # ── Router singleton ─────────────────────────────────────────────────────
 
-_router: Any = None
-_router_lock: Any = None
+_router: Optional[_Router] = None
+_router_lock: Optional[LockType] = None
 
 
-def get_router() -> Any:
+def get_router() -> _Router:
     """Return the module-level Router singleton, built from LLM_MODEL_REGISTRY.yaml.
 
     Raises :exc:`FileNotFoundError` if no registry file can be found —
@@ -1081,7 +1325,7 @@ def get_router() -> Any:
 
     from threading import Lock as _Lock
 
-    _Router = _contract_aware_router_class()
+    _RouterClass = _contract_aware_router_class()
     # litellm is imported by the line above; its INFO records go to stdout
     # until this runs, and this CLI's stdout is a data channel (see helper).
     _pin_litellm_logs_to_stderr()
@@ -1110,7 +1354,7 @@ def get_router() -> Any:
         logger.info("building Router from %s", reg_path)
         model_list, fallbacks, group_aliases = _parse_registry(reg_path, openrouter_key)
 
-        _router = _Router(
+        _router = _RouterClass(
             model_list=model_list,
             fallbacks=fallbacks,
             model_group_alias=group_aliases,
@@ -1161,13 +1405,13 @@ def resolve_group(group: str) -> str:
     return primary_model
 
 
-def _alias_target(router: Any, name: str) -> Optional[str]:
+def _alias_target(router: _Router, name: str) -> Optional[str]:
     """Resolve a ``model_group_alias`` key to its target deployment name.
 
     Returns ``None`` when *name* is not a registered alias. Handles both
     litellm alias value shapes (plain string and ``{"model": …}`` dict).
     """
-    aliases = getattr(router, "model_group_alias", None) or {}
+    aliases: Mapping[str, str | dict[str, str]] = router.model_group_alias
     target = aliases.get(name)
     if isinstance(target, dict):
         return target.get("model")
@@ -1217,8 +1461,10 @@ def served_model_for_deployment(deployment_name: str) -> Optional[str]:
 
     registry = _mr.load_registry(reg_path)
     groups = registry.groups
-    models = {mid: entry for mid, entry in registry.models.items()
-              if _mr.entry_transport(entry) == "api"}
+    models: dict[str, RegistryRow] = {
+        mid: cast("RegistryRow", entry) for mid, entry in registry.models.items()
+        if _mr.entry_transport(entry) == "api"
+    }
     for group_name, group_ids in groups.items():
         prefix = f"{group_name}-"
         if not deployment_name.startswith(prefix):
@@ -1274,7 +1520,7 @@ def registry_groups() -> tuple[str, ...]:
     return tuple(registry.groups.keys())
 
 
-def _upstream_model_for(router: Any, model_name: str) -> Optional[str]:
+def _upstream_model_for(router: _Router, model_name: str) -> Optional[str]:
     """Get the upstream model identifier for a Router model_name."""
     for m in router.model_list:
         if m["model_name"] == model_name:
@@ -1282,11 +1528,11 @@ def _upstream_model_for(router: Any, model_name: str) -> Optional[str]:
     return None
 
 
-def _deployment_key_for(router: Any, model_name: str) -> Optional[str]:
+def _deployment_key_for(router: _Router, model_name: str) -> Optional[str]:
     """Find the deployment key for a model in the Router's model list."""
     for m in router.model_list:
         if m["model_name"] == model_name:
-            params = m.get("litellm_params", {})
+            params = cast("dict[str, str]", m.get("litellm_params") or {})
             return params.get("model", "")
     return None
 
@@ -1387,7 +1633,7 @@ def _resolve_group_json(
     exec_context: str | None = None,
     wire: str | None = DEFAULT_WIRE,
     requires: tuple[str, ...] = (),
-) -> dict:
+) -> Route:
     """Return full routing info for *group* as a JSON-ready dict.
 
     Reads the registry directly (bypasses the Router's cooldown state).
@@ -1466,7 +1712,7 @@ def _resolve_group_json(
     from .llm_config import provider_transport
 
     registry = _mr.load_registry(reg_path)
-    models_by_id: dict[str, RegistryMapping] = registry.models
+    models_by_id: dict[str, RegistryRow] = cast("dict[str, RegistryRow]", registry.models)
 
     if group not in registry.groups:
         raise ValueError(
@@ -1535,7 +1781,7 @@ def _resolve_group_json(
         #
         # Cache pricing below is primary-derived too: everything describing
         # "what serves this group" comes from one entry.
-        _primary_entry = models_by_id.get(live_ids[0], {})
+        _primary_entry = models_by_id.get(live_ids[0], _EMPTY_ROW)
         _group_pc, _group_apc = _caching_flags(_primary_entry)
         # Per-model fact, read off the PRIMARY — never an any() over the
         # group: a group-level capability derived from its members declares
@@ -1548,10 +1794,10 @@ def _resolve_group_json(
         _group_tool_choice = _mr.entry_declares_capability(
             _primary_entry, "tool_choice"
         )
-        _cache_pricing = {k: _primary_entry[k] for k in _mr.ROW_PRICE_KEYS if k in _primary_entry}
+        _cache_pricing = _cache_pricing_fields(_primary_entry)
 
         # Derive max_tokens from the primary entry's params
-        _params = dict(_primary_entry.get("params", {}))
+        _params: RegistryParams = _params_copy(_primary_entry)
         # LiteLLM doesn't set a default max_tokens — copy from the primary
         # entry so the Claude CLI has a sensible limit.
         if "max_tokens" not in _params:
@@ -1646,7 +1892,7 @@ def _resolve_group_json(
         _msg = "; ".join(_litellm_skip_reasons)
         logger.warning("LiteLLM proxy skipped for group %r: %s", group, _msg)
 
-    skips: list[RegistryMapping] = []
+    skips: list[SkippedEntry] = []
 
     # Iterate the fallback chain — first CLI-compatible entry wins
     for mid in group_ids:
@@ -1720,7 +1966,7 @@ def _resolve_group_json(
         # skipped_entries can tell "not reachable from here" apart from
         # "unhealthy".
         if not _entry_reachable_from(entry, exec_context):
-            _declared = entry.get("reachable_from")
+            _declared = cast("object", entry.get("reachable_from"))
             if _declared is None:
                 _reason = (
                     "Registry entry declares no reachable_from, so it is "
@@ -1743,7 +1989,7 @@ def _resolve_group_json(
         # Skip entries that declare no endpoint for the caller's wire format.
         # That is the registry's statement about itself, never the absence of a
         # row in this module.
-        _wire = wire or provider_transport(cast("str", entry.get("provider", "")))
+        _wire = wire or provider_transport(entry.get("provider", ""))
         try:
             api_base_url = _entry_endpoint(entry, _wire)
         except ValueError as exc:
@@ -1784,7 +2030,7 @@ def _resolve_group_json(
             auth_token_type = "placeholder"
 
         # Extract cache pricing, from which a caller decides its caching config
-        cache_pricing = {k: entry[k] for k in _mr.ROW_PRICE_KEYS if k in entry}
+        cache_pricing = _cache_pricing_fields(entry)
 
         _entry_pc, _entry_apc = _caching_flags(entry)
 
@@ -1811,7 +2057,7 @@ def _resolve_group_json(
             # against them; without them its absence guard would return True
             # for EVERY per-provider route, primary or not.
             "primary_registry_id": live_ids[0],
-            "primary_model": models_by_id.get(live_ids[0], {}).get("model", ""),
+            "primary_model": models_by_id.get(live_ids[0], _EMPTY_ROW).get("model", ""),
             "capabilities": capabilities,
             # Same single reader as the LiteLLM branch, so the two paths
             # cannot disagree about a model's caching mechanism.
@@ -1820,7 +2066,7 @@ def _resolve_group_json(
             "params": params,
             "cache_pricing": cache_pricing,
             "supports_prompt_caching": _entry_pc,
-            "upstream_host": cast("str | None", entry.get("upstream_host")),  # a multi-tenant proxy refuses a call without it
+            "upstream_host": entry.get("upstream_host"),  # a multi-tenant proxy refuses a call without it
             "exec_context": exec_context, "wire": wire,
             "skipped_entries": skips if skips else [],
         })
@@ -1848,7 +2094,7 @@ def resolve_group_structured(
     exec_context: str | None = None,
     wire: str | None = DEFAULT_WIRE,
     requires: tuple[str, ...] = (),
-) -> dict:
+) -> Route:
     """Resolve *group* to a full routing decision — the PUBLIC contract.
 
     This is the supported entry point for programmatic callers.  It returns
@@ -1911,7 +2157,7 @@ def resolve_group_structured(
 #: through past the router edge onto a direct egress_proxy entry. Do not add
 #: a second placeholder-name literal here — resolve it from
 #: :mod:`krepis.model_registry` so the two derivations cannot diverge.
-_AUTH_TOKEN_SECRET: dict = {
+_AUTH_TOKEN_SECRET: dict[str, str] = {
     "openrouter_key": "OPENROUTER_API_KEY",
     "litellm_master_key": "LITELLM_MASTER_KEY",
     "direct_api_key": "ANTHROPIC_API_KEY",
@@ -2041,7 +2287,7 @@ def _refuse_unauthenticatable_pair(api_base_url: str, api_key_env: str) -> None:
     )
 
 
-def route_is_degraded(route: dict) -> bool:
+def route_is_degraded(route: Route) -> bool:
     """Whether RESOLUTION already fell past the group's primary entry.
 
     Serving from a fallback is an ALERT rather than a log line, so this is a
@@ -2080,7 +2326,7 @@ def route_is_degraded(route: dict) -> bool:
 
 
 def _route_to_spec(
-    route: dict,
+    route: Route,
     *,
     requested: str,
     max_tokens: int | None = None,
@@ -2164,17 +2410,17 @@ def _route_to_spec(
         # broken one 400 at a time.
         _refuse_unauthenticatable_pair(route.get("api_base_url") or "", api_key_env)
 
-    params = route.get("params") or {}
-    _route = cast("dict[str, object]", route)
-    _thinking_levels = cast("dict[str, object] | str | None", _route.get("thinking_levels"))
-    _thinking_level = cast("str | None", cast("dict[str, object]", _route.get("thinking") or {}).get("level"))
+    params = route.get("params") or RegistryParams()
+    _thinking_levels = route.get("thinking_levels")
+    _thinking = route.get("thinking")
+    _thinking_level = _thinking.get("level") if _thinking is not None else None
     spec = ModelSpec(
         provider=provider,
         model=route["deployment_id"],
-        primary_deployment_id=cast("str | None", _route.get("primary_deployment_id")),
-        router_group=cast("str | None", _route.get("group")),
+        primary_deployment_id=route.get("primary_deployment_id"),
+        router_group=route.get("group"),
         base_url=route["api_base_url"] or None,
-        upstream_host=cast("str | None", _route.get("upstream_host")),
+        upstream_host=route.get("upstream_host"),
         api_key_env=api_key_env,
         max_tokens=(
             max_tokens if max_tokens is not None
@@ -2182,9 +2428,9 @@ def _route_to_spec(
         ),
         structured_outputs=(
             structured_outputs if structured_outputs is not None
-            else params.get("structured_outputs", True)
+            else cast("bool", params.get("structured_outputs", True))
         ),
-        reasoning=cast("dict[str, object] | None", cast("dict[str, object]", params).get("reasoning")),
+        reasoning=params.get("reasoning"),
         # The model's declared levels and the one chosen at resolution, sent by
         # LLMClient through `krepis.thinking.select`. A group route declares
         # none, so only the default can be sent on it.
@@ -2254,7 +2500,7 @@ def resolve_group_spec(
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     requires: tuple[str, ...] = (),
-) -> tuple:
+) -> tuple[ModelSpec, Route]:
     """Resolve *group* and adapt it to a ``(ModelSpec, route)`` pair.
 
     The supported way for a consumer to go from "I want the ``med`` tier,
@@ -2361,12 +2607,12 @@ def group_for_tier(tier: str) -> str:
 # ── Thinking levels (krepis.thinking) ────────────────────────────────────
 
 
-def _declared_thinking(entry: "RegistryMapping", model_id: str) -> "_th.Declared | None":
+def _declared_thinking(entry: RegistryRow, model_id: str) -> "_th.Declared | None":
     """Parse *entry*'s ``thinking`` block; ``None`` for ``unknown`` or absent."""
     return _th.parse(entry.get("thinking"), owner=f"registry entry {model_id!r}")
 
 
-def _choose_thinking(route: "dict[str, object]", level: str | None, *, name: str) -> "dict[str, object]":
+def _choose_thinking(route: _RouteT, level: str | None, *, name: str) -> _RouteT:
     """Stamp the chosen level and its request-body fields onto *route*.
 
     The route already says which levels its model declares
@@ -2382,11 +2628,11 @@ def _choose_thinking(route: "dict[str, object]", level: str | None, *, name: str
                 f"{name!r} is a model group; thinking levels are declared per model, "
                 f"so only {_th.DEFAULT!r} may be passed (got {level!r}). Resolve a model id instead.",
             )
-        route["thinking"] = {"level": _th.DEFAULT, "params": {}}
+        route["thinking"] = RouteThinking(level=_th.DEFAULT, params={})
         return route
     declared = _th.parse(declared_raw, owner=f"route for {name!r}")
     chosen, params = _th.select(declared, level, wire=str(route.get("wire") or DEFAULT_WIRE), model=repr(name))
-    route["thinking"] = {"level": chosen, "params": params}
+    route["thinking"] = RouteThinking(level=chosen, params=params)
     return route
 
 
@@ -2398,7 +2644,7 @@ def _resolve_model_json(
     *,
     exec_context: str | None = None,
     wire: str = DEFAULT_WIRE,
-) -> dict:
+) -> Route:
     """Return full routing info for ONE registry model id, through the edge.
 
     The companion to :func:`_resolve_group_json` for the call sites whose
@@ -2451,7 +2697,7 @@ def _resolve_model_json(
     from . import model_registry as _mr
 
     registry = _mr.load_registry(reg_path)
-    entry = registry.models.get(model_id)
+    entry: RegistryRow | None = cast("RegistryRow | None", registry.models.get(model_id))
     if entry is None:
         # Name what IS addressable. A pinned-model caller that typo'd a slug
         # otherwise gets a bare "not found" and no way to discover the id.
@@ -2503,9 +2749,9 @@ def _resolve_model_json(
             break
 
     _pc, _apc = _caching_flags(entry)
-    _cache_pricing = {k: entry[k] for k in _mr.ROW_PRICE_KEYS if k in entry}
+    _cache_pricing = _cache_pricing_fields(entry)
 
-    _params = dict(entry.get("params", {}) or {})
+    _params: RegistryParams = _params_copy(entry)
     if "max_tokens" not in _params:
         _params["max_tokens"] = 8192
 
@@ -2568,7 +2814,7 @@ def resolve_model_structured(
     exec_context: str | None = None,
     wire: str = DEFAULT_WIRE,
     thinking: str | None = None,
-) -> dict:
+) -> Route:
     """Resolve a single registry model id — the PUBLIC contract.
 
     Same versioned ``resolve_schema.json`` answer as
@@ -2585,13 +2831,13 @@ def resolve_model_structured(
     undeclared level raises :class:`krepis.thinking.ThinkingLevelError`.
     """
     return _choose_thinking(
-        cast("dict[str, object]", _resolve_model_json(model_id, exec_context=exec_context, wire=wire)),
+        _resolve_model_json(model_id, exec_context=exec_context, wire=wire),
         thinking,
         name=model_id,
     )
 
 
-def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryMapping, dict[str, object]]:
+def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryRow, NativeRoute]:
     """Return ``(entry, route)`` for an explicitly opted-in native egress entry.
 
     Only entries declaring ``native_egress: true`` are addressable, and no
@@ -2608,11 +2854,11 @@ def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryM
     if not path:
         raise FileNotFoundError("model registry is required")
     registry = mr.load_registry(path)
-    entry: RegistryMapping | None = registry.models.get(model_id)
+    entry: RegistryRow | None = cast("RegistryRow | None", registry.models.get(model_id))
     if not entry or entry.get("native_egress") is not True:
         raise ValueError("registry entry does not authorize native egress")
     mr.require_api_entry(entry)
-    provider = entry.get("provider")
+    provider = cast("object", entry.get("provider"))
     if (entry.get("status") != "active" or entry.get("route") != "egress_proxy"
             or not isinstance(provider, str) or not provider
             or exec_context not in entry.get("reachable_from", [])):
@@ -2631,14 +2877,17 @@ def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryM
     if not _probe_egress_proxy(endpoint):
         raise RuntimeError("native egress proxy unavailable; no fallback")
     declared = _declared_thinking(entry, model_id)
-    return entry, {"registry_id": model_id, "route": "egress_proxy", "provider": provider,
-                   "api_base_url": endpoint, "deployment_id": entry["model"], "wire": wire,
-                   "upstream_host": upstream_host,
-                   "thinking_levels": declared.as_dict() if declared else _th.UNKNOWN,
-                   "cache_pricing": {k: entry[k] for k in mr.ROW_PRICE_KEYS if k in entry}}
+    route: NativeRoute = {
+        "registry_id": model_id, "route": "egress_proxy", "provider": provider,
+        "api_base_url": endpoint, "deployment_id": entry["model"], "wire": wire,
+        "upstream_host": upstream_host,
+        "thinking_levels": declared.as_dict() if declared else _th.UNKNOWN,
+        "cache_pricing": _cache_pricing_fields(entry),
+    }
+    return entry, route
 
 
-def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, object]]:
+def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, NativeRoute]:
     """Resolve an explicitly opted-in native route through DLP egress.
 
     This is not an edge-failure fallback; see :func:`_native_egress_route`. An
@@ -2652,8 +2901,8 @@ def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[Mod
     from .llm_config import ModelSpec
 
     entry, route = _native_egress_route(model_id, exec_context=exec_context)
-    params: RegistryMapping = entry.get("params") or {}
-    thinking_levels = cast("dict[str, object] | str", route["thinking_levels"])
+    params: RegistryParams = entry.get("params") or RegistryParams()
+    thinking_levels = route["thinking_levels"]
     if route["wire"] == "anthropic":
         spec = ModelSpec(provider="anthropic", model=str(entry["model"]), base_url=str(route["api_base_url"]),
                          api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
@@ -2785,14 +3034,14 @@ def resolve_target(
             )
         answer = resolve_agent_structured(name)
     elif name in registry.groups:
-        info = cast("dict[str, object]", resolve_group_structured(name, exec_context=exec_context, wire=wire))
-        answer = {"kind": "api", **_choose_thinking(dict(info), thinking, name=name)}
+        info = resolve_group_structured(name, exec_context=exec_context, wire=wire)
+        answer = {"kind": "api", **_choose_thinking(Route(**info), thinking, name=name)}
     elif registry.models.get(name, {}).get("native_egress") is True:
         _entry, route = _native_egress_route(name, exec_context=_resolve_exec_context(exec_context))
-        answer = {"kind": "api", **_choose_thinking(dict(route), thinking, name=name)}
+        answer = {"kind": "api", **_choose_thinking(NativeRoute(**route), thinking, name=name)}
     else:
-        info = cast("dict[str, object]", resolve_model_structured(
-            name, exec_context=exec_context, wire=wire, thinking=thinking))
+        info = resolve_model_structured(
+            name, exec_context=exec_context, wire=wire, thinking=thinking)
         answer = {"kind": "api", **info}
     if plan is not None:
         answer["plan"] = plan
@@ -2829,7 +3078,7 @@ def resolve_model_spec(
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     thinking: str | None = None,
-) -> tuple:
+) -> tuple[ModelSpec, Route]:
     """Resolve *model_id* and adapt it to a ``(ModelSpec, route)`` pair.
 
     The pinned-model sibling of :func:`resolve_group_spec`, for the call sites
@@ -2869,7 +3118,11 @@ def resolve_model_spec(
 #: Fields a shell consumer needs to configure the Claude CLI environment, and
 #: the ``KEY=`` name each is printed under by ``resolve-shell-env``. This is
 #: one krepis-side derivation, so no shell caller parses the JSON itself.
-_SHELL_ENV_FIELDS: tuple[tuple[str, str], ...] = (
+_ShellEnvField = Literal[
+    "model", "route", "provider", "api_base_url", "deployment_id", "auth_token_type"
+]
+
+_SHELL_ENV_FIELDS: tuple[tuple[_ShellEnvField, str], ...] = (
     ("model", "RESOLVED_MODEL"),
     ("route", "ROUTE"),
     ("provider", "PROVIDER"),
@@ -3099,7 +3352,7 @@ def _cli() -> None:
         # dual-keyed (group name + qualified primary name) and omits groups
         # without a fallback chain, so it is the wrong source for this list.
         router = get_router()
-        for group_name in getattr(router, "model_group_alias", None) or {}:
+        for group_name in router.model_group_alias:
             print(group_name)
 
     elif cmd == "models":

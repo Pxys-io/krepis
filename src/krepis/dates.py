@@ -3,13 +3,13 @@
 There are three dates for one moment. Choose by what the artifact is:
 
 - ``calendar_date``: the UTC date on which it was written, for the audit trail.
-- ``trading_day``: the newest closed session. Use it for everything computed from
-  market data. :func:`now_dual` returns both.
-- the session of an event such as a fill or an account snapshot:
-  :func:`session_date`. During a session it is one session after ``trading_day``.
+- ``trading_day``: the newest closed session, for anything computed from market data.
 
-For a freshness check, use :func:`is_fresh_in_trading_days` and not a difference in
-calendar days, which fails after weekends and holidays.
+A session of its own belongs to an event such as a fill or an account snapshot
+(:func:`session_date`; one session after ``trading_day`` during a session).
+
+For a freshness check, use :func:`is_fresh_in_trading_days`, never a difference in
+calendar days: that fails after weekends and holidays.
 """
 
 from __future__ import annotations
@@ -117,12 +117,24 @@ def resolve_trading_day(
 def expected_last_close(run_date: date | str) -> date:
     """Return the newest NYSE session that has closed by the end of ``run_date``.
 
-    That is ``run_date`` itself on a trading day, and the session before it on
-    a weekend or holiday. ``run_date`` is a date or an ISO string.
+    The anchor is 23:00 UTC, past the close in both summer and winter time, so a
+    trading day resolves to itself and a weekend or holiday to the session before
+    it. ``run_date`` is a date or a canonical ``YYYY-MM-DD`` ISO string; any other
+    string raises ``ValueError``.
     """
     if isinstance(run_date, str):
-        run_date = datetime.strptime(run_date, "%Y-%m-%d").date()
-    # 23:00 UTC is after the close in both summer and winter time.
+        try:
+            parsed = date.fromisoformat(run_date)
+        except ValueError as exc:
+            raise ValueError(
+                "expected_last_close: run_date is not a valid ISO date "
+                "(expected yyyy-mm-dd)"
+            ) from exc
+        if parsed.isoformat() != run_date:
+            raise ValueError(
+                "expected_last_close: run_date must be a canonical yyyy-mm-dd date"
+            )
+        run_date = parsed
     anchor = datetime.combine(run_date, time(23, 0), tzinfo=timezone.utc)
     return last_closed_trading_day(anchor)
 

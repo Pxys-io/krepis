@@ -152,7 +152,7 @@ CALLER = {"callsite_id": "review.pr", "trace_id": "t", "span_id": "s", "run_id":
 @pytest.mark.parametrize(("kind", "metadata", "tags", "expected"), [
     ("served", {"spend_logs_metadata": CALLER, "usage_object": {"prompt_tokens_details": {"cached_tokens": 6}}}, ["callsite:other"],
      ("success", "openai", "openai/m-alpha", "low", "probe", "review.pr", "t", "s", "r", 0, 6)),
-    ("fallback_served", {"usage_object": {"cache_read_input_tokens": 7, "prompt_tokens_details": None}}, ["x", "callsite:review.pr"],
+    ("fallback_served", {"spend_logs_metadata": {"callsite_id": ""}, "usage_object": {"cache_read_input_tokens": 7, "prompt_tokens_details": None}}, ["x", "callsite:review.pr"],
      ("success", "openai", "openai/m-beta", "low", "probe", "review.pr", None, None, None, 1, 7)),
     ("fallback_served", {"original_model_group": None}, [],  # The group on the row is the fallback's own.
      ("success", "openai", "openai/m-beta", None, "probe", None, None, None, None, 1, None)),
@@ -165,6 +165,44 @@ def test_a_call_is_filed_under_the_wrong_group_app_or_call_site(router, run, kin
     assert run()[0] == 0
     assert ours(router, "status, provider, model, group_asked, app, callsite, trace_id, span_id, run_id, fallbacks, cached_tokens"
                 ) == [expected]
+
+
+@pytest.mark.parametrize("scan_seconds", ["slow", True])
+def test_a_scan_time_that_is_not_a_number_is_not_kept_and_stops_nothing(router, run, scan_seconds):
+    serve(router, "a", spend_logs_metadata={"scan_seconds": scan_seconds, "scan_failed": True})
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(None, True)]
+
+
+def test_a_scan_time_outside_double_precision_does_not_stop_the_copy(router, run):
+    for name in ("a", "b", "c"):
+        serve(router, name, spend_logs_metadata={"scan_seconds": 0, "scan_failed": False})
+    # Keep the JSON numbers out of Python floats, which would already have lost them.
+    router.cursor().execute("""
+        UPDATE "LiteLLM_SpendLogs" SET metadata = jsonb_set(metadata, '{spend_logs_metadata,scan_seconds}',
+            CASE request_id WHEN 'a' THEN '1e-400'::jsonb ELSE '1e400'::jsonb END)
+        WHERE request_id IN ('a', 'b')""")
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(None, False), (None, False), (0, False)]
+
+
+def test_a_scan_failure_that_is_not_a_boolean_is_not_kept_and_stops_nothing(router, run):
+    serve(router, "a", spend_logs_metadata={"scan_seconds": 0.25, "scan_failed": "true"})
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(0.25, None)]
+
+
+def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router, run):
+    """To make the file again, write `made` to it."""
+    path, made = Path(__file__).parent / "fixtures" / "router_call_rows.json", {}
+    for kind in ("rows", "caller_text"):
+        router.cursor().execute('DROP SCHEMA IF EXISTS calls CASCADE; DELETE FROM "LiteLLM_SpendLogs"')
+        for name, row in FIXTURE[kind].items():
+            serve(router, name, row=row)
+        assert run()[0] == 0
+        made[kind] = {row["request_id"]: {**row, "request_id": FIXTURE[kind][row["request_id"]]["request_id"]}
+                      for row, in ours(router, "to_jsonb(call) - 'started_at' - 'ended_at' || '{\"ended_at\": null}'")}
+    assert made == json.loads(path.read_text())
 
 
 def test_a_time_price_or_count_is_changed_on_the_way(router, run):

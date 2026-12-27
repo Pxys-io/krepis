@@ -1381,3 +1381,101 @@ def test_a_limit_that_would_not_be_enforced_is_refused(edge, store, router, capf
     capfd.readouterr()
     assert edge() == 2
     assert refusal(capfd, {**store, **LONG})["code"] == "config_unusable"
+
+
+def test_a_file_is_foreign_only_when_a_person_changed_what_was_kept():
+    """A hand-written file deleted by rollback, or our own unchanged file taken as a person's repair."""
+    marked = b'$router_generation { default "0123456789abcdef"; }\n'
+    assert edge_secrets._foreign(None, b"kept") is False  # no file, whatever was kept before
+    assert edge_secrets._foreign(None, edge_secrets.ABSENT) is False
+    assert edge_secrets._foreign(None, None) is False
+    assert edge_secrets._foreign(b"same", b"same") is False  # unchanged, so still ours to undo
+    assert edge_secrets._foreign(b"other", b"same") is True
+    assert edge_secrets._foreign(b"hand", None) is True
+    assert edge_secrets._foreign(marked, b"other") is False  # our mark: never foreign
+
+
+def test_a_run_with_no_live_file_keeps_the_journalled_previous(edge, store, capfd):
+    """An interrupted run's kept copy replaced by 'absent' before the next run knows what to restore."""
+    edge.directory.mkdir(mode=0o700)
+    kept = b"# the last file nginx ran with\n"
+    edge.journal.write_bytes(kept)
+    capfd.readouterr()
+    assert edge(test_command=["false"]) == 2
+    assert edge.journal.read_bytes() == kept
+    assert edge.live.read_bytes() == kept
+
+
+def test_a_private_directory_owned_by_another_user_is_refused(edge, store, capfd, monkeypatch):
+    """Tokens written into a 0700 folder that a different account owns and can read."""
+    assert edge() == 0
+    before = edge.settled()
+    real = os.geteuid()
+    monkeypatch.setattr(edge_secrets.os, "geteuid", lambda: real + 1)
+    capfd.readouterr()
+    assert edge() == 2
+    record = refusal(capfd, store)
+    assert (record["code"], record["rollback"]) == ("directory_not_private", "not_run")
+    assert edge.settled() == before
+
+
+def test_a_config_that_names_another_directory_while_waiting_is_refused(edge, monkeypatch):
+    """A run that waited for the lock applying a replaced config's other folder, or writing there."""
+    entered, release = threading.Event(), threading.Event()
+    run = edge.run
+
+    def slow(command):
+        entered.set()
+        assert release.wait(10)
+        return run(command)
+
+    monkeypatch.setattr(edge_secrets, "_run", slow)
+    edge.configure()
+    ok, refused = [], []
+
+    def applying():
+        try:
+            ok.append(edge_secrets.apply(edge.path))
+        except edge_secrets.Refused as error:
+            refused.append(error)
+
+    threads = [threading.Thread(target=applying) for _ in range(2)]
+    threads[0].start()
+    assert entered.wait(10)
+    threads[1].start()
+    threads[1].join(0.2)
+    assert threads[1].is_alive()
+    other = edge.root / "other"
+    newer = edge.root / "newer.yaml"
+    newer.write_text(yaml.safe_dump({"edge_secrets": {**edge.document, "directory": str(other)}}))
+    newer.replace(edge.path)
+    release.set()
+    for thread in threads:
+        thread.join()
+    assert ok == [True]
+    assert [error.code for error in refused] == ["config_unusable"]
+    assert not other.exists()
+
+
+@pytest.mark.parametrize("url", [
+    "http://edge.invalid/admin",
+    "https:///admin",
+    "https://user@edge.invalid/admin",
+    "https://edge.invalid:0/admin",
+    "https://edge.invalid/admin?x=1",
+    "https://edge.invalid/admin#fragment",
+    "https://edge.invalid/ad min",
+    "https://edge.invalid/ad\u00e9min",
+], ids=["http", "no-host", "user-name", "port-zero", "query", "fragment", "space", "non-ascii"])
+def test_a_refused_url_that_is_not_plain_https_is_refused(edge, store, capfd, url):
+    """A denial probe aimed at an address that is not plain HTTPS, or accepted with login, query or non-ASCII."""
+    assert edge(refused_url=url) == 2
+    assert refusal(capfd, store)["code"] == "config_unusable"
+    assert os.listdir(edge.root) == ["config.yaml"]
+
+
+def test_a_plain_https_refused_url_and_no_refused_url_are_accepted(edge):
+    """A plain HTTPS denied path rejected, or the optional setting refused when it is left out."""
+    accepted = "https://edge.invalid/admin"
+    assert edge_secrets.Config.model_validate({**edge.document, "refused_url": accepted}).refused_url == accepted
+    assert edge_secrets.Config.model_validate(edge.document).refused_url is None

@@ -7,6 +7,8 @@ record reads `not_installed`, which needs attention but does not page."""
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -38,10 +40,76 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
                   Body=json.dumps(envelope, sort_keys=True).encode(), ContentType="application/json")
 
 
-def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
-                  details_key: str, *, isolation: network.Isolation) -> dict[str, object]:
+#: The fields of a failed run's structured line that its error envelope shows: fixed codes and numbers, never text.
+FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
+#: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
+CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, *, check_id: str, label: str,
+                    cadence_minutes: int, line: dict[str, object], now: datetime) -> bool:
+    """Publish a failed run's own error envelope, with the reason its structured line gives, so the cause is read off
+    the box and not only in its journal. Skipped when the run already published its verdict (`verdict_published`). Whether it
+    was written; a failed write leaves the stop hook's generic failure envelope as the backstop."""
+    if line.get("outcome") != "error" or line.get("verdict_published") is True:
+        return False
+    findings = [{"key": key, "detail": str(line[key])} for key in FAILURE_FIELDS if line.get(key) is not None]
+    agens = line.get("agens")
+    if isinstance(agens, dict):
+        reported = cast(dict[str, object], agens)
+        findings += [{"key": f"agens_{key}", "detail": str(reported[key])} for key in ("event", "error", "reason")
+                     if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
+    warnings = line.get("agens_warnings")
+    if isinstance(warnings, list):
+        events = [str(cast(dict[str, object], w).get("event")) for w in cast(list[object], warnings)
+                  if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event")))]
+        if events:
+            findings.append({"key": "agens_warnings", "detail": ", ".join(events)[:300]})
+    try:
+        envelope = build(check_id=check_id, label=label, status="error",
+                         summary=f"{label}: failed ({line.get('reason')})"[:300], cadence_minutes=cadence_minutes,
+                         findings=findings, now=now)
+        publish_envelope(s3, settings, check_id, envelope)
+    except Exception:  # noqa: BLE001 - the stop hook's failure envelope still stands
+        return False
+    return True
+
+
+def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:
+    """The heartbeat's count of tool calls that could not run in its window, and the last fixed reason."""
+    tools = heartbeat.get("tools")
+    if not isinstance(tools, dict):
+        return None
+    entry = cast(dict[str, object], tools)
+    failed, last = entry.get("failed"), entry.get("last")
+    if type(failed) is not int or failed < 0:
+        return None
+    return failed, last if isinstance(last, str) and last.isidentifier() else "other"
+
+
+def _stale_detail(age: float | None, started: object, now: float) -> str:
+    """Why a beat is stale: a restart that has not beaten yet, or a process up but not beating."""
+    if (age is None or isinstance(started, bool) or not isinstance(started, (int, float))
+            or not math.isfinite(started) or not started <= now):
+        return ""
+    uptime = int(now - started)
+    if uptime < age:
+        return f": no beat for {int(age)} s; restarted {uptime} s ago"
+    return f": no beat for {int(age)} s; process up {uptime} s, so it stopped beating"
+
+
+def health_record(path: Path, clock: Callable[[], datetime], freshness: int, stale_after: int,
+                  details_key: str, *, isolation: network.Isolation,
+                  tool_failure_limit: int | None = None) -> dict[str, object]:
     heartbeat = live.object_file(path)
+    # The clock is read after the heartbeat, so a beat written while the record was being built
+    # (the network probe takes seconds) is never newer than `now`. A beat from the future then
+    # means the clocks disagree, which is reported as that, not as a stale beat.
+    now = clock()
     reasons: list[str] = [*isolation.failed, *isolation.degraded]
+    tools = tool_failures(heartbeat)
+    # Past the limit the agent cannot do its work even while it answers: red, like a down agent.
+    tools_failing = tools is not None and tool_failure_limit is not None and tools[0] >= tool_failure_limit
     updated = heartbeat.get("updated")
     timestamp = now.timestamp()
     # Down: no proof of life for longer than the published record's own stale limit. It pages.
@@ -52,8 +120,10 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
     else:
         age = (timestamp - updated if not isinstance(updated, bool) and isinstance(updated, (int, float))
                else None)
-        if age is None or not 0 <= age <= freshness:
-            reasons.append("Agens heartbeat stale")
+        if age is not None and age < 0:
+            reasons.append(f"Agens heartbeat clock wrong: beat {-age:.1f} s in the future")
+        elif age is None or age > freshness:
+            reasons.append("Agens heartbeat stale" + _stale_detail(age, heartbeat.get("started"), timestamp))
         down = age is None or not 0 <= age <= stale_after
         if heartbeat.get("connected") is not True:
             reasons.append("agent disconnected")
@@ -61,17 +131,24 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
             reasons.append("inference unavailable")
         if heartbeat.get("recovery_fenced") is True:
             reasons.append("recovery fenced")
+        if tools_failing and tools is not None:
+            reasons.append(f"{tools[0]} tool calls could not run in the last hour (last: {tools[1]})")
         state = "degraded" if reasons else "healthy"
 
     details = {key: heartbeat[key] for key in ("connected", "inference_available")
                if isinstance(heartbeat.get(key), bool)}
     if not isinstance(updated, bool) and isinstance(updated, (int, float)) and float("-inf") < updated < float("inf"):
         details["updated"] = updated
+    started = heartbeat.get("started")
+    if not isinstance(started, bool) and isinstance(started, (int, float)) and math.isfinite(started):
+        details["started"] = started
     jobs = heartbeat.get("jobs")
     if isinstance(jobs, dict):
         counters = cast(dict[str, object], jobs)
         details["jobs"] = {key: counters[key] for key in ("delivered", "failed")
                            if type(counters.get(key)) is int}
+    if tools is not None:
+        details["tool_failures"] = tools[0]
     return {
         "schema_version": 1,
         "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -81,6 +158,7 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
         "down": down,
         # The guard is gone, or the container reached what it denies: fails the unit, so it pages.
         "breached": bool(isolation.failed),
+        "tools_failing": tools_failing,
         details_key: {**details, "network": isolation.details, "status": state, "reasons": reasons},
     }
 
@@ -100,6 +178,11 @@ def not_installed_record(now: datetime, stale_after: int, details_key: str) -> d
     }
 
 
+def failing(record: dict[str, object]) -> bool:
+    """Down, breached, or unable to run its tools: red, and the unit fails so that it pages."""
+    return bool(record["down"] or record["breached"] or record.get("tools_failing"))
+
+
 def publish(record: dict[str, object], *, now: datetime, settings: Settings,
             health: HealthPublishSettings, s3: slot.ObjectStore, build: BuildEnvelope,
             write_window: Callable[[datetime], datetime | None],
@@ -107,7 +190,7 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     state = str(record["state"])
     reason = str(record["state_reason"])
     healthy = state == "healthy"
-    status = "ok" if healthy else "error" if record["down"] or record["breached"] else "attention"
+    status = "ok" if healthy else "error" if failing(record) else "attention"
     envelope = build(check_id=health.check_id, label=health.label, status=status,
                      summary=f"{health.label} is healthy" if healthy else reason,
                      cadence_minutes=health.cadence_minutes, findings=[{"key": "state", "detail": state}],
@@ -140,19 +223,20 @@ def main(argv: list[str] | None = None) -> int:
     if not deployment.health_path:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
-    now = datetime.now(timezone.utc)
     if live.never_installed(Path(deployment.root), deployment):
-        record = not_installed_record(now, health.stale_after_s, health.details_key)
+        record = not_installed_record(datetime.now(timezone.utc), health.stale_after_s, health.details_key)
     else:
         isolation = network.probe(slot.run_command, podman=settings.podman, container=deployment.container_name,
                                   config=deployment.config_target)
-        record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
-                               health.stale_after_s, health.details_key, isolation=isolation)
+        record = health_record(Path(deployment.health_path), partial(datetime.now, timezone.utc),
+                               deployment.health_fresh_seconds, health.stale_after_s, health.details_key,
+                               isolation=isolation, tool_failure_limit=health.tool_failure_limit)
+    now = datetime.now(timezone.utc)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=load_builder(), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))
-    # A down or breached agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
-    return 1 if record["down"] or record["breached"] else 0
+    # A failing agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
+    return 1 if failing(record) else 0
 
 
 if __name__ == "__main__":

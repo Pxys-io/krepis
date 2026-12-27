@@ -18,7 +18,6 @@ import threading
 import tracemalloc
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,11 +27,13 @@ import yaml
 
 from krepis import alerts
 from krepis import model_probe as mp
+from krepis import model_registry as mr
 from krepis.llm_config import PROVIDER_REGISTRY
 from krepis.router_probes import _common
 from krepis.router_probes import declared_routes as dr
 from krepis.router_probes import funded_depth as fd
 from krepis.router_probes import model_probe_host as host
+from krepis.router_probes import model_versions as mv
 from krepis.router_probes import spend_export as se
 from krepis.router_probes._common import Account, HostIO, live_io
 from krepis.router_probes.settings import RouterProbeSettings
@@ -125,7 +126,7 @@ def _settings(tmp_path, registry=REGISTRY, **over):
     doc = {"region": "us-east-1", "exec_context": "ec2", "registry_path": str(reg),
            "router_url": "https://example.net:8443", "router_credential_secret": "ROUTER_PROBE",
            "metrics_dsn_parameter": "/x/DSN", "results_bucket": "bucket-x", "funded_depth_prefix": "fd",
-           "spend_export_prefix": "spend", "state_dir": str(tmp_path / "state"), "request_timeout_s": 5,
+           "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": str(tmp_path / "state"), "request_timeout_s": 5,
            **over}
     path = tmp_path / "settings.yaml"
     path.write_text(yaml.safe_dump({"router_probes": doc}))
@@ -152,6 +153,9 @@ def _answers(status="ok", **call):
     """An API probe whose one call was answered."""
     return lambda mid, entry, exec_context: mp.ProbeResult(
         mid, "api", "api", status, calls=[{"measured": True, "status": status, **call}])
+
+
+ALL_OK = _answers()
 
 
 # --- exit 2: empty, malformed and partly unexaminable input, every CLI --------------------------
@@ -194,63 +198,49 @@ def _prepare_partial(tmp_path):
     return host.main(["--config", str(cfg), "prepare"], resolve=resolve)
 
 
-class Cur:
-    """information_schema and table answers from *tables*: ``{name: [{column: value}, ...]}``."""
+LATEST = datetime.max.replace(tzinfo=timezone.utc)
 
-    def __init__(self, tables, columns=None):
-        self.tables, self.columns, self.result, self.name = tables, columns or {}, [], None
+
+class Cur:
+    """A connection to the table of the router's calls: *rows*, or None when it is absent. *newest* starts the newest call."""
+
+    def __init__(self, rows, newest=LATEST):
+        self.rows, self.newest, self.result = rows, newest, None
 
     def connection(self):
-        return SimpleNamespace(cursor=self._named, close=lambda: None)
-
-    def _named(self, name=None):
-        self.name = name
-        return self
+        return SimpleNamespace(cursor=lambda name: self, close=lambda: None)
 
     def close(self):
         pass
 
-    def execute(self, sql, params=None):
-        if "information_schema" in sql:
-            name = params[0]
-            self.result = [(c,) for c in (self.columns.get(name, COLUMNS[name]) if name in self.tables else [])]
-        else:
-            cols = [c.strip('"') for c in sql[len("select "):sql.index(" from ")].split(", ")]
-            self.result = (tuple(row[c] for c in cols) for row in self.tables[sql.rsplit('"', 2)[-2]])
-            if self.name is None:  # the driver's own cursor holds the whole result from here on
-                self.result = list(self.result)
+    def execute(self, sql):
+        assert sql.endswith(" from x.call")
+        if self.rows is None:
+            raise Leaky
+        cols = sql[len("select "):-len(" from x.call")].split(", ")
+        self.result = iter([(self.newest,)]) if cols == ["max(started_at)"] else (tuple(row[c] for c in cols) for row in self.rows)
 
     def __iter__(self):
-        return iter(self.result)
-
-    def fetchall(self):
-        return list(self.result)
+        return self.result
 
 
-#: Rows the deployed LiteLLM built for real requests; see the file for how they were captured.
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "litellm_spend_rows.json").read_text())
+#: What ``krepis.router_calls`` makes of rows that the deployed LiteLLM built for real requests.
+#: ``tests/test_router_calls.py`` keeps the file equal to that; litellm_spend_rows.json says how those were captured.
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "router_call_rows.json").read_text())
 CAPTURED, CALLER_TEXT = FIXTURE["rows"], FIXTURE["caller_text"]
-COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key", "end_user"},
-           se.TOKEN_TABLE: {*se.TOKEN_FIELDS, "token", "key_name"}}
 
 
-YESTERDAY = datetime(2026, 12, 20, 12, 0)  # LiteLLM stores its times without a zone
+YESTERDAY = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 
 
-def _spend(kind="served", asked=None, meta=None, **over):
-    """A captured row, moved to the last closed day; *asked* for that name, with *meta* in its metadata."""
-    row = {"api_key": None, **CAPTURED[kind], "startTime": YESTERDAY, **over}
-    if asked:
-        row["model_group"], meta = asked, {"original_model_group": asked, **(meta or {})}
-    return {**row, "metadata": json.dumps({**json.loads(row["metadata"]), **(meta or {})})}
+def _spend(kind="served", asked=None, **over):
+    """A captured call, moved to the last closed day; *asked* for that name."""
+    return {**CAPTURED[kind], "started_at": YESTERDAY, **({"group_asked": asked} if asked else {}), **over}
 
 
-KEYS = [{c: None for c in COLUMNS[se.TOKEN_TABLE]}]
-
-
-def _export(tmp_path, spend, keys=KEYS, registry=REGISTRY, columns=None, now=NOW, rec=None):
+def _export(tmp_path, spend, registry=REGISTRY, now=NOW, rec=None, **table):
     """``(payload, exit code, {finding key: detail}, recorder)``."""
-    cur = Cur({k: v for k, v in ((se.SPEND_TABLE, spend), (se.TOKEN_TABLE, keys)) if v is not None}, columns)
+    cur = Cur(spend, **table)
     rec = rec or Recorder()
     io = dataclasses.replace(rec.io(), connect=cur.connection)
     code = se.run(RouterProbeSettings.load(_settings(tmp_path, registry)), io, dry_run=False, now=now)
@@ -334,35 +324,31 @@ CASES_NOT_MEASURED = {
     "model_probe_agent/malformed": _agent_case("[1, 2]"),
     "model_probe_prepare/partial": _prepare_partial,
     "spend_export/table absent": _export_case(None),
-    "spend_export/spend empty": _export_case([]),
-    "spend_export/keys absent": _export_case([_spend()], keys=None),
-    "spend_export/column gone": _export_case([_spend()], columns={se.TOKEN_TABLE: set(se.TOKEN_FIELDS) - {"expires"}}),
-    "spend_export/bad timestamp": _export_case([_spend(), _spend(startTime="not a time")]),
-    "spend_export/no call that day": _export_case([_spend(startTime=YESTERDAY - timedelta(days=1))]),
+    "spend_export/spend empty": _export_case([], newest=None),
+    "spend_export/copy stopped within the day": _export_case([_spend()], newest=YESTERDAY),
+    "spend_export/no call that day": _export_case([_spend(started_at=YESTERDAY - timedelta(days=1))]),
     "spend_export/served under an unrouted name": _export_case([_spend(), _spend(asked="nobody")]),
     "spend_export/unknown served model": _export_case([_spend(), _spend(model="openai/unknown-x")]),
     "spend_export/no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
     **{f"spend_export/no {column}": _export_case([_spend(), _spend(**{column: None})])
-       for column in ("status", "model", "spend", "prompt_tokens", "completion_tokens")},
-    **{f"spend_export/no word on {what}": _export_case([_spend(), _spend("fallback_served", meta=meta)]) for what, meta in {
-        "a fallback": {"attempted_fallbacks": None}, "which group a fallback answered for": {"original_model_group": None}}.items()},
-    "spend_export/spend not finite": _export_case([_spend(), _spend(spend=float("inf"))]),
+       for column in ("status", "model", "spend_usd", "input_tokens", "output_tokens")},
+    **{f"spend_export/no word on {what}": _export_case([_spend(), _spend("fallback_served", **{column: None})]) for what, column in {
+        "a fallback": "fallbacks", "which group a fallback answered for": "group_asked"}.items()},
+    "spend_export/spend not finite": _export_case([_spend(), _spend(spend_usd=float("inf"))]),
     "spend_export/a zoned time of the next UTC day": _export_case(
-        [_spend(startTime=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
+        [_spend(started_at=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
     "spend_export/config": _bad_config(se),
 }
 
 
-def test_a_router_without_consumer_keys_still_delivers_its_spend_and_says_so(tmp_path):
-    payload, code, findings, rec = _export(tmp_path, [_spend()], keys=[])
-    assert (code, rec.checks[-1]["status"], [*findings]) == (3, "attention", ["consumer keys"])
-    assert payload["consumer_records"] == [] and len(payload["spend_records"]) == 1
-    assert rec.alerts == []  # nobody has to act on it, and the unit counts 3 as success
+#: Something else was measured in these: the check is red, and the job did its work.
+PARTLY = {"funded_depth/partial", "funded_depth/partial beside a finding", "model_probe_prepare/partial",
+          "model_probe_publish/native target with no lane", "model_probe_publish/lane not run"}
 
 
 @pytest.mark.parametrize("case", sorted(CASES_NOT_MEASURED))
 def test_a_run_that_did_not_examine_all_its_input_never_exits_ok(case, tmp_path):
-    assert CASES_NOT_MEASURED[case](tmp_path) == 2
+    assert CASES_NOT_MEASURED[case](tmp_path) == (EXIT_FINDING if case in PARTLY else 2)
 
 
 def _run_cli(cli, tmp_path, rec):
@@ -561,7 +547,7 @@ def test_a_dry_run_writes_nothing_and_logs_no_error(cli, tmp_path, caplog):
     if cli == "funded_depth":
         code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unfunded"}))
     else:
-        cur = Cur({se.SPEND_TABLE: [_spend()], se.TOKEN_TABLE: KEYS})
+        cur = Cur([_spend()])
         io = dataclasses.replace(rec.io(), connect=cur.connection)
         code = se.run(RouterProbeSettings.load(Path(cfg)), io, dry_run=True, now=NOW)
     found = EXIT_FINDING if cli == "funded_depth" else 0  # a finding that a real run would alert
@@ -583,8 +569,9 @@ def _account(owed, act):
     (["x"], lambda a: a.ok("x"), ("ok", 0)),
     (["x"], lambda a: a.find("x", "d"), ("attention", 3)),
     (["x"], lambda a: a.find("x", "d", failing=True), ("error", 3)),
-    (["x", "y"], lambda a: a.find("x", "d"), ("error", 2)),
-    (["x", "y"], lambda a: (a.find("x", "d"), a.unmeasured("y", "why")), ("error", 2)),
+    (["x", "y"], lambda a: a.find("x", "d"), ("error", 3)),
+    (["x", "y"], lambda a: (a.ok("x"), a.unmeasured("y", "why")), ("error", 3)),
+    (["x", "y"], lambda a: (a.unmeasured("x", "why"), a.unmeasured("y", "why")), ("error", 2)),
     ([], lambda a: a.deliver("rows", lambda: None), ("error", 2)),
     (["x"], lambda a: (a.ok("x"), a.deliver("rows", lambda: None)), ("ok", 0)),
     (["x"], lambda a: (a.find("x", "d"), a.deliver("rows", _raise)), ("error", 2)),
@@ -601,8 +588,10 @@ def test_only_what_every_owed_item_came_to_decides_status_and_exit(owed, act, ex
     (lambda a: (a.find("x", "d", failing=True), a.ok("y")), 3, "p:WARNING:x"),
     (lambda a: (a.find("x", "d", condition="lasting"), a.find("y", "d")), 3, "p:WARNING:lasting"),
     (lambda a: (a.find("x", "d"), a.ok("y")), 3, None),
-    (lambda a: a.find("x", "d", failing=True), 2, "p:WARNING:x"),  # y was not measured: the failed unit does not name x
-    (lambda a: a.find("x", "d"), 2, None),
+    (lambda a: a.find("x", "d", failing=True), 3, "p:WARNING:x"),  # and y was not measured
+    (lambda a: a.find("x", "d"), 3, None),
+    (lambda a: (a.unmeasured("x", "d", condition="lasting"), a.ok("y")), 3, "p:WARNING:lasting"),
+    (lambda a: (a.unmeasured("x", "d", condition="lasting"), a.unmeasured("y", "d")), 2, None),  # the failed job tells it
 ])
 def test_a_failure_is_told_to_a_person_whatever_its_unit_makes_of_the_exit_code(act, code, alerted):
     rec, account = Recorder(), Account(logging.getLogger("t"), "r", ["x", "y"])
@@ -640,6 +629,25 @@ def _funded(tmp_path, offered, verdicts, **over):
 def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tmp_path, needed, found):
     _, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos"], {"beta": "not_served"}, group_providers=needed)
     assert {f["key"] for f in rec.checks[0]["findings"]} == found
+
+
+def _with_beta_off():
+    models = [{**row, "status": "unavailable"} if row["id"] == "beta" else row for row in REGISTRY["models"]]
+    return {**REGISTRY, "models": models, "model_groups": {"low": ["alpha"], "chaos_probe": ["chaos"]},
+            "keywords": {"beta": {**KEYWORD, "versions": [{**KEYWORD["versions"][0], "model": "m-beta"}]}}}
+
+
+@pytest.mark.parametrize("probe", ["depth", "daily"])
+def test_a_model_that_is_off_on_purpose_reads_as_a_fault(tmp_path, monkeypatch, probe):
+    if probe == "depth":
+        _, code, rec = _funded(tmp_path, ["alpha", "chaos"], {}, registry=_with_beta_off(), group_providers=1)
+    else:
+        lanes = Lanes(tmp_path, _with_beta_off())
+        monkeypatch.setattr(host, "fetch_offers", lambda: [RUNNING, _listed("p1/alpha-6", 14)])
+        assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
+        code, rec = lanes.publish()[0], lanes.rec
+    assert (code, rec.checks[0]["findings"]) == (0, []) and not rec.alerts
+    assert rec.checks[0]["summary"].endswith("ok; off on purpose: beta")
 
 
 def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
@@ -733,6 +741,17 @@ def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_pat
     assert fd.main(["--config", str(cfg)], io=rec.io()) == 2  # nor is an offer that never came
 
 
+def test_a_group_nobody_could_measure_is_told_beside_measured_ones(tmp_path):
+    """The job succeeds, so its own alert is the only one that pages."""
+    registry = {**REGISTRY, "model_groups": {**REGISTRY["model_groups"], "low": ["alpha"], "med": ["beta"]}}
+    rec = Recorder()
+    settings = RouterProbeSettings.load(_settings(tmp_path, registry))
+    record, code = fd.run(settings, rec.io(), _router(["alpha", "beta"], {"beta": TimeoutError("hung")}), dry_run=False, now=NOW)
+    (text, kw), = rec.alerts
+    assert (code, record["status"], kw["condition"]) == (EXIT_FINDING, "error", "router-funded-depth:WARNING:med")
+    assert text == "router: group(s) med could not be measured." and alerts.declares_operator_action(text, kw["action"])
+
+
 # --- model probe host --------------------------------------------------------------------------
 
 def _events(*events):
@@ -802,7 +821,7 @@ class Lanes:
     def native(self, client=None):
         return self.step("native", native=client or Native())
 
-    def publish(self, api=_answers()):
+    def publish(self, api=ALL_OK):
         """``(exit code, check status, {id: result})``."""
         rec = self.rec = Recorder()
         code = self.step("publish", io=rec.io(), api=api)
@@ -823,6 +842,65 @@ def test_a_cycle_runs_each_lane_once_and_publishes_it(tmp_path):
     assert rows["codex-sub"]["thinking"] == "observed"
 
 
+def _listed(name, day, price="0.000002"):
+    came_out = datetime(2026, 12, day, tzinfo=timezone.utc)
+    return {"id": name, "created": int(came_out.timestamp()), "pricing": {"prompt": price, "completion": "0.00001"}}
+
+
+KEYWORD = {"offers": r"p1/alpha-[\d.]+", "versions": [
+    {"model": "m-alpha", "offered_as": "p1/alpha-5", "since": NOW.date()}]}
+RUNNING = _listed("p1/alpha-5", 10)
+
+
+def _versions(listed, **keyword):
+    """How the keyword ``alpha`` ends when the public list holds *listed*."""
+    def fetch():
+        if isinstance(listed, Exception):
+            raise listed
+        return listed
+    account = Account(logging.getLogger("t"), "r", ["another item"])
+    account.ok("another item")
+    registry = mr.Registry(Path(), {**REGISTRY, "keywords": {"alpha": {**KEYWORD, **keyword}}})
+    mv.account_versions(account, registry, fetch)
+    return account
+
+
+def test_a_newer_version_of_a_model_goes_unseen():
+    account = _versions([_listed("p1/alpha-5.1", 12), RUNNING, _listed("p1/alpha-6", 14, "0.000003"), {"id": "p2/other"}])
+    finding, = account.findings()
+    assert (account.status, account.code) == ("attention", EXIT_FINDING)
+    assert finding["key"] == "alpha (version)" and finding["condition"] == mv.NEWER
+    assert "runs p1/alpha-5 (2026-12-10, $2 in and $10 out" in finding["detail"]
+    assert "new: p1/alpha-6 (2026-12-14, $3 in and $10 out" in finding["detail"]
+
+
+@pytest.mark.parametrize(("listed", "keyword"), [
+    ([RUNNING], {}),
+    ([RUNNING, _listed("p1/alpha-4", 1)], {}),
+    ([RUNNING, _listed("p1/alpha-6-mini", 14), _listed("p1/alpha-6:batch", 14)], {}),
+    ([RUNNING, _listed("p1/alpha-6", 14)], {"skip": [{"offered_as": "p1/alpha-6", "reason": "Dearer."}]}),
+], ids=["nothing new", "an older one", "another model", "skipped"])
+def test_a_version_that_nobody_has_to_look_at_is_reported(listed, keyword):
+    assert _versions(listed, **keyword).status == "ok"
+
+
+@pytest.mark.parametrize("listed", [
+    [_listed("p1/alpha-6", 14)], [], OSError("SECRET"), [RUNNING, {"id": "p1/alpha-6"}],
+], ids=["the running version is gone", "empty", "no answer", "no date or price"])
+def test_a_list_that_cannot_be_compared_passes_for_nothing_new(listed):
+    account = _versions(listed)
+    assert (account.status, account.code) == ("error", EXIT_FINDING)
+    assert "SECRET" not in json.dumps(account.findings())
+
+
+def test_the_daily_probe_leaves_the_versions_out(tmp_path, monkeypatch):
+    lanes = Lanes(tmp_path, {**REGISTRY, "keywords": {"alpha": KEYWORD}})
+    monkeypatch.setattr(host, "fetch_offers", lambda: [RUNNING, _listed("p1/alpha-6", 14)])
+    assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
+    assert lanes.publish()[:2] == (EXIT_FINDING, "attention")
+    assert [f["condition"] for f in lanes.rec.checks[0]["findings"]] == [mv.NEWER] and not lanes.rec.alerts
+
+
 REPORTED = {"output_tokens": 0, "usage_unknown": False}
 
 
@@ -832,13 +910,13 @@ REPORTED = {"output_tokens": 0, "usage_unknown": False}
 def test_a_stored_row_says_whether_its_token_sums_are_complete(calls, unknown):
     row = host.store_rows([{"id": "m", "status": "fail", "detail": "stream: stream_broken", "calls": calls}],
                           run_id="r", ran_at="t", context="ec2")[0]
-    assert dict(zip(host.COLUMNS, row))["usage_unknown"] is unknown
-    assert dict(zip(host.COLUMNS, row))["detail"] == "stream: stream_broken"
+    assert dict(zip(host.COLUMNS, row, strict=True))["usage_unknown"] is unknown
+    assert dict(zip(host.COLUMNS, row, strict=True))["detail"] == "stream: stream_broken"
 
 
 def _stored(lane_result):
     published = mp.build_record([host.LaneResult.parse(lane_result).probe_result()])["results"]
-    return dict(zip(host.COLUMNS, host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0]))
+    return dict(zip(host.COLUMNS, host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0], strict=True))
 
 
 def _turn(**usage):
@@ -900,7 +978,7 @@ def test_a_publish_that_died_or_failed_at_any_step_is_done_again_under_the_same_
             with pytest.raises(KeyboardInterrupt):
                 first()
         else:
-            assert first() == 2 and all(c["status"] == "error" for c in rec.checks[-1:])
+            assert first() == (EXIT_FINDING if step == "probe" else 2) and all(c["status"] == "error" for c in rec.checks[-1:])
     assert not (lanes.state / "requests" / "published").exists()
     later = datetime.now(timezone.utc) + timedelta(seconds=5)
     assert host.publish(RouterProbeSettings.load(lanes.cfg), rec.io(), api=_answers(), now=later) == 0
@@ -929,8 +1007,7 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
     def connect():
         slow()
         working.clear()
-        cur = Cur({se.SPEND_TABLE: [_spend(startTime=datetime.now(timezone.utc) - timedelta(days=1, hours=1))],
-                   se.TOKEN_TABLE: KEYS})
+        cur = Cur([_spend(started_at=datetime.now(timezone.utc) - timedelta(days=1, hours=1))])
         return cur.connection()
 
     if cli == "model_probe":
@@ -1033,7 +1110,7 @@ def test_a_state_directory_another_lane_could_write_is_not_used(tmp_path, step, 
             path.symlink_to("moved")
     ran = {"prepare": lanes.prepare, "agent": lanes.agent, "publish": lambda: lanes.publish()[0],
            "spend": lambda: se.main(["--config", str(lanes.cfg)], io=Recorder().io())}[step]
-    assert ran() == 2
+    assert ran() == (EXIT_FINDING if step == "publish" else 2)  # publish still measured the API models
 
 
 def test_a_result_planted_by_another_user_is_not_the_lanes(tmp_path, monkeypatch):
@@ -1042,7 +1119,7 @@ def test_a_result_planted_by_another_user_is_not_the_lanes(tmp_path, monkeypatch
     real = Path.lstat
     monkeypatch.setattr(Path, "lstat", lambda self: SimpleNamespace(st_uid=4001) if self.name == "result.json" else real(self))
     code, status, rows = lanes.publish()
-    assert (code, status, rows["codex-sub"]["reason"]) == (2, "error", "lane_result_invalid")
+    assert (code, status, rows["codex-sub"]["reason"]) == (EXIT_FINDING, "error", "lane_result_invalid")
 
 
 @pytest.mark.parametrize("published_before", [True, False])
@@ -1078,7 +1155,7 @@ def test_a_result_not_bound_to_this_lane_and_cycle_is_unmeasured(tmp_path, damag
 
 def _codex_unmeasured(lanes):
     code, status, rows = lanes.publish()
-    assert (code, status, rows["codex-sub"]["status"]) == (2, "error", "unavailable")
+    assert (code, status, rows["codex-sub"]["status"]) == (EXIT_FINDING, "error", "unavailable")
 
 
 def test_a_result_that_says_two_things_is_unmeasured(tmp_path):
@@ -1098,7 +1175,7 @@ def test_a_native_cycle_is_submitted_once_whatever_the_first_run_did(tmp_path, c
     assert lanes.native(client) == first
     assert lanes.native(client) == 2 and len(client.sent) == 1
     lanes.agent()
-    assert lanes.publish()[0] == first  # the first run's result stands
+    assert lanes.publish()[:2] == {0: (0, "ok"), EXIT_FINDING: (EXIT_FINDING, "error"), 2: (EXIT_FINDING, "error")}[first]  # the first run's result stands
     assert lanes.prepare() == 0 and lanes.native(client) == first and len(client.sent) == 2
 
 
@@ -1196,12 +1273,12 @@ def test_a_lane_is_not_asked_for_a_cycle_that_prepare_did_not_finish(tmp_path, m
 def test_a_lane_whose_request_failed_is_not_asked_an_older_one(tmp_path):
     lanes, ran = Lanes(tmp_path), []
     assert lanes.prepare() == 0
-    assert lanes.step("prepare", resolve=_raise) == 2
+    assert lanes.step("prepare", resolve=_raise) == EXIT_FINDING  # publish reports the lane
     assert lanes.step("agent", "codex-sub", run_cli=lambda a, s: ran.append(a) or RIGHT) == 2 and ran == []
 
 
 @pytest.mark.parametrize("lane", ["no lane", "empty stream", "native refusal", "client preflight"])
-def test_an_unmeasured_target_is_exit_2_beside_a_measured_finding(tmp_path, lane):
+def test_an_unmeasured_target_beside_a_measured_finding_goes_unreported(tmp_path, lane):
     lanes = Lanes(tmp_path, _native_registry("other-sub") if lane == "no lane" else REGISTRY)
     preflight = mp.ProbeResult("beta", "api", "api", "fail", reason="probe_configuration_invalid")
     wrong = _answers("fail", reason="wrong_answer")
@@ -1211,7 +1288,7 @@ def test_an_unmeasured_target_is_exit_2_beside_a_measured_finding(tmp_path, lane
     code, status, rows = lanes.publish(lambda mid, entry, exec_context: preflight
                                        if (mid, lane) == ("beta", "client preflight")
                                        else wrong(mid, entry, exec_context=exec_context))
-    assert (code, status) == (2, "error") and rows["alpha"]["reason"] == "call_failed"
+    assert (code, status) == (EXIT_FINDING, "error") and rows["alpha"]["reason"] == "call_failed"
     assert [i for i, row in rows.items() if row["status"] == "fail" and not row["calls"]] == []
 
 
@@ -1254,15 +1331,12 @@ def _leak_model_probe(tmp_path, rec):
 
 
 def _leak_export(tmp_path, rec):
-    key = hashlib.sha256(SENTINEL.encode()).hexdigest()
-    meta = {"user_api_key_alias": "probe", "user_api_key": key}
-    rows = [_spend(api_key=key, meta=meta), *({**row, "api_key": key, "startTime": YESTERDAY} for row in CALLER_TEXT.values())]
+    rows = [_spend(), *({**row, "started_at": YESTERDAY} for row in CALLER_TEXT.values())]
     # LiteLLM keeps the caller's text in all of these, so none of them may pass unchecked.
     assert {c for row in CALLER_TEXT.values() for c, v in row.items() if SENTINEL in str(v)} == {
-        "request_id", "call_type", "model", "model_group", "custom_llm_provider", "cache_hit", "end_user", "request_tags", "metadata"}
-    keys = [{**KEYS[0], "token": key, "key_name": f"sk-...{SENTINEL[-4:]}", "key_alias": "probe"}]
-    payload, code, _, ok = _export(tmp_path, rows, keys)
-    assert code == 0 and payload["spend_records"][0]["consumer"] == payload["consumer_records"][0]["consumer"] == "probe"
+        "request_id", "call_type", "model", "group_asked", "provider", "cache_hit", "callsite", "trace_id", "span_id", "run_id"}
+    payload, code, _, ok = _export(tmp_path, rows)
+    assert code == 0 and payload["spend_records"][0]["consumer"] == "probe"
     rec.objects = {k: gzip.decompress(v) for k, v in ok.objects.items()}
     rec.checks += ok.checks
     # Last: it runs on the real clock, and a state file never goes back a day.
@@ -1289,13 +1363,12 @@ def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak
 # --- spend export ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming", "low-cap-streaming-tool_choice", "alpha"])
-@pytest.mark.parametrize("failed", [lambda name: _spend("upstream_failed", asked=name),
-                                    lambda name: _spend("budget_refused", model=name)])
-def test_failed_calls_are_found_whatever_wire_name_asked_and_wherever_litellm_put_it(tmp_path, name, failed):
+@pytest.mark.parametrize("kind", ["upstream_failed", "budget_refused"])
+def test_failed_calls_are_found_whatever_wire_name_they_asked_for(tmp_path, name, kind):
     capable = {"capabilities": {"streaming": True, "tool_choice": True}}
     registry = {**REGISTRY, "models": [{**m, **capable} for m in REGISTRY["models"]]}
     group = "alpha" if name == "alpha" else "low"
-    payload, code, found, rec = _export(tmp_path, [failed(name)] * 10, registry=registry)
+    payload, code, found, rec = _export(tmp_path, [_spend(kind, asked=name)] * 10, registry=registry)
     assert (code, list(found)) == (EXIT_FINDING, [f"traffic:{group}:2026-12-20"])
     assert payload["spend_records"][0]["model_group_requested"] == name
     assert rec.checks[0]["status"] == "attention"
@@ -1323,19 +1396,23 @@ def test_codex_calls_with_a_chatgpt_sign_in_do_not_make_the_day_unmeasured(tmp_p
     assert (code, found, day["chatgpt_calls"], day["calls_read"], day["rejected_requests"]) == (0, {}, 12, 1, 0)
 
 
+def test_a_chatgpt_call_that_used_tokens_and_has_no_model_is_a_finding(tmp_path):
+    lost = {**_spend("chatgpt_served"), "model": se.NO_MODEL, "total_tokens": 9}
+    _, code, found, _ = _export(tmp_path, [_spend(), lost, _spend("chatgpt_models")])
+    [(item, detail)] = found.items()
+    assert code == EXIT_FINDING and item.startswith("no_model:") and "1 calls" in str(detail)
+
+
 @pytest.mark.parametrize(("field", "kept", "refused"), [
     ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
      ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",
-      "averyveryverylongword", "a.b\n", "a..b", "-".join(["word"] * 14), "", 7]),
+      "averyveryverylongword", "a.b\n", "a..b", "-".join(["word"] * 14), "", None]),
     ("trace_id", ["0af7651916cd43dd8448eb211c80319c"], ["0AF7651916CD43DD8448EB211C80319C", "0af7651916cd43dd8448eb211c80319c\n", "t1"]),
     ("span_id", ["00f067aa0ba902b7"], ["00f067aa0ba902b", "a span"]),
     ("run_id", [], ["run-1"]),
 ])
 def test_what_a_request_declares_is_kept_only_in_its_shape(tmp_path, field, kept, refused):
-    rows = [_spend(meta={"spend_logs_metadata": {field: value}}) for value in [*kept, *refused]]
-    if field == "callsite_id":
-        rows += [_spend(request_tags=[f"callsite:{value}"]) for value in [*kept, *refused]]
-        kept, refused = kept * 2, refused * 2
+    rows = [_spend(**{"callsite" if field == "callsite_id" else field: value}) for value in [*kept, *refused]]
     payload, _, _, _ = _export(tmp_path, rows)
     got = [r.get(field) for r in payload["spend_records"] if r.get(field) is not None]
     assert (got, len(payload["spend_records"])) == (kept, len(kept) + len(refused))
@@ -1343,7 +1420,7 @@ def test_what_a_request_declares_is_kept_only_in_its_shape(tmp_path, field, kept
 
 def test_a_failed_call_whose_caller_named_its_own_group_counts_for_the_name_it_asked_for(tmp_path):
     """LiteLLM lets a refused request's own metadata replace the group; the name it asked for still counts."""
-    refused = {**CALLER_TEXT["budget_refused_name_not_offered"], "model": "low", "api_key": None, "startTime": YESTERDAY}
+    refused = {**CALLER_TEXT["budget_refused_name_not_offered"], "model": "low", "started_at": YESTERDAY}
     payload, code, found, _ = _export(tmp_path, [refused] * 10)
     assert (code, list(found)) == (EXIT_FINDING, ["traffic:low:2026-12-20"])
     assert len({r["request_id_sha256"] for r in payload["spend_records"]}) == 1
@@ -1352,7 +1429,7 @@ def test_a_failed_call_whose_caller_named_its_own_group_counts_for_the_name_it_a
 @pytest.mark.parametrize("calls", [1, 10])
 def test_a_day_whose_calls_were_all_refused_is_unmeasured(tmp_path, calls):
     _, code, found, rec = _export(tmp_path, [_spend("name_not_offered")] * calls)
-    assert (code, rec.checks[0]["status"]) == (2, "error")
+    assert (code, rec.checks[0]["status"]) == (2 if calls == 1 else EXIT_FINDING, "error")  # ten are a finding of their own
     assert found["calls:2026-12-20"] == f"{calls} read, all refused, none graded"
 
 
@@ -1369,9 +1446,8 @@ def test_a_group_with_too_few_calls_is_listed_not_graded(tmp_path, calls, code):
 @pytest.mark.parametrize(("fallback", "code"), [(5, 0), (6, EXIT_FINDING), (10, EXIT_FINDING)])
 def test_a_group_mostly_answered_by_a_fallback_is_found_under_the_name_asked_for(tmp_path, name, fallback, code):
     """LiteLLM files the answer under the fallback's own group, where it looks like a call for that one."""
-    assert CAPTURED["fallback_served"]["model_group"] == "beta"
     models = [{**m, "capabilities": {"streaming": True}} for m in REGISTRY["models"]]
-    calls = [_spend("fallback_served", meta={"original_model_group": name})] * fallback + [_spend(asked=name)] * (10 - fallback)
+    calls = [_spend("fallback_served", asked=name)] * fallback + [_spend(asked=name)] * (10 - fallback)
     payload, got, found, _ = _export(tmp_path, calls, registry={**REGISTRY, "models": models})
     detail = f"0 of 10 calls failed; a fallback answered {fallback} of 10"
     assert (got, found) == (code, {"traffic:low:2026-12-20": detail} if code else {})
@@ -1382,21 +1458,21 @@ def test_a_group_mostly_answered_by_a_fallback_is_found_under_the_name_asked_for
 
 def test_calls_that_have_no_price_still_count_in_their_groups_share(tmp_path):
     """Else a few fallback answers beside many good calls read as a group that only its fallback serves."""
-    fallback = [_spend("fallback_served", meta={"original_model_group": "low"})] * 12
-    unpriced = [_spend(asked="low", model="openai/unknown-x"), _spend(asked="low", spend=float("nan"))] * 10
+    fallback = [_spend("fallback_served", asked="low")] * 12
+    unpriced = [_spend(asked="low", model="openai/unknown-x"), _spend(asked="low", spend_usd=float("nan"))] * 10
     payload, code, found, rec = _export(tmp_path, fallback + unpriced)
-    assert (code, list(found), rec.alerts) == (2, ["calls:2026-12-20"], [])
+    assert (code, list(found), rec.alerts) == (EXIT_FINDING, ["calls:2026-12-20"], [])
     assert payload["days"][0]["groups"] == {"low": {"calls": 32, "by_fallback": 12}}
     # calls that do not say whether a fallback answered: the group is not graded only where they could change the answer
-    silent = _spend(asked="low", meta={"attempted_fallbacks": None})
-    for unknown, alerted in ((12, 0), (1, 1)):
+    silent = _spend(asked="low", fallbacks=None)
+    for unknown, expected, alerted in ((12, 2, 0), (1, EXIT_FINDING, 1)):
         (at := tmp_path / str(unknown)).mkdir()
         _, code, found, rec = _export(at, fallback + [silent] * unknown)
-        assert (code, sorted(found), len(rec.alerts)) == (2, ["calls:2026-12-20", "traffic:low:2026-12-20"], alerted)
+        assert (code, sorted(found), len(rec.alerts)) == (expected, ["calls:2026-12-20", "traffic:low:2026-12-20"], alerted)
 
 
 def test_a_spend_that_is_not_a_number_leaves_the_export_valid_json(tmp_path):
-    _, code, _, rec = _export(tmp_path, [_spend(), _spend(spend=float("nan")), _spend(spend=Decimal("Infinity"))])
+    _, code, _, rec = _export(tmp_path, [_spend(), _spend(spend_usd=float("nan")), _spend(spend_usd=float("inf"))])
     doc = json.loads(gzip.decompress(*rec.objects.values()), parse_constant=pytest.fail)
     assert (code, [r["spend_usd"] for r in doc["spend_records"][1:]]) == (2, [None, None])
 
@@ -1408,15 +1484,13 @@ def test_a_chaos_target_fails_by_design(tmp_path):
 
 @pytest.mark.parametrize("served", ["openai/m-alpha", "m-alpha", "openai/M-Alpha"])
 def test_a_zero_priced_call_is_found_beside_paid_ones_however_the_model_is_spelled(tmp_path, served):
-    zero = _spend(spend=0, model=served, request_tags=["callsite:research.rank-v1"],
-                  meta={"spend_logs_metadata": {"trace_id": "0af7651916cd43dd8448eb211c80319c"}})
-    payload, code, found, rec = _export(tmp_path, [zero, _spend(), _spend(spend=0, cache_hit="True")])
+    zero = _spend(spend_usd=0, model=served, callsite="research.rank-v1", trace_id="0af7651916cd43dd8448eb211c80319c")
+    payload, code, found, rec = _export(tmp_path, [zero, _spend(), _spend(spend_usd=0, cache_hit="True")])
     assert (code, list(found)) == (EXIT_FINDING, ["zero_priced:openai/m-alpha:2026-12-20"])
     assert [kw["condition"] for _, kw in rec.alerts] == ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]
     assert payload["days"][0]["zero_priced"]["openai/m-alpha"]["calls"] == 1
     row = payload["spend_records"][0]
-    assert "metadata" not in row and (row["callsite_id"], row["trace_id"]) == (
-        "research.rank-v1", "0af7651916cd43dd8448eb211c80319c")
+    assert (row["callsite_id"], row["trace_id"]) == ("research.rank-v1", "0af7651916cd43dd8448eb211c80319c")
 
 
 def _alpha(**over):
@@ -1432,7 +1506,7 @@ def _alpha(**over):
 ])
 def test_a_price_is_every_rows_price_or_the_call_is_ungraded(tmp_path, models, code):
     registry = {**REGISTRY, "models": [*models, *REGISTRY["models"][1:]]}
-    assert _export(tmp_path, [_spend(spend=0, asked="alpha")], registry=registry)[1] == code
+    assert _export(tmp_path, [_spend(spend_usd=0, asked="alpha")], registry=registry)[1] == code
 
 
 DAY = timedelta(days=1)
@@ -1443,8 +1517,8 @@ def _days(payload):
 
 
 def test_every_closed_day_is_graded_after_missed_runs_and_a_second_run_says_the_same(tmp_path):
-    late = _spend("upstream_failed", startTime=datetime(2026, 12, 20, 23, 59, 59))
-    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 4)] + [late] * 9
+    late = _spend("upstream_failed", started_at=datetime(2026, 12, 20, 23, 59, 59))
+    rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 4)] + [late] * 9
     # Before the settle delay the day that just closed is not graded yet.
     payload, code, _, _ = _export(tmp_path, rows, now=datetime(2026, 12, 21, 0, 30, tzinfo=timezone.utc))
     assert payload["days"][0]["groups_without_calls"] == ["chaos_probe"]
@@ -1461,7 +1535,7 @@ def test_every_closed_day_is_graded_after_missed_runs_and_a_second_run_says_the_
 @pytest.mark.parametrize("step", ["connect", "put_object", "publish_check", "covered_through"])
 @pytest.mark.parametrize("first_run", [True, False])
 def test_a_day_whose_run_died_or_failed_is_graded_by_the_next_one(tmp_path, monkeypatch, first_run, step, error):
-    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 2)]
+    rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 2)]
     if not first_run:
         assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0
 
@@ -1493,19 +1567,29 @@ class _Clock(datetime):
 
 
 def _store(rows, rec):
-    cur = Cur({se.SPEND_TABLE: rows, se.TOKEN_TABLE: KEYS})
+    cur = Cur(rows)
     return dataclasses.replace(rec.io(), connect=cur.connection)
 
 
+def test_a_day_is_graded_before_its_last_calls_were_copied_or_holds_up_an_older_one(tmp_path):
+    spend, midnight = [_spend(), _spend(started_at=YESTERDAY + timedelta(days=1))], YESTERDAY.replace(hour=0) + timedelta(days=2)
+    _export(tmp_path, spend[1:])  # owes 12-20 from here on
+    late = midnight + se.SETTLE - timedelta(seconds=1)  # a pass until then can lack a call that was still running
+    payload, code, found, _ = _export(tmp_path, spend, now=NOW + timedelta(days=1), newest=late)
+    assert (code, list(found), [day["day"] for day in payload["days"]]) == (EXIT_FINDING, ["calls:2026-12-21"], ["2026-12-20"])
+    payload, code, *_ = _export(tmp_path, spend, now=NOW + timedelta(days=2), newest=midnight + timedelta(days=1) + se.SETTLE)
+    assert [day["day"] for day in payload["days"]] == ["2026-12-21", "2026-12-22"]
+
+
 def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(tmp_path):
-    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 12)] + [_spend(model="openai/unknown-x")]
+    rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 12)] + [_spend(model="openai/unknown-x")]
     assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0
     seen = []
     for n in range(se.MAX_DAYS + 2):
         _, code, found, _ = _export(tmp_path, rows, now=NOW + n * DAY)
         seen.append((code, *found))
     given_up = "days given up"
-    assert seen == [(2, "calls:2026-12-20")] * se.MAX_DAYS + [(2, given_up), (0,)]
+    assert seen == [(2, "calls:2026-12-20"), *[(EXIT_FINDING, "calls:2026-12-20")] * (se.MAX_DAYS - 1), (EXIT_FINDING, given_up), (0,)]
     # A day that can be measured after all is settled like any other.
     (tmp_path / "again").mkdir()
     assert _export(tmp_path / "again", rows)[1] == 2
@@ -1517,11 +1601,10 @@ def test_the_memory_of_a_run_does_not_grow_with_the_table(tmp_path):
     """Neither the rows nor the records made of them: 2,000 rows of 20 kB, all of the day that is graded."""
     class Table:
         def __iter__(self):
-            row = _spend()
-            return ({**row, "metadata": row["metadata"][:-1] + ', "pad": "' + f"{n:020000}" + '"}'} for n in range(2000))
+            return (_spend(callsite=f"{n:020000}") for n in range(2000))
     assert _export(tmp_path, [_spend()])[1] == 0  # what the first run alone loads
     (tmp_path / "state" / "spend" / "covered_through").unlink()
-    cur, rec = Cur({se.SPEND_TABLE: Table(), se.TOKEN_TABLE: KEYS}), Recorder()
+    cur, rec = Cur(Table()), Recorder()
     settings = RouterProbeSettings.load(_settings(tmp_path))
     tracemalloc.start()
     try:
@@ -1533,13 +1616,13 @@ def test_the_memory_of_a_run_does_not_grow_with_the_table(tmp_path):
 
 
 def test_a_finding_whose_alert_was_lost_is_alerted_though_the_next_day_is_unmeasured(tmp_path):
-    rows = [_spend(spend=0), _spend(model="openai/unknown-x", startTime=YESTERDAY + DAY)]
+    rows = [_spend(spend_usd=0), _spend(model="openai/unknown-x", started_at=YESTERDAY + DAY)]
     lost = dataclasses.replace(_store(rows, Recorder()), alert=_raise)
     settings = RouterProbeSettings.load(_settings(tmp_path))
     assert se.run(settings, lost, dry_run=False, now=NOW) == 2
-    for n, alerted in ((1, ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]), (2, [])):
+    for n, expected, alerted in ((1, EXIT_FINDING, ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]), (2, 2, [])):
         _, code, _, rec = _export(tmp_path, rows, now=NOW + n * DAY)
-        assert (code, [kw["condition"] for _, kw in rec.alerts]) == (2, alerted)  # then the settled day is not read again
+        assert (code, [kw["condition"] for _, kw in rec.alerts]) == (expected, alerted)  # then the settled day is not read again
 
 
 @pytest.mark.parametrize("text", ["", "2026-12-19", "{}", '{"since": "2026-12-19", "through": "2026-12-18", "closed": "2026-12-19"}',
@@ -1744,25 +1827,25 @@ DAMAGED = {
     **{f"a tool call with {what}": (_on("edge", lambda body, call=call: (200, call if "tools" in body else _message_of(body))), code, [TOOL_ITEM])
        for what, call, code in (("another name", _tool("other", '{"value": "Paris"}'), 3), ("arguments not json", _tool(dr.TOOL, "not json"), 3),
                                 ("no declared field", _tool(dr.TOOL, "{}"), 3), ("a field of another type", _tool(dr.TOOL, '{"value": 1}'), 3),
-                                ("arguments cut off", _tool(dr.TOOL, '{"val', finish="length"), 2))},
+                                ("arguments cut off", _tool(dr.TOOL, '{"val', finish="length"), 3))},
     "json of another shape": (_on("edge", lambda body: (200, {"content": '{"answer": 1}'} if "response_format" in body
                                                        else _message_of(body))), 3, [JSON_ITEM]),
     "a flag the provider refuses": (_on("edge", lambda body: (400, {})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "an answer cut off": (_on("edge", lambda body: (200, {"content": '{"ans', "finish": "length"})), 2, [TOOL_ITEM, JSON_ITEM]),
-    "thinking that used up the limit": (_on("edge", lambda body: (200, {"content": "", "tokens": dr.MAX_TOKENS})), 2, [TOOL_ITEM, JSON_ITEM]),
-    "a busy provider": (_on("edge", lambda body: (429, {})), 2, [TOOL_ITEM, JSON_ITEM]),
-    "a provider down": (_on("edge", lambda body: (503, {})), 2, [TOOL_ITEM, JSON_ITEM]),
-    "a lost connection": (_on("edge", lambda body: None), 2, [TOOL_ITEM, JSON_ITEM]),
-    "the router down": (lambda d: d.edge.stop(), 2, [TOOL_ITEM, JSON_ITEM]),
+    "an answer cut off": (_on("edge", lambda body: (200, {"content": '{"ans', "finish": "length"})), 3, [TOOL_ITEM, JSON_ITEM]),
+    "thinking that used up the limit": (_on("edge", lambda body: (200, {"content": "", "tokens": dr.MAX_TOKENS})), 3, [TOOL_ITEM, JSON_ITEM]),
+    "a busy provider": (_on("edge", lambda body: (429, {})), 3, [TOOL_ITEM, JSON_ITEM]),
+    "a provider down": (_on("edge", lambda body: (503, {})), 3, [TOOL_ITEM, JSON_ITEM]),
+    "a lost connection": (_on("edge", lambda body: None), 3, [TOOL_ITEM, JSON_ITEM]),
+    "the router down": (lambda d: d.edge.stop(), 3, [TOOL_ITEM, JSON_ITEM]),
     "a direct route that refuses": (lambda d: setattr(d.proxy, "upstream", "another.example.com"), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
     "a direct route whose provider fails": (_on("proxy", lambda body: (500, {}) if body["model"] == "m-tool" else (200, {"content": "Paris"})),
                                             3, TOOL_ROUTES),
     "a direct route that drops the call": (_on("proxy", lambda body: None if body["model"] == "m-tool" else (200, {"content": "Paris"})),
-                                           2, TOOL_ROUTES),
+                                           3, TOOL_ROUTES),
     "a direct route whose answer is empty": (_on("proxy", lambda body: (200, {"content": "" if body["model"] == "m-tool" else "Paris"})),
-                                             2, TOOL_ROUTES),
+                                             3, TOOL_ROUTES),
     "the egress proxy down": (lambda d: d.proxy.stop(), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
-    "the failing endpoint healthy": (lambda d: setattr(d.failing, "health", 200), 2, None),
+    "the failing endpoint healthy": (lambda d: setattr(d.failing, "health", 200), 3, None),
     "no failing endpoint declared": (lambda d: d.chaos.pop("chaos_probe") and d.groups.pop("chaos_probe"), 2, ["input"]),
     "nothing asked": (lambda d: d.groups.update(low=["chaos"], med=["chaos"], high=["chaos"]) or d.tool.pop("capabilities")
                       and d.json.pop("params"), 2, ["measurements"]),
@@ -1823,7 +1906,7 @@ def test_a_run_that_is_out_of_time_says_so_before_systemd_ends_it(declared, monk
     declared.edge.answer = slow
     _deploys(declared, _with_a_new_row(declared))
     code, found, rec = declared.run()
-    assert (code, rec.checks[0]["status"]) == (2, "error")
+    assert (code, rec.checks[0]["status"]) == (EXIT_FINDING, "error")
     assert len(declared.edge.asked) == 3 and declared.proxy.asked and "out of time" in found["tool_choice:new-row"]
     unit = Path(__file__).parent / "fixtures/host_jobs_units/krepis-declared-routes.service"
     limit = int(unit.read_text().split("TimeoutStartSec=")[1].split()[0])
@@ -1919,7 +2002,7 @@ ROW_SAYS = {
 
 def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gives_one(declared, monkeypatch):
     """Every kind of row, alone in a group and behind a live row that is not reachable from here."""
-    rows = [{"id": f"row-{n}", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said) if v is not DROP}}
+    rows = [{"id": f"row-{n}", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said, strict=True) if v is not DROP}}
             for n, said in enumerate(itertools.product(*ROW_SAYS.values()))]
     away = {"id": "away", "provider": "p1", "model": "m", "status": "active", "route": "direct", "reachable_from": [], "api_base": "http://x"}
     groups = {**{f"alone-{r['id']}": [r["id"]] for r in rows}, **{f"behind-{r['id']}": ["away", r["id"]] for r in rows}}
@@ -1938,8 +2021,8 @@ def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gi
 
 
 @pytest.mark.parametrize(("message", "code", "found"), [
-    ({"content": "Paris"}, 0, []), ({"content": " "}, 2, ["fallback:high:ec2"]), ({"content": ""}, 2, ["fallback:high:ec2"]),
-    ({"content": "", "finish": "max_tokens"}, 2, ["fallback:high:ec2"])])
+    ({"content": "Paris"}, 0, []), ({"content": " "}, 3, ["fallback:high:ec2"]), ({"content": ""}, 3, ["fallback:high:ec2"]),
+    ({"content": "", "finish": "max_tokens"}, 3, ["fallback:high:ec2"])])
 def test_an_anthropic_members_direct_route_is_asked_on_its_own_wire(declared, message, code, found):
     """Asked on the OpenAI wire it has no route, and a refusal was recorded as what the registry declares.
     An answer without text was recorded as an answer."""

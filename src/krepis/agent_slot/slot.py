@@ -22,6 +22,7 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
 from . import context as ctx
+from . import lead_run
 from . import image as signed
 from . import metrics, network, reply_check, secret_files
 from .image import Runner
@@ -188,14 +189,78 @@ def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
         config["jobs"] = {name: {**ctx.mapping(row, "config job"),
                                  **dict(zip(("prompt_path", "prompt_sha256"), pinned(f"jobs/{name}.md"), strict=True))}
                           for name, row in jobs.items()}
-    return config
+    config = pin_leads(config, (role_dir / ctx.LEAD_BRIEF).is_file() and pinned(ctx.LEAD_BRIEF) or None)
+    staged = (role_dir / ctx.WIKI_PROMPT).is_file() and (role_dir / ctx.WIKI_SCAN_RULES).is_file()
+    config = pin_wiki(config, (pinned(ctx.WIKI_PROMPT), pinned(ctx.WIKI_SCAN_RULES)[0]) if staged else None)
+    return pin_reports(config, pinned(ctx.REPORT_RULES) if (role_dir / ctx.REPORT_RULES).is_file() else None)
+
+
+#: The wiki working copy and the notes inbox, under the state directory (`krepis.agent_slot.wiki` mounts only that).
+WIKI_REPO = "wiki"
+WIKI_INBOX = "wiki-inbox"
+
+
+def pin_wiki(config: dict[str, object], files: tuple[tuple[str, str], str] | None) -> dict[str, object]:
+    """The wiki (`wiki`) gets the staged consolidation prompt by path and hash, the staged scan rules, and its working
+    copy and inbox under the state directory: the committed config names none of them, so none can drift, and the
+    bench, whose state directory is its own, never sees the live notes."""
+    if "wiki" not in config:
+        if files is not None:
+            raise ValueError("agent.yaml live.wiki needs config wiki")
+        return config
+    wiki = ctx.mapping(config["wiki"], "config wiki")
+    if files is None or {"repo_path", "inbox_path", "prompt_path", "prompt_sha256", "secret_scan_config"} & set(wiki):
+        raise ValueError("config wiki takes its prompt and scan rules from agent.yaml live.wiki, and its folders from "
+                         "state_path")
+    (prompt_path, prompt_sha256), rules = files
+    state = Path(str(config["state_path"])).parent
+    return {**config, "wiki": {**wiki, "repo_path": f"{state}/{WIKI_REPO}", "inbox_path": f"{state}/{WIKI_INBOX}",
+                               "prompt_path": prompt_path, "prompt_sha256": prompt_sha256,
+                               "secret_scan_config": rules}}
+
+
+#: Saved reports wait here, under the state directory, until the wiki job publishes them.
+REPORTS_OUTBOX = "reports-outbox"
+
+
+def pin_reports(config: dict[str, object], rules: tuple[str, str] | None) -> dict[str, object]:
+    """Reports (`reports`) get the staged rules by path and hash and their outbox under the state directory, which the
+    wiki job mounts: the committed config names none of them. It keeps the link base and word limit."""
+    if "reports" not in config:
+        if rules is not None:
+            raise ValueError("agent.yaml live.reports needs config reports")
+        return config
+    reports = ctx.mapping(config["reports"], "config reports")
+    if rules is None or {"rules_path", "rules_sha256", "outbox_path"} & set(reports):
+        raise ValueError("config reports takes its rules from agent.yaml live.reports, and its outbox from state_path")
+    state = Path(str(config["state_path"])).parent
+    return {**config, "reports": {**reports, "rules_path": rules[0], "rules_sha256": rules[1],
+                                  "outbox_path": f"{state}/{REPORTS_OUTBOX}"}}
+
+
+def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[str, object]:
+    """API track leads (`leads.run`) get the staged brief by path and hash, the folder under the state directory that
+    the host reads (`lead_run.RUNS`) and the one each run's sandbox writes (`lead_run.WORK`): the committed config names
+    none of them, so none can drift, and both folders lie outside the teammate's sandbox folder."""
+    leads = ctx.mapping(config.get("leads") or {}, "config leads")
+    if "run" not in leads:
+        if brief is not None:
+            raise ValueError("agent.yaml live.lead_brief needs config leads.run")
+        return config
+    run = ctx.mapping(leads["run"], "config leads.run")
+    if brief is None or {"brief_path", "brief_sha256", "out_path", "workdir"} & set(run):
+        raise ValueError("config leads.run takes its brief from agent.yaml live.lead_brief, and its folders from state_path")
+    state = Path(str(config["state_path"])).parent
+    return {**config, "leads": {**leads, "run": {**run, "brief_path": brief[0], "brief_sha256": brief[1],
+                                                 "out_path": f"{state}/{lead_run.RUNS}", "workdir": f"{state}/{lead_run.WORK}"}}}
 
 
 def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
     """Enable the committed config for the bench with fresh state and pinned role files. The bash
     tool's workdir moves into the run directory too: the bench's root filesystem is read-only, and
     a bench must not see the live agent's files."""
-    config = {**pin_role(committed, role_dir), "enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db"}
+    config = pin_role({**committed, "state_path": f"{SLOT_MOUNT}/state/state.db"}, role_dir)
+    config = {**config, "enabled": True}
     if "bash" in config:
         config["bash"] = {**ctx.mapping(config["bash"], "config bash"), "workdir": f"{SLOT_MOUNT}/work"}
     return config
@@ -240,7 +305,7 @@ def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]]
                       "served": result.get("served"), "error": result.get("error")})
         replies.append(reply if isinstance(reply, str) else None)
     _compare(cases, replies, compared)
-    for event, case, reply in zip(events, cases, replies):
+    for event, case, reply in zip(events, cases, replies, strict=True):
         if not case["passed"] or case["style"]:
             # The reply goes to the journal only, never into the record: bench prompts are fixed, so
             # it holds no person's conversation, but the S3 and Postgres records carry no reply text.
@@ -291,7 +356,7 @@ STYLE_RISE_RUNS = 3
 
 def style_rising(trend: Sequence[int]) -> bool:
     recent = list(trend)[-(STYLE_RISE_RUNS + 1):]
-    return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:]))
+    return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:], strict=False))  # each with the next: the last has none
 
 
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
@@ -348,13 +413,17 @@ def slot_secrets(agent: str, secrets: dict[str, str], resolve: Callable[[str], s
 LINE_CHARS = 110
 
 
+def error_lines(proc: subprocess.CompletedProcess[str]) -> str:
+    """A failed process's own words, cut to fit a record: the first error lines even when teardown adds
+    diagnostic noise, and the last."""
+    lines = [line.strip()[:LINE_CHARS] for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip()]
+    kept = lines if len(lines) <= 3 else [*lines[:2], "...", lines[-1]]
+    return " | ".join(kept)
+
+
 def _ok(proc: subprocess.CompletedProcess[str], what: str) -> str:
-    """Keep the first error lines even when teardown adds diagnostic noise."""
     if proc.returncode != 0:
-        lines = [line.strip()[:LINE_CHARS] for line in (proc.stderr or proc.stdout or "").splitlines()
-                 if line.strip()]
-        kept = lines if len(lines) <= 3 else [*lines[:2], "...", lines[-1]]
-        raise StepFailed(f"{what} exited {proc.returncode}: {' | '.join(kept)}"[:400])
+        raise StepFailed(f"{what} exited {proc.returncode}: {error_lines(proc)}"[:400])
     return proc.stdout.strip()
 
 

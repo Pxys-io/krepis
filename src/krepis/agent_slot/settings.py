@@ -8,7 +8,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, 
 
 from krepis.strict_config import yaml_document
 
-from .context import Layout
+from .context import Layout, mapping, with_defaults
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
@@ -79,6 +79,58 @@ class ImagePin(StrictModel):
         return f"{self.ref}@{self.digest}"
 
 
+class LeadBot(StrictModel):
+    """An AWS Lambda that pushes a branch bundle and opens a pull request as the operator's GitHub App
+    (`nousergon_lib.agent_pr_lambda`), called through an alias that answers only push and open for lead branches."""
+
+    #: The function and alias the host invokes, `NAME:ALIAS`.
+    function: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,128}$")]
+    #: The role in this account the host takes to invoke it, and nothing else.
+    role: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9+=,.@_-]{1,64}$")]
+    #: The GitHub owner of every track repository: the bot takes a repository name without its owner.
+    owner: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,39}$")]
+
+
+class LeadSettings(StrictModel):
+    """`agens lead` for this agent (track leads fired as Claude Code routines), run in its own short-lived container
+    from the live image: the lead's credentials are mounted there and never into the live container, so the process
+    that calls the model cannot read them (Agens refuses to start when it can)."""
+
+    #: Credential file name in the container -> SSM parameter, as `live.secrets`. Each run writes them to its own
+    #: ramfs under `secret_files.LEAD_ROOT` and removes them after. Leads that run only on API models need none.
+    secrets: dict[str, str] = Field(default_factory=dict[str, str])
+    #: How often `lead check` runs, in whole minutes.
+    check_minutes: TimerMinutes = 5
+    #: The operator's pull request bot, which pushes an API lead's branch and opens its pull request
+    #: (`krepis.agent_slot.lead_run`). Without it, API lead runs are refused.
+    bot: LeadBot | None = None
+
+
+class WikiSettings(StrictModel):
+    """Hourly report publishing and nightly consolidation of the agent's wiki notes (`krepis.agent_slot.wiki`), in containers of its own: the deploy
+    key goes only to the git steps, never to the step that calls the model."""
+
+    #: The wiki's SSH remote, whose main branch takes this deploy key's direct pushes.
+    remote: Annotated[str, StringConstraints(pattern=r"^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$")]
+    #: Host folder for the key-side bare repository: outside every folder the live container mounts (checked at
+    #: run time), so the model's side can never write its hooks or config.
+    key_repo: UnitPath
+    #: SSM parameter holding the deploy key (write access on that repository only).
+    key: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]+$")]
+    #: The remote host's published SSH host keys, one `host type key` line each; no other key is trusted.
+    known_hosts: Annotated[list[Annotated[str, StringConstraints(
+        pattern=r"^[a-z0-9.-]+ (?:ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+$")]], Field(min_length=1)]
+    #: Credential file name -> SSM parameter for the consolidation step only, as `live.secrets` (the router key).
+    secrets: dict[str, str] = Field(default_factory=dict[str, str])
+    #: The UTC hour whose run also consolidates the notes.
+    hour_utc: Annotated[int, Field(strict=True, ge=0, le=23)] = 9
+    #: The minute past each hour the run starts. Agents that push to the same wiki take different minutes, so their
+    #: pushes never race.
+    minute: Annotated[int, Field(strict=True, ge=0, le=59)] = 23
+    #: Notes waiting longer than this turn the record to attention.
+    stale_after_s: Annotated[int, Field(strict=True, ge=3600)] = 36 * 3600
+
+
 class StateBackupSettings(StrictModel):
     """A daily, application-consistent copy of the live state database (SQLite online backup API),
     stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
@@ -93,6 +145,40 @@ class StateBackupSettings(StrictModel):
     label: UnitLabel
     #: Whole minutes, at least one minute past the one-day cadence, so the envelope's grace is never zero.
     stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
+
+
+class PageSource(StrictModel):
+    """A loopback page list copied in as text: `index` answers one page name per line, and `<index>/<name>` that
+    page's text. Loopback only, so the copy never needs a sign-in, a credential or another host."""
+
+    index: Annotated[str, StringConstraints(pattern=r"^http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}(?:/[A-Za-z0-9_.-]+)+$")]
+    #: The folder under `inputs/` the pages go to; pages the index no longer lists are removed from it.
+    folder: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
+
+
+class InputSettings(StrictModel):
+    """Records the agent judges from, copied by the host into `<state folder>/inputs/` every `every_minutes`
+    (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
+
+    bucket: S3BucketName | None = None
+    #: File name in the inputs folder -> S3 key. A plain file name, so a copy never leaves the folder.
+    files: dict[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")],
+                Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
+        default_factory=dict)
+    pages: PageSource | None = None
+    check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
+    label: UnitLabel
+    every_minutes: TimerMinutes = 15
+
+    @model_validator(mode="after")
+    def _copies_something(self) -> InputSettings:
+        if not self.files and self.pages is None:
+            raise ValueError("inputs needs files, pages or both")
+        if self.files and self.bucket is None:
+            raise ValueError("inputs files need a bucket")
+        if self.pages is not None and self.pages.folder in self.files:
+            raise ValueError("inputs pages folder must not be a file name")
+        return self
 
 
 class SlotSettings(StrictModel):
@@ -176,6 +262,9 @@ class HealthPublishSettings(StrictModel):
     run_key: str = Field(min_length=1, description="Value for both the run key and kind.")
     run_name: str = Field(min_length=1)
     run_source: str = Field(min_length=1)
+    #: Tool calls the agent could not run (its sandbox failed, or it could not get a GitHub token) in the hour its
+    #: heartbeat reports. At this many the health turns red and pages. Normal runs report none.
+    tool_failure_limit: PositiveInt = 3
 
 
 class UnitLimits(StrictModel):
@@ -213,6 +302,19 @@ class LiveSettings(StrictModel):
 
     health_publish: HealthPublishSettings | None = None
     state_backup: StateBackupSettings | None = None
+    leads: LeadSettings | None = None
+    inputs: InputSettings | None = None
+    wiki: WikiSettings | None = None
+
+
+def deployment_document(path: Path) -> dict[str, object]:
+    """The deployment file, with `live_defaults` (what every agent's `live` block shares) merged into each block."""
+    document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
+    shared = mapping(document.pop("live_defaults", {}), "live_defaults")
+    if shared:
+        document["live"] = {agent: with_defaults(shared, mapping(own, "a live block"), agent)
+                            for agent, own in mapping(document.get("live"), "live").items()}
+    return document
 
 
 class DeploySource(BaseModel):
@@ -244,4 +346,4 @@ class Runtime(BaseModel):
 
     @classmethod
     def read(cls, path: Path) -> Runtime:
-        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
+        return cls.model_validate(deployment_document(path))

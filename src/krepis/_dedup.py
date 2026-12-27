@@ -26,6 +26,7 @@ class _StreamingBody(Protocol):
 
 class _GetObjectResponse(TypedDict):
     Body: _StreamingBody
+    ETag: str
 
 
 class _PutObjectResponse(TypedDict, total=False):
@@ -41,12 +42,26 @@ class _S3MarkerClient(Protocol):
 
 DEFAULT_DEDUP_BUCKET: Final[str] = "alpha-engine-research"
 
+def _s3_client_factory() -> Callable[[], _S3MarkerClient]:
+    """Import the optional SDK separately from creating a client, which can also fail."""
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+
+    def make_client() -> _S3MarkerClient:
+        return cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+
+    return make_client
+
+
 def marker_key(dedup_key: str, *, marker_prefix: str) -> str:
     """Return the S3 key of the marker for ``dedup_key``.
 
     The key is hashed; the marker's content has the original.
     """
-    digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:16]
+    # This only names an S3 object, not a security use; usedforsecurity=False
+    # says so without changing the digest and stranding stored markers.
+    digest = hashlib.sha1(
+        dedup_key.encode("utf-8"), usedforsecurity=False,
+    ).hexdigest()[:16]
     return f"{marker_prefix}/{digest}.json"
 
 
@@ -62,12 +77,12 @@ def check_marker(
     window of ``None`` never ends. An S3 error returns False.
     """
     try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        make_client = _s3_client_factory()
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
         return False, f"boto3 unavailable: {exc!r}"
     try:
-        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        client = make_client()
         resp = client.get_object(Bucket=bucket, Key=key)
         payload = json.loads(resp["Body"].read())
     except ClientError as exc:
@@ -93,7 +108,7 @@ def check_marker(
     if not last_at_str:
         return False, "marker missing timestamp"
     try:
-        last_at = datetime.fromisoformat(last_at_str.replace("Z", "+00:00"))
+        last_at = datetime.fromisoformat(str(last_at_str))
     except ValueError:
         return False, f"marker timestamp unparseable: {last_at_str!r}"
 
@@ -123,19 +138,19 @@ def write_marker(
     and can lead to one duplicate.
     """
     try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        make_client = _s3_client_factory()
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
         logger.warning(
             "dedup: marker write skipped — boto3 unavailable: %s", exc,
         )
         return
-    client = boto3.client("s3")
+    client = make_client()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     first_published_at = now_iso
     publish_count = 1
     try:
-        resp = cast("_S3MarkerClient", client).get_object(Bucket=bucket, Key=key)
+        resp = client.get_object(Bucket=bucket, Key=key)
         prior = json.loads(resp["Body"].read())
         first_published_at = prior.get("first_published_at", now_iso)
         publish_count = int(prior.get("publish_count", 0)) + 1
@@ -158,7 +173,7 @@ def write_marker(
         "message_preview": message_preview[:200],
     }
     try:
-        cast("_S3MarkerClient", client).put_object(
+        client.put_object(
             Bucket=bucket,
             Key=key,
             Body=json.dumps(payload).encode("utf-8"),
@@ -229,7 +244,7 @@ def _held(
     else:
         last = payload.get("last_published_at") or payload.get("first_published_at") or ""
         try:
-            elapsed = now - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+            elapsed = now - datetime.fromisoformat(str(last))
         except ValueError:
             elapsed = timedelta(minutes=dedup_window_min)
         if elapsed < timedelta(minutes=dedup_window_min):
@@ -279,7 +294,7 @@ def _claim_marker(
     lease_seconds: int | None = None,
 ) -> tuple[bool, str, Callable[[bool], None] | None]:
     try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        make_client = _s3_client_factory()
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
         if state is not None:
@@ -295,16 +310,16 @@ def _claim_marker(
 
     conditions: dict[str, str] = {"IfNoneMatch": "*"}
     try:
-        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        client = make_client()
         try:
-            resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
+            resp = client.get_object(Bucket=bucket, Key=key)
         except ClientError as exc:
             if error_code(exc) != "NoSuchKey":
                 raise
             if state is False:
                 return False, "no open episode", None
         else:
-            payload = cast("Mapping[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
+            payload = cast("Mapping[str, object]", json.loads(resp["Body"].read()))
             held = _held(
                 payload, now, dedup_window_min=dedup_window_min,
                 state=state, lease_seconds=lease_seconds,

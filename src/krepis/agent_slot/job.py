@@ -49,6 +49,32 @@ def agens_line(stdout: str) -> dict[str, object] | None:
     return cast(dict[str, object], row) if isinstance(row, dict) else None
 
 
+#: Agens's (pino) level numbers for a warning and worse, and the fixed fields kept from such a line: codes and ids only,
+#: never message text, so a failure's cause reaches the journal without a rerun and without anything private.
+WARN_LEVEL = 40
+WARNING_FIELDS = ("event", "error", "reason", "track", "fire", "step", "proposal")
+#: The last warnings kept: enough for every fire a check names, bounded so one bad run cannot flood the journal.
+MAX_WARNINGS = 8
+
+
+def agens_warnings(stdout: str) -> list[dict[str, object]]:
+    """Agens's last warning and error lines, fixed fields only. Its last line alone hides the cause of a failed run
+    whenever Agens ends with a summary line (as `lead check` ends with `lead_tracks`)."""
+    kept: list[dict[str, object]] = []
+    for text in stdout.splitlines():
+        try:
+            row = cast(object, json.loads(text))
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        entry = cast(dict[str, object], row)
+        level = entry.get("level")
+        if type(level) is int and level >= WARN_LEVEL:
+            kept.append({key: entry[key] for key in WARNING_FIELDS if key in entry})
+    return kept[-MAX_WARNINGS:]
+
+
 def check_id(agent: str, job: str) -> str:
     if not JOB.fullmatch(job):
         raise ValueError("job name refused")
@@ -154,7 +180,8 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     except subprocess.TimeoutExpired:
         return failed("job_timeout")
     if result.returncode != 0:
-        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
+        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
+                      agens_warnings=agens_warnings(result.stdout))
     cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
     try:
         envelope = build(check_id=identity, label=label(agent, job), status="ok",
@@ -183,6 +210,14 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     status, line = run(settings=settings, agent=args.agent, job=args.job, deployment=deployment,
                        command=slot.run_command, s3=s3 or slot.s3_client(settings.region),
                        build=load_builder(), now=datetime.now(timezone.utc))
+    if status:
+        from . import failure_page
+        from .publish_agens_health import publish_failure
+
+        check, cadence, title = failure_page.identity(settings, agents, args.agent, "job", args.job)
+        line["failure_published"] = publish_failure(s3 or slot.s3_client(settings.region), settings, load_builder(),
+                                                    check_id=check, label=title, cadence_minutes=cadence, line=line,
+                                                    now=datetime.now(timezone.utc))
     print(json.dumps(line, sort_keys=True))
     return status
 

@@ -1,4 +1,7 @@
 """Unit tests for krepis.trading_calendar."""
+import datetime as datetime_module
+import runpy
+import sys
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -60,6 +63,72 @@ class TestIsTradingDay:
     def test_last_covered_date_still_answers(self):
         # The boundary itself is not expired.
         is_trading_day(NYSE_CALENDAR_COVERS_THROUGH)
+
+    def test_today_is_new_yorks_day_when_utc_is_already_tomorrow(
+        self, monkeypatch, capsys
+    ):
+        """A host on UTC must report the exchange's own date as "today".
+
+        At 2026-12-25 01:30 UTC, New York is still 2026-12-24 (Thursday) — an
+        open session. Taking ``date.today()`` on that host yields the Christmas
+        holiday (and, with ``date.today`` frozen to the UTC date, the wrong day
+        for every ``d is None`` default). This freezes both clocks: the UTC
+        instant, so ``datetime.now`` keeps real timezone conversion, and the
+        naive ``date.today`` at 2026-12-25, so a default that read the host's
+        date would fail here rather than pass by accident.
+        """
+        frozen_utc = datetime(2026, 12, 25, 1, 30, tzinfo=timezone.utc)
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return frozen_utc.replace(tzinfo=None)
+                return frozen_utc.astimezone(tz)
+
+        class _FrozenDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 25)
+
+        monkeypatch.setattr(trading_calendar, "datetime", _FrozenDateTime)
+        monkeypatch.setattr(trading_calendar, "date", _FrozenDate)
+
+        # Defaults read New York's date (2026-12-24), not the UTC host date.
+        assert is_trading_day() is True
+        assert next_trading_day() == date(2026, 12, 28)
+        assert previous_trading_day() == date(2026, 12, 23)
+
+        # Explicit dates keep their own answers, independent of the clock.
+        assert is_trading_day(date(2026, 12, 25)) is False
+        assert previous_trading_day(date(2026, 12, 25)) == date(2026, 12, 24)
+
+        # The module entry point under the same frozen clock: replacing the
+        # datetime module's classes reaches the fresh module runpy executes.
+        monkeypatch.setattr(sys, "argv", ["trading_calendar.py"])
+        with monkeypatch.context() as patch:
+            patch.setattr(datetime_module, "datetime", _FrozenDateTime)
+            patch.setattr(datetime_module, "date", _FrozenDate)
+            with pytest.raises(SystemExit) as no_arg_exit:
+                runpy.run_path(trading_calendar.__file__, run_name="__main__")
+        assert no_arg_exit.value.code == 0
+        assert (
+            capsys.readouterr().out.strip()
+            == "2026-12-24 (Thursday): TRADING DAY"
+        )
+
+        # An explicit holiday date still prints its own closed-session output.
+        monkeypatch.setattr(sys, "argv", ["trading_calendar.py", "2026-12-25"])
+        with monkeypatch.context() as patch:
+            patch.setattr(datetime_module, "datetime", _FrozenDateTime)
+            patch.setattr(datetime_module, "date", _FrozenDate)
+            with pytest.raises(SystemExit) as explicit_exit:
+                runpy.run_path(trading_calendar.__file__, run_name="__main__")
+        assert explicit_exit.value.code == 0
+        assert capsys.readouterr().out.strip() == (
+            "2026-12-25 (Friday): MARKET_CLOSED (NYSE holiday)"
+            " — next trading day: 2026-12-28"
+        )
 
 
 class TestNextTradingDay:
@@ -342,5 +411,32 @@ class TestCalendarLowerBound:
                 trading_calendar.is_trading_day(
                     trading_calendar.NYSE_CALENDAR_COVERS_FROM - timedelta(days=1)
                 )
-            except trading_calendar.TradingCalendarExpiredError:  # pragma: no cover
-                raise AssertionError("below-range date raised the EXPIRED error")
+            except trading_calendar.TradingCalendarExpiredError as error:  # pragma: no cover
+                raise AssertionError("below-range date raised the EXPIRED error") from error
+
+
+def test_expected_last_close_requires_canonical_iso_day():
+    """Only canonical ``YYYY-MM-DD`` strings and date objects resolve a close.
+
+    ``date.fromisoformat`` also accepts basic (``20260524``) and ISO week
+    (``2026-W21-7``) forms, and ``datetime.strptime`` accepted an unpadded
+    ``2026-5-24``; the canonical round-trip check must refuse all of them
+    instead of silently resolving the wrong day.
+    """
+    from krepis.dates import expected_last_close
+
+    assert expected_last_close("2026-05-24") == date(2026, 5, 22)
+    assert expected_last_close(date(2026, 5, 24)) == date(2026, 5, 22)
+
+    for bad in (
+        "20260524",
+        "2026-W21-7",
+        "2026-5-24",
+        "2026-05-24T00:00:00Z",
+        "2026-02-30",
+        " 2026-05-24",
+        "2026-05-24 ",
+        "2026-05-24\n",
+    ):
+        with pytest.raises(ValueError):
+            expected_last_close(bad)

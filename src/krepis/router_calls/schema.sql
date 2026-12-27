@@ -1,4 +1,5 @@
-CREATE SCHEMA IF NOT EXISTS {schema};
+-- Not IF NOT EXISTS: that needs the right to create schemas even when the schema is there.
+DO $$ BEGIN IF to_regnamespace('{schema}') IS NULL THEN CREATE SCHEMA {schema}; END IF; END $$;
 CREATE TABLE IF NOT EXISTS {table} (
     request_id text NOT NULL,         -- LiteLLM's; a caller can choose it, and use it again once the router has cleared the call
     started_at timestamptz NOT NULL,
@@ -20,6 +21,10 @@ CREATE TABLE IF NOT EXISTS {table} (
     total_tokens bigint NOT NULL,
     cached_tokens bigint,             -- NULL: not reported
     cache_hit text,                   -- True when LiteLLM's own cache answered
+    scan_seconds double precision,    -- includes the wait for the scanner
+    scan_failed boolean,              -- true when the scan could not finish
     PRIMARY KEY (request_id, started_at)
 );
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS scan_seconds double precision;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS scan_failed boolean;
 CREATE INDEX IF NOT EXISTS {name}_started_at ON {table} (started_at);

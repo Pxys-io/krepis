@@ -744,7 +744,7 @@ def _run_clone_block(spec):
 
     return subprocess.run(
         ["bash", "-c", "set -eo pipefail\n" + _clone_block(spec)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
 
 
