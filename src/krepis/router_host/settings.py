@@ -116,8 +116,8 @@ class Router(StrictModel):
         default=None, description="In place of secrets.database_url.")
     inputs: Inputs
     scan_requests: Annotated[bool, Field(strict=True)] = Field(
-        default=False, description="Redact secrets from each request, and serve only routes that can be scanned."
-        " Needs gitleaks in path.")
+        default=True, description="Redact secrets from each request, and serve only routes that can be scanned."
+        " Needs gitleaks in path. Without it litellm serves all its own routes to every key.")
     upstreams: dict[Host, Upstream] = Field(
         default_factory=dict, description="By a row's upstream_host. A host not named here goes through the egress proxy.")
     claude_plan_callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
