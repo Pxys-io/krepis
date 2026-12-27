@@ -720,6 +720,22 @@ def test_secret_files_write_and_cleanup_only_on_the_expected_mount(tmp_path):
     assert not destination.exists()
 
 
+def test_a_key_of_several_lines_ends_with_a_line_break_so_openssh_can_load_it(tmp_path):
+    """An OpenSSH key stored without its final line break failed every wiki sync with "error in libcrypto"."""
+    destination = tmp_path / "credential"
+    mounts = tmp_path / "mounts"
+    mounts.write_text("")
+
+    def mount(path):
+        mounts.write_text(f"ramfs {path} ramfs rw 0 0\n")
+
+    key = "first line of a key\nb3BlbnNzaA==\nlast line of a key"
+    secret_files.write(destination, {"KEY": "key", "TOKEN": "token"},
+                       {"key": key, "token": "one-line\n"}.__getitem__, mounts=str(mounts), mount=mount)
+    assert (destination / "KEY").read_text() == key + "\n"
+    assert (destination / "TOKEN").read_text() == "one-line"
+
+
 def test_secret_files_reports_partial_cleanup_without_replacing_the_result(tmp_path):
     destination = tmp_path / "credential"
     destination.mkdir()
