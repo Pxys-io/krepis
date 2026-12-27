@@ -4,13 +4,14 @@
 SELECT json_agg(call)::text FROM (
     SELECT request_id, "startTime" AT TIME ZONE 'UTC' AS started_at, "endTime" AT TIME ZONE 'UTC' AS ended_at, status,
            call_type,
-           -- The router passes on only two kinds of call as they come: with a ChatGPT or with a Claude plan's sign-in. LiteLLM
-           -- names the second as if it were billed to our key, or not at all when Anthropic refused it. It prices one only when
-           -- Anthropic says that it bills extra usage past the plan: that is spend, so it stays among the billed calls. The
-           -- caller of a refused call can write its call_type, but on every other route LiteLLM itself notes that there was
-           -- no plan's sign-in.
-           CASE WHEN call_type = 'pass_through_endpoint' AND custom_llm_provider IS DISTINCT FROM 'chatgpt' AND spend = 0
-                     AND metadata ->> 'used_client_oauth_token' IS DISTINCT FROM 'false'
+           -- A call that LiteLLM passed on with a Claude plan's sign-in: it notes that, and names the provider as if the call were
+           -- billed to our key. A refusal keeps only the address asked, no provider and no note; the caller of a refused call can
+           -- write its call_type, but then the note says that there was no such sign-in. LiteLLM prices such a call only when
+           -- Anthropic says that it bills extra usage past the plan: that is spend, so it stays among the billed calls.
+           CASE WHEN call_type = 'pass_through_endpoint' AND spend = 0
+                     AND (metadata ->> 'used_client_oauth_token' = 'true'
+                          OR status = 'failure' AND metadata ->> 'used_client_oauth_token' IS NULL
+                             AND nullif(custom_llm_provider, '') IS NULL AND api_base LIKE '%%/v1/messages%%')
                 THEN 'claude-plan'
                 ELSE custom_llm_provider END AS provider, model,
            -- LiteLLM overwrites model_group with the group that answered. A call refused before routing has the group in model.

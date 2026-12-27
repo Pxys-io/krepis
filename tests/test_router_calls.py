@@ -43,7 +43,7 @@ def router(monkeypatch):
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text PRIMARY KEY, call_type text NOT NULL,
                 spend double precision NOT NULL, total_tokens int NOT NULL, prompt_tokens int NOT NULL,
                 completion_tokens int NOT NULL, "startTime" timestamp(3) NOT NULL, "endTime" timestamp(3) NOT NULL,
-                model text NOT NULL, model_group text, custom_llm_provider text, cache_hit text, status text,
+                model text NOT NULL, model_group text, custom_llm_provider text, api_base text, cache_hit text, status text,
                 request_tags jsonb, metadata jsonb)""")
         yield conn
 
@@ -206,6 +206,17 @@ def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router
         made[kind] = {row["request_id"]: {**row, "request_id": FIXTURE[kind][row["request_id"]]["request_id"]}
                       for row, in ours(router, "to_jsonb(call) - 'started_at' - 'ended_at' || '{\"ended_at\": null}'")}
     assert made == json.loads(path.read_text())
+
+
+@pytest.mark.parametrize(("kind", "change", "metadata", "provider"), [
+    ("claude_plan_served", {}, {"used_client_oauth_token": False}, "anthropic"),
+    ("claude_plan_served", {"custom_llm_provider": "other"}, {"used_client_oauth_token": None}, "other"),
+    ("claude_plan_refused", {"api_base": "https://example.com/v1/responses"}, {}, "")],
+    ids=["with a key of ours", "another provider", "refused by another provider"])
+def test_a_call_passed_on_without_a_plan_drops_out_of_the_spend(router, run, kind, change, metadata, provider):
+    serve(router, "a", row={**CAPTURED[kind], **change}, **metadata)
+    assert run()[0] == 0
+    assert ours(router, "provider") == [(provider,)]
 
 
 def test_extra_usage_past_the_claude_plan_is_still_seen_as_spend(router, run):

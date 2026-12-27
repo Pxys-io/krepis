@@ -216,7 +216,8 @@
    "end_user": "",
    "status": "failure",
    "request_tags": "[]",
-   "metadata": "{\"status\": \"failure\", \"usage_object\": null, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"used_client_oauth_token\": null}"
+   "metadata": "{\"status\": \"failure\", \"usage_object\": null, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"used_client_oauth_token\": null}",
+   "api_base": "http://127.0.0.1:48111/v1/messages"
   },
   "claude_plan_served": {
    "request_id": "00000000-0000-4000-8000-000000000001",
@@ -234,7 +235,8 @@
    "end_user": "",
    "status": "success",
    "request_tags": "[\"User-Agent: claude-cli\", \"User-Agent: claude-cli/2.1.358 (external, sdk-cli)\"]",
-   "metadata": "{\"status\": null, \"usage_object\": {\"cost\": 0.000476, \"total_tokens\": 2105, \"prompt_tokens\": 2103, \"completion_tokens\": 2, \"prompt_tokens_details\": {\"text_tokens\": 3, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"cached_tokens\": 2000, \"cache_write_tokens\": 100, \"cache_creation_tokens\": 100, \"initial_prompt_tokens\": null}, \"cache_read_input_tokens\": 2000, \"completion_tokens_details\": {\"text_tokens\": 2, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"reasoning_tokens\": 0, \"accepted_prediction_tokens\": null, \"rejected_prediction_tokens\": null}, \"cache_creation_input_tokens\": 100}, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"used_client_oauth_token\": true}"
+   "metadata": "{\"status\": null, \"usage_object\": {\"cost\": 0.000476, \"total_tokens\": 2105, \"prompt_tokens\": 2103, \"completion_tokens\": 2, \"prompt_tokens_details\": {\"text_tokens\": 3, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"cached_tokens\": 2000, \"cache_write_tokens\": 100, \"cache_creation_tokens\": 100, \"initial_prompt_tokens\": null}, \"cache_read_input_tokens\": 2000, \"completion_tokens_details\": {\"text_tokens\": 2, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"reasoning_tokens\": 0, \"accepted_prediction_tokens\": null, \"rejected_prediction_tokens\": null}, \"cache_creation_input_tokens\": 100}, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"used_client_oauth_token\": true}",
+   "api_base": "http://127.0.0.1:48111/v1/messages"
   },
   "claude_plan_claimed": {
    "request_id": "ef8e51f8-2b57-46f4-ad89-683e520a1b34",
@@ -252,7 +254,8 @@
    "end_user": "",
    "status": "failure",
    "request_tags": "[]",
-   "metadata": "{\"status\": \"failure\", \"usage_object\": null, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"used_client_oauth_token\": false}"
+   "metadata": "{\"status\": \"failure\", \"usage_object\": null, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"used_client_oauth_token\": false}",
+   "api_base": ""
   }
  },
  "caller_text": {
