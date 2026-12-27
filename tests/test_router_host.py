@@ -443,7 +443,7 @@ def test_the_scan_learns_who_may_use_the_claude_plan_and_by_default_nobody_may(t
     assert host._litellm_environment(on)[PLAN_CALLERS] == "builder,other"
 
 
-PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-invented"),
+PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-fake"),
         (b"x-litellm-api-key", b"sk-ours")]
 
 
@@ -453,8 +453,8 @@ PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authoriza
     ({"builder"}, "PUT", "/anthropic/v1/messages", PLAN, False),
     ({"builder"}, "POST", "/anthropic/v1/messages/count_tokens", PLAN, False),
     ({"builder"}, "POST", "/anthropic/v1/messages", [(b"user-agent", b"python-httpx/1"), *PLAN[1:]], False),
-    ({"builder"}, "POST", "/anthropic/v1/messages", [PLAN[0], (b"authorization", b"Bearer sk-ant-api03-invented")], False),
-    ({"builder"}, "POST", "/anthropic/v1/messages", [*PLAN, (b"X-Api-Key", b"sk-ant-api03-invented")], False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", [PLAN[0], (b"authorization", b"Bearer sk-ant-api03-fake")], False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", [*PLAN, (b"X-Api-Key", b"sk-ant-api03-fake")], False),
     ({"builder"}, "POST", "/anthropic/v1/messages", [*PLAN, PLAN[1]], False),
     ({"builder"}, "POST", "/anthropic/v1/messages", PLAN[:1], False),
 ], ids=["claude code", "switched off", "another method", "a route that is not scanned", "another program", "an API key",
