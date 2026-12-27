@@ -1845,7 +1845,7 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
     # A lead whose sandbox could not start (2026-12-27) said only bash_sandbox_unavailable off the box: its system
     # error is published with it, and the free-text bubblewrap line is not.
     sandbox = {**line, "agens_warnings": [{"event": "bash_sandbox_unavailable", "code": "EACCES", "exit": 1,
-                                           "name": "Error"}] * 8 + [{"event": "lead_silent", "name": "not a token"}]}
+                                           "name": "Error"}] * 8 + [{"event": "lead_silent"}]}
     assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-lead-gen",
                                                 label="Gen lead", cadence_minutes=60, line=sandbox, now=now)
     published = [f["detail"] for f in cast("list[dict[str, str]]",
@@ -1925,8 +1925,9 @@ def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_reco
     from krepis.agent_slot import job
     line = ('{"level": 50, "event": "bash_sandbox_unavailable", "step": "probe", "exit": null, "reason": "other", '
             '"error": "unexpected_error", "name": "Error", "code": "EACCES", "msg": "free text", '
-            '"unmatched": "free text"}')
+            '"unmatched": "free text"}\n'
+            '{"level": 40, "event": "lead_silent", "code": "not a token", "name": 3, "exit": "1"}')
     assert job.agens_warnings(line) == [{"event": "bash_sandbox_unavailable", "error": "unexpected_error",
                                         "reason": "other", "step": "probe", "code": "EACCES", "name": "Error",
-                                        "exit": None}]
+                                        "exit": None}, {"event": "lead_silent"}]
 

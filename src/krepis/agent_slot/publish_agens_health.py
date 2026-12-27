@@ -45,8 +45,6 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
 #: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-#: A system error code or error class an Agens warning carries (`EACCES`, `TypeError`): a fixed token, never free text.
-TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 
 
 def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, *, check_id: str, label: str,
@@ -79,10 +77,9 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
 
 
 def _warning(warning: dict[str, object]) -> str:
-    """A warning's event with the cause it names in fixed tokens (`bash_sandbox_unavailable(code=EACCES exit=1)`), so
-    the published record says why without the journal."""
-    cause = [f"{key}={value}" for key in ("code", "name")
-             if isinstance(value := warning.get(key), str) and TOKEN.fullmatch(value)]
+    """A warning's event with the cause `job.agens_warnings` kept for it, each a fixed token
+    (`bash_sandbox_unavailable(code=EACCES exit=1)`), so the published record says why without the journal."""
+    cause = [f"{key}={value}" for key in ("code", "name") if isinstance(value := warning.get(key), str)]
     cause += [f"exit={warning['exit']}"] if type(warning.get("exit")) is int else []
     return f"{warning['event']}({' '.join(cause)})" if cause else str(warning["event"])
 
