@@ -267,9 +267,10 @@ def ungraded(call: Call, models: ServedModels) -> str | None:
 class Day:
     """One closed day's calls, counted as they are read."""
 
-    def __init__(self, day: date) -> None:
+    def __init__(self, day: date, probe_consumer: Optional[str] = None) -> None:
         self.day = day
-        self.read = self.graded = self.rejected = self.chatgpt = self.nameless = 0
+        self.probe_consumer = probe_consumer
+        self.read = self.graded = self.rejected = self.chatgpt = self.nameless = self.probe_calls = 0
         self.reasons: Counter[str] = Counter()
         #: Calls that could be graded, but asked for a name the config does not have; by that name.
         self.unrouted: Counter[str] = Counter()
@@ -292,7 +293,10 @@ class Day:
         self.read += 1
         route = routes.get(str(r["model_group_requested"]))
         if route:
-            self._traffic(route, r)
+            if self.probe_consumer is not None and r.get("consumer") == self.probe_consumer:
+                self.probe_calls += 1
+            else:
+                self._traffic(route, r)
         try:
             c = Call.model_validate(r)
         except ValidationError as exc:
@@ -384,7 +388,8 @@ def grade_day(account: Account, d: Day) -> Record:
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
-            "calls_of_removed_names": d.removed, "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt, "scans": scans,
+            "calls_of_removed_names": d.removed, "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt,
+            "probe_calls": d.probe_calls, "scans": scans,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
 
@@ -415,8 +420,9 @@ def read_covered(path: Path, now: datetime) -> tuple[Covered, date]:
 class Grades:
     """The closed days a run owes, counted as their calls are read."""
 
-    def __init__(self, days: Sequence[date], registry: Registry, routes: Mapping[str, Route], models: ServedModels) -> None:
-        self.days = {day: Day(day) for day in days}
+    def __init__(self, days: Sequence[date], registry: Registry, routes: Mapping[str, Route], models: ServedModels,
+                 probe_consumer: Optional[str] = None) -> None:
+        self.days = {day: Day(day, probe_consumer) for day in days}
         self.registry, self.routes, self.models = registry, routes, models
         #: The last day each name without a route was served, over the whole table.
         self.last_served: dict[str, date] = {}
@@ -461,7 +467,7 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
         body = _io.BytesIO()
         with closing(cast(Connection, io.connect())) as conn, gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
             until = copied_until(conn, settings.router_calls_table)
-            grades = Grades([day for day in days if day < until.date()], registry, routes, models)
+            grades = Grades([day for day in days if day < until.date()], registry, routes, models, settings.probe_consumer)
             head = {"schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
                     "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"}}
             opening = _dumps(head)[:-1] + ',"spend_records":['
