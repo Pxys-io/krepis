@@ -23,13 +23,13 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from typing import Generic, Optional, TypeVar, cast
-
-from krepis._s3_sink import P, R
+from typing import Generic, Optional, ParamSpec, TypeVar, cast
 
 __all__ = ["ProcessDefault"]
 
 S = TypeVar("S")
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 class ProcessDefault(Generic[S]):

@@ -33,14 +33,12 @@ from collections.abc import Callable
 from typing import Optional
 
 from krepis import s3_surface
-from krepis._process_default import ProcessDefault
+from krepis._process_default import P, ProcessDefault, R
 from krepis._s3_sink import (
     DEFAULT_FLUSH_THRESHOLD,
     MAX_RETAINED_MULTIPLE,
     BufferedS3Sink,
     Group,
-    P,
-    R,
     Record,
     S3Client,
     partition_date,
