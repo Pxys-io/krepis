@@ -345,6 +345,45 @@ class TestDefaultSinkFromEnv:
         first = default_sink_from_env(s3_client=FakeS3())
         second = default_sink_from_env(s3_client=FakeS3())
         assert first is second
+        assert first.run_id.startswith("krepis-")
+
+    def test_blank_run_id_counts_as_none(self, monkeypatch):
+        monkeypatch.setenv(BUCKET_ENV_VAR, "b")
+        monkeypatch.setenv(PREFIX_ENV_VAR, "p")
+        monkeypatch.setenv("KREPIS_RUN_ID", "   ")
+        first = default_sink_from_env(s3_client=FakeS3())
+        monkeypatch.delenv("KREPIS_RUN_ID", raising=False)
+        second = default_sink_from_env(s3_client=FakeS3())
+        assert first is second
+
+    def test_a_new_run_id_gets_a_new_sink_and_flushes_the_old_one(self, monkeypatch):
+        monkeypatch.setenv(BUCKET_ENV_VAR, "b")
+        monkeypatch.setenv(PREFIX_ENV_VAR, "p")
+        monkeypatch.setenv("KREPIS_RUN_ID", "one")
+        s3 = FakeS3()
+        first = default_sink_from_env(s3_client=s3)
+        assert first.run_id == "one"
+        first(_record(callsite_id="c"))
+        monkeypatch.setenv("KREPIS_RUN_ID", "two")
+        second = default_sink_from_env(s3_client=s3)
+        assert second is not first
+        assert second.run_id == "two"
+        second(_record(callsite_id="c"))
+        second.flush()
+        keys = [p["Key"] for p in s3.puts]
+        assert any("/one/" in key for key in keys)
+        assert any("/two/" in key for key in keys)
+
+    def test_changed_bucket_or_prefix_gets_a_new_sink(self, monkeypatch):
+        monkeypatch.setenv(BUCKET_ENV_VAR, "b")
+        monkeypatch.setenv(PREFIX_ENV_VAR, "p")
+        first = default_sink_from_env(s3_client=FakeS3())
+        monkeypatch.setenv(BUCKET_ENV_VAR, "b2")
+        second = default_sink_from_env(s3_client=FakeS3())
+        assert second is not first
+        monkeypatch.setenv(PREFIX_ENV_VAR, "p2")
+        third = default_sink_from_env(s3_client=FakeS3())
+        assert third is not second
 
     @pytest.mark.parametrize(
         "set_var,missing_var",
