@@ -19,7 +19,7 @@ WITH closed AS (
 ), seen AS (
     SELECT source, width_bucket(at, (SELECT array_agg(day_start ORDER BY day) FROM closed)) AS nth, count(*) AS seen
     FROM (SELECT 'router' AS source, started_at AS at FROM {router_calls_table}
-          WHERE provider IS DISTINCT FROM 'chatgpt'
+          WHERE coalesce(provider, '') NOT IN ('chatgpt', 'claude-plan')
           UNION ALL SELECT 'trace', started_at FROM {trace_table}) starts
     GROUP BY 1, 2
 ), grown AS MATERIALIZED (
@@ -42,13 +42,13 @@ WHERE due OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.
 -- with fewer router rows than answers is `unrecorded`: each of its attempts that was answered has a row of its own, and
 -- one that did not fail was answered at least once. Both sources store 0 for a figure they lack, so tokens count as
 -- reported only when some are not zero, and a zero price only on a cache hit or beside reported tokens in a trace. A call
--- with a ChatGPT sign-in, such as Codex makes, is left out of the router's: LiteLLM gives it no tokens and no price, and
--- the program that ran the session traces the session.
+-- with a plan's sign-in, such as Codex and Claude Code make, is left out of the router's: it has no price, and the
+-- program that ran the session traces the session.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 WITH router AS MATERIALIZED (
     SELECT * FROM {router_calls_table}
     WHERE started_at >= (SELECT min(read_from) FROM usage_days) AND started_at < (SELECT max(read_to) FROM usage_days)
-      AND provider IS DISTINCT FROM 'chatgpt'
+      AND coalesce(provider, '') NOT IN ('chatgpt', 'claude-plan')
 ), calls AS (
     SELECT 'router' AS source, started_at, true AS counted, false AS unrecorded, coalesce(callsite, app) AS callsite,
            app AS key_name, model,

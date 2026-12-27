@@ -158,8 +158,10 @@ CALLER = {"callsite_id": "review.pr", "trace_id": "t", "span_id": "s", "run_id":
      ("success", "openai", "openai/m-beta", None, "probe", None, None, None, None, 1, None)),
     ("budget_refused", {}, [], ("failure", "", "low", "low", None, None, None, None, None, None, None)),
     ("chatgpt_served", {}, [], ("success", "chatgpt", "gpt-6-astra", "gpt-6-astra", "praxis", None, None, None, None, None, None)),
+    ("claude_plan_served", {}, [], ("success", "claude-plan", "claude-sonnet-5-6", "claude-sonnet-5-6", "shipru", None, None, None, None, None, 2000)),
+    ("claude_plan_refused", {}, [], ("failure", "claude-plan", "claude-sonnet-5-6", "claude-sonnet-5-6", "shipru", None, None, None, None, None, None)),
     ("name_not_offered", {}, [], ("failure", "", "unknown-model", None, ANY, None, None, None, None, None, None)),
-], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt", "no such group"])
+], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt", "claude plan", "claude plan used up", "no such group"])
 def test_a_call_is_filed_under_the_wrong_group_app_or_call_site(router, run, kind, metadata, tags, expected):
     serve(router, "a", row={**CAPTURED[kind], "request_tags": json.dumps(tags)}, **metadata)
     assert run()[0] == 0

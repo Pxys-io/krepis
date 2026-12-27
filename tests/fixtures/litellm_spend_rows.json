@@ -199,6 +199,42 @@
    "status": "success",
    "request_tags": "[\"User-Agent: codex_exec\", \"User-Agent: codex_exec/0.167.2 (Ubuntu 24.4.0; x86_64) unknown\"]",
    "metadata": "{\"status\": null, \"usage_object\": null, \"user_api_key_alias\": \"praxis\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null}"
+  },
+  "claude_plan_refused": {
+   "request_id": "ef762fe7-644a-4c46-810f-90837e194365",
+   "call_type": "pass_through_endpoint",
+   "spend": 0,
+   "total_tokens": 0,
+   "prompt_tokens": 0,
+   "completion_tokens": 0,
+   "startTime": "2026-12-27T22:56:33.367",
+   "endTime": "2026-12-27T22:56:33.828",
+   "model": "claude-sonnet-5-6",
+   "model_group": "",
+   "custom_llm_provider": "",
+   "cache_hit": "False",
+   "end_user": "",
+   "status": "failure",
+   "request_tags": "[]",
+   "metadata": "{\"status\": \"failure\", \"usage_object\": null, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null}"
+  },
+  "claude_plan_served": {
+   "request_id": "00000000-0000-4000-8000-000000000001",
+   "call_type": "pass_through_endpoint",
+   "spend": 0,
+   "total_tokens": 2105,
+   "prompt_tokens": 2103,
+   "completion_tokens": 2,
+   "startTime": "2026-12-27T22:58:06.362",
+   "endTime": "2026-12-27T22:58:06.89",
+   "model": "claude-sonnet-5-6",
+   "model_group": "claude-sonnet-5-6",
+   "custom_llm_provider": "anthropic",
+   "cache_hit": "False",
+   "end_user": "",
+   "status": "success",
+   "request_tags": "[\"User-Agent: claude-cli\", \"User-Agent: claude-cli/2.1.358 (external, sdk-cli)\"]",
+   "metadata": "{\"status\": null, \"usage_object\": {\"cost\": 0.000476, \"total_tokens\": 2105, \"prompt_tokens\": 2103, \"completion_tokens\": 2, \"prompt_tokens_details\": {\"text_tokens\": 3, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"cached_tokens\": 2000, \"cache_write_tokens\": 100, \"cache_creation_tokens\": 100, \"initial_prompt_tokens\": null}, \"cache_read_input_tokens\": 2000, \"completion_tokens_details\": {\"text_tokens\": 2, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"reasoning_tokens\": 0, \"accepted_prediction_tokens\": null, \"rejected_prediction_tokens\": null}, \"cache_creation_input_tokens\": 100}, \"user_api_key_alias\": \"shipru\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null}"
   }
  },
  "caller_text": {

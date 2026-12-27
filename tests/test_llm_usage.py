@@ -708,11 +708,12 @@ def test_empty_and_literal_unknown_models_share_a_row(connection, settings):
     assert run(connection, settings)[0][str(DAY), "router", "unattributed", "unknown"]["calls"] == 2
 
 
-def test_a_codex_session_is_not_counted_again_for_each_call_it_makes_through_the_router(connection, settings):
+@pytest.mark.parametrize("plan", [{"provider": "chatgpt", "tokens": 0, "out": 0}, {"provider": "claude-plan"}])
+def test_a_plan_session_is_not_counted_again_for_each_call_it_makes_through_the_router(connection, settings, plan):
     history(connection)
     trace(connection, "session")
     for number in range(3):
-        router(connection, f"turn-{number}", model="gpt-6-astra", tokens=0, out=0, spend=0, provider="chatgpt")
+        router(connection, f"turn-{number}", spend=0, **plan)
     rows, error = run(connection, settings)
     assert (calls(rows), total(rows)["calls_unpriced"], error) == (1, 0, None)
 

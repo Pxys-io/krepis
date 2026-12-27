@@ -53,7 +53,7 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import UPSTREAM_KEY, Router
+from .settings import PLAN_CALLERS, UPSTREAM_KEY, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -248,6 +248,7 @@ def _litellm_environment(router: Router) -> dict[str, str]:
         **router.environment,
         **base_environment(router.path),
         "AWS_DEFAULT_REGION": router.region,
+        **({PLAN_CALLERS: ",".join(router.claude_plan_callers)} if router.claude_plan_callers else {}),
     }
 
 

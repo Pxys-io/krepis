@@ -26,10 +26,13 @@ ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$"
 AwsName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")]
 EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
 FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
+#: The variable that tells request_scan which router keys may use the Claude plan's route.
+PLAN_CALLERS = "KREPIS_CLAUDE_PLAN_CALLERS"
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
-                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
+                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", PLAN_CALLERS,
+                          "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
 #: Starts the name of every variable that holds a provider's key. Not the provider's usual name: with
 #: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
 UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
@@ -117,6 +120,9 @@ class Router(StrictModel):
         " Needs gitleaks in path.")
     upstreams: dict[Host, Upstream] = Field(
         default_factory=dict, description="By a row's upstream_host. A host not named here goes through the egress proxy.")
+    claude_plan_callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
+        default=(), description="Names of the router keys whose Claude Code may pass its own Claude plan sign-in"
+        " through /anthropic. Nobody may while this is empty.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
 
     @field_validator("environment")
@@ -141,6 +147,15 @@ class Router(StrictModel):
     def _upstreams_are_scanned(self) -> Router:
         if self.upstreams and not self.scan_requests:
             raise PydanticCustomError("upstreams_need_scan_requests", "upstreams needs scan_requests: true")
+        return self
+
+    @model_validator(mode="after")
+    def _the_plan_is_scanned_and_pays(self) -> Router:
+        if self.claude_plan_callers and not self.scan_requests:
+            raise PydanticCustomError("claude_plan_needs_scan_requests", "claude_plan_callers needs scan_requests: true")
+        # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
+        if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
+            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")
         return self
 
 

@@ -3,7 +3,11 @@
 -- there is one: a cast that failed would stop every later run at that call.
 SELECT json_agg(call)::text FROM (
     SELECT request_id, "startTime" AT TIME ZONE 'UTC' AS started_at, "endTime" AT TIME ZONE 'UTC' AS ended_at, status,
-           call_type, custom_llm_provider AS provider, model,
+           call_type,
+           -- The router passes on only two kinds of call as they come: with a ChatGPT or with a Claude plan's sign-in. LiteLLM
+           -- names the second as if it were billed to our key, or not at all when Anthropic refused it.
+           CASE WHEN call_type = 'pass_through_endpoint' AND custom_llm_provider IS DISTINCT FROM 'chatgpt' THEN 'claude-plan'
+                ELSE custom_llm_provider END AS provider, model,
            -- LiteLLM overwrites model_group with the group that answered. A call refused before routing has the group in model.
            CASE WHEN asked IS NOT NULL OR fallbacks > 0 THEN asked
                 ELSE coalesce(nullif(model_group, ''), CASE status WHEN 'failure' THEN nullif(model, 'unknown-model') END)
