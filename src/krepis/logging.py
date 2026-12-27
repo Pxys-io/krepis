@@ -118,9 +118,9 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}"), "<ANTHROPIC_KEY_REDACTED>"),
     # OpenAI-style keys, project keys included.
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{32,}"), "<OPENAI_KEY_REDACTED>"),
-    # Authorization: Bearer headers.
+    # Authorization: Bearer headers. The value goes as a whole: a token may hold `+`, `/`, `=` or `:`.
     (
-        re.compile(r"(authorization:\s*bearer\s+)([A-Za-z0-9_\-\.]+)", re.IGNORECASE),
+        re.compile(r"(authorization:\s*bearer\s+)([^\s\"',;<>\\]+)", re.IGNORECASE),
         r"\1<REDACTED>",
     ),
     # GitHub tokens, classic and fine-grained.
@@ -155,8 +155,13 @@ def _redact_value(value: object) -> object:
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        return {redact_secrets(key) if isinstance(key, str) else key: _redact_value(item)
-                for key, item in cast("dict[object, object]", value).items()}
+        cleaned: dict[object, object] = {}
+        for key, item in cast("dict[object, object]", value).items():
+            name = redact_secrets(key) if isinstance(key, str) else key
+            if name != key and name in cleaned:  # two keys that differed only in their secret
+                name = f"{name} ({len(cleaned) + 1})"
+            cleaned[name] = _redact_value(item)
+        return cleaned
     if isinstance(value, (list, tuple)):
         return [_redact_value(item) for item in cast("Sequence[object]", value)]
     if value is None or isinstance(value, (bool, int, float)):

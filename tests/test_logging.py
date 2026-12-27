@@ -719,6 +719,20 @@ def test_a_bot_token_is_cleaned_wherever_it_stands(before):
     assert _BOT[3:] not in redact_secrets(f"{before}{_BOT[3:]} is it")
 
 
+@pytest.mark.parametrize("token", [_BOT[3:], "abc+def/ghi==", "eyJ.a-b_c.d"])
+def test_a_bearer_token_goes_as_a_whole(token):
+    assert redact_secrets(f'"Authorization: Bearer {token}", next') == '"Authorization: Bearer <REDACTED>", next'
+
+
+def test_two_keys_that_differ_only_in_their_secret_are_both_logged(monkeypatch, capsys):
+    monkeypatch.delenv("ALPHA_ENGINE_DISABLE_LOG_REDACTION", raising=False)
+    monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", "1")
+    setup_logging("test")
+    url = "https://host.example/x?apiKey="
+    logging.getLogger("a").warning("asked", extra={"ctx": {url + _KEY: 1, url + _KEY[::-1]: 2}})
+    assert json.loads(capsys.readouterr().err)["ctx"] == {url + "<REDACTED>": 1, url + "<REDACTED> (2)": 2}
+
+
 def test_a_time_a_port_and_a_commit_are_no_bot_token():
     text = "12:30:45 127.0.0.1:8980 12345678:short 1234567890:" + "a" * 40
     assert redact_secrets(text) == text
