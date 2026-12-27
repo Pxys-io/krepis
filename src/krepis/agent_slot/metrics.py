@@ -19,7 +19,8 @@ from .settings import HealthPublishSettings
 MIGRATIONS = Path(__file__).with_name("sql")
 SLOT_RUNS_TABLE = "praxis.agent_slot_runs"
 STORE_COLUMNS = ("run_id", "agent", "ops_sha", "inputs_sha256", "image_digest", "verdict", "reason",
-                 "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version", "style_misses")
+                 "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version", "style_misses",
+                 "flaky")
 
 
 def store_row(record: dict[str, object]) -> tuple[object, ...]:
@@ -28,7 +29,7 @@ def store_row(record: dict[str, object]) -> tuple[object, ...]:
             record.get("image_digest") or "", record["verdict"], str(record["reason"])[:400],
             bool(record.get("reused")), len(cases), sum(1 for c in cases if c["passed"]),
             record.get("build_s"), record.get("run_s"), record["ran_at"], record.get("runner_version") or "",
-            sum(len(cast(list[str], c.get("style") or [])) for c in cases))
+            sum(len(cast(list[str], c.get("style") or [])) for c in cases), sum(1 for c in cases if c.get("flaky")))
 
 
 def migration_statements(directory: Path) -> list[str]:
