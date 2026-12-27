@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from unittest import mock
 
 import pytest
@@ -714,6 +715,16 @@ def test_a_secret_in_a_traceback_from_another_process_is_not_logged(monkeypatch,
     assert _BOT not in text and "E: bot<TELEGRAM_TOKEN_REDACTED>" in text
 
 
+def test_an_empty_cached_traceback_is_replaced_by_the_cleaned_one():
+    try:
+        _fail_with_a_key()
+    except ValueError:
+        record = logging.makeLogRecord({"msg": "failed", "exc_text": "", "exc_info": sys.exc_info()})
+    SecretsRedactingFilter().filter(record)
+    for formatter in (JSONFormatter(), logging.Formatter()):
+        assert _KEY not in formatter.format(record) and "in _fail_with_a_key" in formatter.format(record)
+
+
 @pytest.mark.parametrize("before", ["", "TELEGRAM_BOT_TOKEN:", "token=", "/bot"])
 def test_a_bot_token_is_cleaned_wherever_it_stands(before):
     assert _BOT[3:] not in redact_secrets(f"{before}{_BOT[3:]} is it")
@@ -729,8 +740,9 @@ def test_two_keys_that_differ_only_in_their_secret_are_both_logged(monkeypatch, 
     monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", "1")
     setup_logging("test")
     url = "https://host.example/x?apiKey="
-    logging.getLogger("a").warning("asked", extra={"ctx": {url + _KEY: 1, url + _KEY[::-1]: 2}})
-    assert json.loads(capsys.readouterr().err)["ctx"] == {url + "<REDACTED>": 1, url + "<REDACTED> (2)": 2}
+    logging.getLogger("a").warning("asked", extra={"ctx": {url + _KEY: 1, url + _KEY[::-1]: 2, url + "<REDACTED>": 3}})
+    assert json.loads(capsys.readouterr().err)["ctx"] == {
+        url + "<REDACTED>": 1, url + "<REDACTED> (2)": 2, url + "<REDACTED> (3)": 3}
 
 
 def test_a_time_a_port_and_a_commit_are_no_bot_token():

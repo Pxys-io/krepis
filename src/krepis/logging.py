@@ -158,7 +158,7 @@ def _redact_value(value: object) -> object:
         cleaned: dict[object, object] = {}
         for key, item in cast("dict[object, object]", value).items():
             name = redact_secrets(key) if isinstance(key, str) else key
-            if name != key and name in cleaned:  # two keys that differed only in their secret
+            while name in cleaned:  # two keys that differed only in their secret
                 name = f"{name} ({len(cleaned) + 1})"
             cleaned[name] = _redact_value(item)
         return cleaned
@@ -200,7 +200,7 @@ class SecretsRedactingFilter(logging.Filter):
     def _traceback(record: logging.LogRecord) -> None:
         # A formatter adds this after the filters have run. It takes `exc_text` when that is set, and a record from
         # another process has nothing else.
-        if record.exc_text is None and record.exc_info and record.exc_info[0] is not None:
+        if not record.exc_text and record.exc_info and record.exc_info[0] is not None:
             record.exc_text = logging.Formatter().formatException(record.exc_info)
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
