@@ -193,7 +193,7 @@ def _check_fallback_transition(
         from krepis import _dedup, alerts
 
         identity = f"llm-fallback:{group}"
-        claimed, _ = _dedup.claim_marker(
+        claimed, _, settle = _dedup.claim_state_marker(
             alerts.DEFAULT_DEDUP_BUCKET,
             _dedup.marker_key(identity, marker_prefix=alerts.DEDUP_MARKER_PREFIX),
             dedup_key=identity,
@@ -223,6 +223,8 @@ def _check_fallback_transition(
             )
         if not outcome.any_ok:
             raise RuntimeError("no delivery surface accepted the alert")
+        if settle is not None:
+            settle(True)
         return None
     except Exception as exc:  # noqa: BLE001 - the LLM call has already succeeded
         detail = f"{type(exc).__name__}: {exc}"

@@ -177,7 +177,7 @@ def test_state_read_error_is_raised(s3: _FakeS3Store, state: bool) -> None:
     s3.fail_get = "AccessDenied"
 
     with pytest.raises(ClientError):
-        _dedup.claim_marker(BUCKET, KEY, dedup_key="k", state=state)
+        _dedup.claim_state_marker(BUCKET, KEY, dedup_key="k", state=state)
 
 
 @pytest.mark.parametrize("state", [True, False])
@@ -190,18 +190,71 @@ def test_state_write_error_is_raised(s3: _FakeS3Store, state: bool) -> None:
     s3.fail_put = "AccessDenied"
 
     with pytest.raises(ClientError):
-        _dedup.claim_marker(BUCKET, KEY, dedup_key="k", state=state)
+        _dedup.claim_state_marker(BUCKET, KEY, dedup_key="k", state=state)
 
 
 def test_state_false_without_a_marker_refuses_no_open_episode(
     s3: _FakeS3Store,
 ) -> None:
-    claimed, reason = _dedup.claim_marker(
+    claimed, reason, settle = _dedup.claim_state_marker(
         BUCKET, KEY, dedup_key="k", state=False,
     )
 
     assert claimed is False
     assert reason == "no open episode"
+    assert settle is None
+
+
+def test_state_claim_expires_until_settled(
+    s3: _FakeS3Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+    _freeze_now(monkeypatch, now)
+
+    claimed, reason, settle = _dedup.claim_state_marker(
+        BUCKET, KEY, dedup_key="k", state=True,
+    )
+    assert claimed is True
+    assert reason == "claimed"
+    assert callable(settle)
+
+    again, held, no_settle = _dedup.claim_state_marker(
+        BUCKET, KEY, dedup_key="k", state=True,
+    )
+    assert again is False
+    assert held == "another sender holds the transition claim"
+    assert no_settle is None
+
+    _freeze_now(monkeypatch, now + timedelta(minutes=5))
+    retried, _, retry_settle = _dedup.claim_state_marker(
+        BUCKET, KEY, dedup_key="k", state=True,
+    )
+    assert retried is True
+    assert callable(retry_settle)
+    if retry_settle is not None:
+        retry_settle(True)
+
+    _freeze_now(monkeypatch, now + timedelta(days=30))
+    final, reason, final_settle = _dedup.claim_state_marker(
+        BUCKET, KEY, dedup_key="k", state=True,
+    )
+    assert final is False
+    assert reason == "episode state unchanged"
+    assert final_settle is None
+
+
+def test_legacy_state_marker_without_lease_counts_as_announced(
+    s3: _FakeS3Store,
+) -> None:
+    s3.put_marker(KEY, {"dedup_key": "k", "state": True, "generation": "old"})
+
+    claimed, reason, settle = _dedup.claim_state_marker(
+        BUCKET, KEY, dedup_key="k", state=True,
+    )
+
+    assert claimed is False
+    assert reason == "episode state unchanged"
+    assert settle is None
 
 
 def test_check_marker_uses_first_published_at_when_last_is_absent(
