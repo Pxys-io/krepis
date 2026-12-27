@@ -264,25 +264,6 @@ def test_build_messages_payload_morning_signal_replication():
     assert opener in payload["messages"][0]["content"]
 
 
-# ── build_batches_request_params ─────────────────────────────────────────────
-
-
-_FORCE_TOOL_CHOICE = {"type": "tool", "name": "RubricEvalLLMOutput"}
-
-
-def _custom_tool_spec():
-    """A non-server-side tool — what the judge batch uses for structured output."""
-    return {
-        "name": "RubricEvalLLMOutput",
-        "description": "Emit the rubric eval payload as structured JSON.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"score": {"type": "integer"}},
-            "required": ["score"],
-        },
-    }
-
-
 # ── 4-breakpoint ceiling ─────────────────────────────────────────────────────
 
 

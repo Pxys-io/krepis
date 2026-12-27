@@ -1,8 +1,8 @@
 """Build and check request payloads for Anthropic's ``messages.create()``.
 
-:func:`build_messages_payload` and :func:`build_batches_request_params` return the
-keyword arguments for a call and check them with :func:`validate_payload`, so a
-request shape that the API always rejects fails before it is sent.
+:func:`build_messages_payload` returns the keyword arguments for a call and checks
+them with :func:`validate_payload`, so a request shape that the API always rejects
+fails before it is sent.
 """
 
 from __future__ import annotations
