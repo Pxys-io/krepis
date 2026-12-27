@@ -328,7 +328,8 @@ def _params_for(
 
     if entry.get("provider") == "anthropic" and caching_flags(entry)[0]:
         # Anthropic caches only what a request marks. LiteLLM marks for every caller, beside a caller's own marks and
-        # never more than the four that Anthropic takes; the end of the conversation comes first.
+        # never more than the four that Anthropic takes. When a caller leaves one free, a chat completion spends it on
+        # the last message, and a call to /v1/messages on the system prompt: that caller marks its last message itself.
         params["cache_control_injection_points"] = [
             {"location": "message", "index": -1}, {"location": "message", "role": "system"}]
 
