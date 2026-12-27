@@ -116,6 +116,19 @@ def test_open_edge_or_bad_certificate_is_counted(edge, published, tmp_path, setu
     assert [value for _, _, value in published] == [len(violated)] * 2
 
 
+@pytest.mark.parametrize("days, violated", [(21.0, False), (20.9, True)], ids=["at-floor", "below-floor"])
+def test_certificate_floor_is_inclusive(edge, monkeypatch, days, violated):
+    """Exactly the floor is enough; only less than it is a violation."""
+    config = probe.Config.parse(edge())
+    monkeypatch.setattr(probe, "_edge", lambda config, authorization: (401, None, days))
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    report = probe.measure(config)
+    if violated:
+        assert set(report.violations) == {"certificate"}
+    else:
+        assert not report.violations
+
+
 def test_backend_listening_past_the_edge_is_counted(edge, published):
     with socket.create_server(("127.0.0.1", 0)) as backend:
         report = probe.handler({**edge(), "backend_port": backend.getsockname()[1]}, None)
@@ -208,6 +221,28 @@ def test_a_redirect_elsewhere_is_a_violation_even_with_a_login_prefix(edge, monk
     assert published == [("Test", "edge_exposure_violations", 2.0)]
 
 
+def test_a_200_with_a_login_location_is_still_a_violation(edge, monkeypatch):
+    """A login Location alone does not refuse; the status must also be a redirect."""
+    _faked_edge(monkeypatch, lambda authorization: (200, "https://login.example/auth"))
+    config = _login_config(edge)
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    assert probe.measure(config).violations == {
+        "missing_credential": "edge answered HTTP 200",
+        "unrecognised_credential": "edge answered HTTP 200",
+    }
+
+
+def test_a_redirect_without_a_location_is_a_violation_not_an_error(edge, monkeypatch):
+    """A redirect with no Location cannot point at the login prefix, and must not raise."""
+    _faked_edge(monkeypatch, lambda authorization: (302, None))
+    config = _login_config(edge)
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    assert probe.measure(config).violations == {
+        "missing_credential": "edge redirected HTTP 302 outside the login prefix",
+        "unrecognised_credential": "edge redirected HTTP 302 outside the login prefix",
+    }
+
+
 def test_a_redirect_is_a_violation_when_no_login_prefix_is_configured(edge, monkeypatch):
     """Without the key the config behaves exactly as today: only 401/403 are refusals."""
     _faked_edge(monkeypatch, lambda authorization: (302, "https://login.example/auth"))
@@ -241,6 +276,46 @@ def test_a_login_prefix_that_is_not_an_https_prefix_is_refused(edge, published, 
     assert published == []
 
 
+@pytest.mark.parametrize("change", [
+    {"edge_url": "http://localhost/"},
+    {"edge_url": "https://user@localhost/health"},
+    {"edge_url": "https://localhost/health?x=1"},
+    {"edge_url": "https:///health"},
+    {"edge_url": "https://localhost:0/health"},
+    {"login_url_prefix": "http://login.example/"},
+    {"login_url_prefix": "https://user@login.example/"},
+    {"login_url_prefix": "https://:pass@login.example/"},
+    {"login_url_prefix": "https://login.example/?a=1"},
+    {"login_url_prefix": "https://login.example/#fragment"},
+    {"login_url_prefix": "https://login.example:0/"},
+    {"login_url_prefix": "https:///login/"},
+    {"login_url_prefix": "https://login.example/auth"},
+    {"backend_port": 65536},
+    {"backend_port": -1},
+    {"certificate_floor_days": -1},
+    {"timeout_seconds": -1},
+], ids=["edge-plaintext", "edge-username", "edge-query", "edge-no-host", "edge-port-zero",
+        "login-plaintext", "login-username", "login-password", "login-query", "login-fragment",
+        "login-port-zero", "login-no-host", "login-no-trailing-slash",
+        "backend-port-too-high", "backend-port-negative", "negative-floor", "negative-timeout"])
+def test_config_parse_refuses_invalid_addresses_and_numbers(edge, change):
+    with pytest.raises(ValueError):
+        probe.Config.parse({**edge(), **change})
+
+
+@pytest.mark.parametrize("raw", [[], "", None, 0], ids=["list", "empty-string", "null", "number"])
+def test_config_parse_refuses_a_non_object(raw):
+    with pytest.raises(TypeError):
+        probe.Config.parse(raw)
+
+
+def test_config_parse_accepts_highest_port_and_empty_optional_text(edge):
+    config = probe.Config.parse({**edge(), "backend_port": 65535, "login_url_prefix": "",
+                                 "ready_url": "", "unready_metric_name": ""})
+    assert config.backend_port == 65535
+    assert (config.login_url_prefix, config.ready_url, config.unready_metric_name) == ("", "", "")
+
+
 def test_each_log_line_names_the_metric_of_the_door_it_measured(edge, published, capsys, monkeypatch):
     """One function runs with several configs, so a line must say which door it measured."""
     monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
@@ -249,6 +324,26 @@ def test_each_log_line_names_the_metric_of_the_door_it_measured(edge, published,
         probe.run(probe.Config.parse({**door, "metric_name": metric}))
         assert json.loads(capsys.readouterr().out)["metric"] == metric
     assert published == [("Test", "door_a_violations", 0.0), ("Test", "door_b_violations", 0.0)]
+
+
+def test_nothing_measured_without_a_ready_url_sends_no_metric(monkeypatch):
+    """With no measurement and no readiness metric there is nothing to publish."""
+    config = probe.Config.parse(_config(443))
+
+    def unreachable(config, authorization):
+        raise OSError("unreachable")
+
+    def no_client(name, region_name):
+        raise AssertionError("must not publish a metric when nothing was measured")
+
+    monkeypatch.setattr(probe, "_edge", unreachable)
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setattr(boto3, "client", no_client)
+    report = probe.run(config)
+    assert not report.violations
+    assert set(report.unmeasured) == {
+        "missing_credential", "unrecognised_credential", "certificate", "backend"}
 
 
 def _ready_config(config):
