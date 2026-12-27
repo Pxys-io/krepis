@@ -370,14 +370,12 @@ def rerun_failed(cases: list[dict[str, object]], events: Sequence[dict[str, str]
         return cases
     second = bench("rerun", [{**event, "event_id": f"{event['event_id']}-again"} for event in again])
     passed = {name for name in failed if all(c["passed"] for c in second if str(c["case"]) == name)}
-    # A rerun the router could not serve confirms nothing: the case is unknown, and the bench retries after RETRY_S.
-    unserved = {str(c["case"]): c["error"] for c in second if c.get("error") in ROUTER_UNAVAILABLE}
-    # Every row of a rerun case takes its rerun's reading under its own id, with its first result kept beside it, so a
-    # second failure is what the verdict names and a recovery is counted as flaky, never hidden either way.
+    # Every row of a rerun case takes its own rerun's reading under its own id, with its first result kept beside it:
+    # a second failure is what the verdict names, a recovery is counted as flaky, and a row the router could not serve
+    # the second time makes the verdict unknown (retried after RETRY_S), never hidden and never copied to another row.
     retried = {str(c["event_id"]).removesuffix("-again"): c for c in second}
-    return [{**case, "error": unserved[str(case["case"])]} if str(case["case"]) in unserved and not case["passed"]
-            else {**retried[str(case["event_id"])], "event_id": case["event_id"], "retried": True,
-                  "first_failed": case["failed"], "flaky": str(case["case"]) in passed and not case["passed"]}
+    return [{**retried[str(case["event_id"])], "event_id": case["event_id"], "retried": True,
+             "first_failed": case["failed"], "flaky": str(case["case"]) in passed and not case["passed"]}
             if str(case["case"]) in failed else case for case in cases]
 
 

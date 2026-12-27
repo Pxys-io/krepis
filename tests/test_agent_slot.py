@@ -1952,6 +1952,13 @@ def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_
     unreachable = slot.rerun_failed(first, events, lambda name, scripted: [
         {**row(event, False), "error": "router_request_failed"} for event in scripted])
     assert slot.verdict_of(unreachable)[0] == "unknown"
+    # The router failing one audience's rerun marks that row alone: the other audience keeps its own passing rerun.
+    partly = slot.rerun_failed(first, events, lambda name, scripted: [
+        {**row(event, False), "error": "router_request_failed"} if "e-dm" in event["event_id"] else row(event, True)
+        for event in scripted])
+    assert slot.verdict_of(partly) == ("unknown", "router could not serve 1/4 cases (router_request_failed)")
+    recovered = next(c for c in partly if c["event_id"] == "e-mention-live_value")
+    assert recovered["passed"] and recovered["retried"] and recovered["error"] is None
     from krepis.agent_slot import metrics
     assert metrics.store_row({"run_id": "r", "agent": AGENT, "verdict": "pass", "reason": "", "ran_at": "t",
                               "cases": cases})[-1] == 1
