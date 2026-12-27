@@ -1219,6 +1219,7 @@ def test_openai_metadata_reads_standard_cached_tokens_from_a_raw_dict():
                            prompt_tokens_details={"cached_tokens": 700})),
         provider="openrouter",
     )
+    assert md.input_tokens == 1000
     assert md.cache_read_tokens == 700
     assert md.prompt_cache_miss_tokens == 0
 

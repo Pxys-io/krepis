@@ -1248,6 +1248,7 @@ class TestEffectiveMaxTokens:
         usage.prompt_tokens_details = {"cached_tokens": 40}
         fake = FakeOpenAI([_openai_resp("OK", usage=usage)])
         result = _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")
+        assert result.usage.input_tokens == 100
         assert result.usage.cache_read_tokens == 40
 
     def test_a_non_reasoning_response_records_zero_not_an_error(self):
