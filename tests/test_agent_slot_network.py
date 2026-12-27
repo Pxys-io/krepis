@@ -321,7 +321,7 @@ def test_a_new_live_unit_template_is_a_new_release(candidate: tuple[Path, str], 
 
 #: The live unit's text, by template identity. A change to `live.quadlet` fails here until
 #: `context.LIVE_UNIT_TEMPLATE` is bumped, so a changed unit always reaches the live agent.
-LIVE_UNIT_SHA256 = {"bridge-guard-1": "9a82f7682010df3d3820b1cbdb1742a391c19fe610ea2a455f480724e86b68c0"}
+LIVE_UNIT_SHA256 = {"bridge-guard-1": "9a82f7682010df3d3820b1cbdb1742a391c19fe610ea2a455f480724e86b68c0", "log-passthrough-1": "f6d4ffc8602c03b8ca852219b9803423e304ddd719abfbabd6619de3f4b40370"}
 
 
 def test_live_unit_text_is_pinned_to_its_template_identity(deployment: live.LiveSettings) -> None:
