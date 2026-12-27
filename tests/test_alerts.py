@@ -10,6 +10,7 @@ formatting (``[SEVERITY] source: body``).
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -360,8 +361,13 @@ def fake_boto3_with_s3():
         store[Key] = Body if isinstance(Body, bytes) else Body.encode()
         return {"ETag": str(hash(store[Key]))}
 
+    def _delete_object(*, Bucket, Key):
+        store.pop(Key, None)
+        return {}
+
     s3_client.get_object.side_effect = _get_object
     s3_client.put_object.side_effect = _put_object
+    s3_client.delete_object.side_effect = _delete_object
 
     fake = MagicMock()
 
@@ -1374,6 +1380,133 @@ class TestPublishClear:
         assert result.any_ok is True
         assert result.state == "cleared"
         assert result.identity_key == "k"
+
+
+@pytest.fixture
+def streak_env(tmp_path, monkeypatch, fake_boto3_with_s3):
+    """A page row behind a streak gate, with the real S3 marker functions.
+
+    The registry is a local file; the S3 client is backed by the fixture's
+    in-memory store, so ``record_open`` writes are what ``consecutive_count``
+    reads on the next call. None of the three streak functions is replaced.
+    """
+    fake, _sts, _sns, s3, store = fake_boto3_with_s3
+    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    monkeypatch.setattr(
+        alerts, "_publish_telegram",
+        lambda *a, **k: alerts.ChannelResult(ok=True, detail="sent"),
+    )
+    monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
+    registry_path = tmp_path / "alert_tier_registry.json"
+
+    def set_entries(entries):
+        doc = {
+            "schema_version": 1,
+            "generated_at": "2026-09-09T00:00:00+00:00",
+            "source_digest": "sha256:test",
+            "colliding_sources": [],
+            "entries": entries,
+            "muted_topics": {},
+        }
+        registry_path.write_text(json.dumps(doc))
+        monkeypatch.setenv(alerts.alert_tiers.REGISTRY_PATH_ENV, str(registry_path))
+        alerts.alert_tiers.reset_cache()
+
+    set_entries([
+        {"class": "box_health", "source": "box-health", "tier": "page",
+         "severities": ["critical"], "page_after_consecutive": 2},
+    ])
+    with patch.dict("sys.modules", {"boto3": fake}):
+        yield set_entries, s3, store
+    alerts.alert_tiers.reset_cache()
+
+
+class TestConsecutiveDetectionGate:
+    """``publish`` holds the first detection and pages on the second."""
+
+    SOURCE = "box-health"
+    IDENTITY = "box-health:timer-1"
+    TOPIC = "arn:aws:sns:us-east-1:000000000000:alpha-engine-alerts"
+
+    def _publish(self, identity=None):
+        return alerts.publish(
+            "box health check failed",
+            severity="critical",
+            source=self.SOURCE,
+            identity_key=identity or self.IDENTITY,
+            sns_topic_arn=self.TOPIC,
+        )
+
+    def test_first_detection_is_held_then_second_pages(self, streak_env):
+        _set_entries, _s3, _store = streak_env
+        first = self._publish()
+        second = self._publish()
+        assert first.tier == alerts.alert_tiers.TIER_NOTIFY_SILENT
+        assert first.streak_held is True
+        assert second.tier == alerts.alert_tiers.TIER_PAGE
+        assert second.streak_held is False
+
+    def test_clear_resets_the_streak_so_the_next_detection_is_held_again(
+        self, streak_env
+    ):
+        _set_entries, _s3, _store = streak_env
+        first = self._publish()
+        second = self._publish()
+        assert first.streak_held is True
+        assert second.tier == alerts.alert_tiers.TIER_PAGE
+        alerts.publish_clear(
+            "box health recovered",
+            identity_key=self.IDENTITY,
+            source=self.SOURCE,
+            sns_topic_arn=self.TOPIC,
+        )
+        after_clear = self._publish()
+        assert after_clear.tier == alerts.alert_tiers.TIER_NOTIFY_SILENT
+        assert after_clear.streak_held is True
+
+    def test_access_denied_reading_the_count_pages_the_first_detection(
+        self, streak_env
+    ):
+        from botocore.exceptions import ClientError
+
+        _set_entries, s3, _store = streak_env
+        s3.get_object.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}},
+            "GetObject",
+        )
+        result = self._publish()
+        assert result.tier == alerts.alert_tiers.TIER_PAGE
+        assert result.streak_held is False
+        assert "streak state unreadable" in result.tier_reason
+
+    def test_another_identity_has_its_own_count(self, streak_env):
+        _set_entries, _s3, _store = streak_env
+        first_a = self._publish("identity-a")
+        first_b = self._publish("identity-b")
+        second_a = self._publish("identity-a")
+        second_b = self._publish("identity-b")
+        assert first_a.streak_held is True
+        assert first_b.streak_held is True
+        assert second_a.tier == alerts.alert_tiers.TIER_PAGE
+        assert second_b.tier == alerts.alert_tiers.TIER_PAGE
+
+    def test_row_without_page_after_consecutive_pages_first_and_writes_no_count(
+        self, streak_env
+    ):
+        set_entries, _s3, store = streak_env
+        set_entries([
+            {"class": "box_health", "source": "box-health", "tier": "page",
+             "severities": ["critical"]},
+        ])
+        result = self._publish()
+        assert result.tier == alerts.alert_tiers.TIER_PAGE
+        assert result.streak_held is False
+        assert not any(
+            key.startswith(alerts.alert_tiers.STREAK_MARKER_PREFIX)
+            for key in store
+        )
 
 
 class TestCliLifecycle:
