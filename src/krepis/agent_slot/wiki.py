@@ -345,6 +345,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
     from . import context as ctx
+    from . import failure_page
     from .publish_agens_health import load_builder
     from .settings import Settings
 
@@ -370,19 +371,14 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     deployment = agents.get(args.agent)
     if deployment is None or deployment.wiki is None:
         parser.refuse("a live agent with a wiki is required")
+    store, build = s3 or slot.s3_client(settings.region), load_builder()
     status, line = run(settings=settings, agent=args.agent, deployment=deployment, command=slot.run_command,
                        resolve=partial(secret_files.ssm_secret, region=settings.region),
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),
                        release=partial(secret_files.unmount, binary=settings.umount),
-                       s3=s3 or slot.s3_client(settings.region), build=load_builder(), now=datetime.now(timezone.utc))
-    if status:
-        from . import failure_page
-        from .publish_agens_health import publish_failure
-
-        check, cadence, title = failure_page.identity(settings, agents, args.agent, "wiki", None)
-        line["failure_published"] = publish_failure(s3 or slot.s3_client(settings.region), settings, load_builder(),
-                                                    check_id=check, label=title, cadence_minutes=cadence, line=line,
-                                                    now=datetime.now(timezone.utc))
+                       s3=store, build=build, now=datetime.now(timezone.utc))
+    failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
+                                     unit="wiki", s3=store, build=build)
     print(json.dumps(line, sort_keys=True))
     return status
 

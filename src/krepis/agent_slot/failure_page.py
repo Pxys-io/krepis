@@ -23,6 +23,7 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
 from . import backup_state, job, lead, slot, wiki
+from .publish_agens_health import BuildEnvelope, publish_failure
 from .settings import LeadSettings, LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
@@ -81,6 +82,18 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
     if health is None:
         raise ValueError("agent has no health publication settings")
     return health.check_id, health.cadence_minutes, health.label
+
+
+def publish_run_failure(status: int, line: dict[str, object], *, settings: Settings,
+                        agents: Mapping[str, LiveSettings], agent: str, unit: str,
+                        s3: slot.ObjectStore, build: BuildEnvelope, job_name: str | None = None,
+                        op: str = "check") -> None:
+    """Publish a failed run's own error envelope with its reason and record whether it was written."""
+    if not status:
+        return
+    check, cadence, title = identity(settings, agents, agent, unit, job_name, op=op)
+    line["failure_published"] = publish_failure(s3, settings, build, check_id=check, label=title,
+                                                cadence_minutes=cadence, line=line, now=datetime.now(timezone.utc))
 
 
 def page_text(registry: str | None, check_id: str) -> str | None:
