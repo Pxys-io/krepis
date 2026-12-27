@@ -64,12 +64,10 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
                      if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
     warnings = line.get("agens_warnings")
     if isinstance(warnings, list):
-        # Repeats of one warning collapse to a count, so the cause of every distinct warning fits the detail.
+        # One finding per distinct warning (at most job.MAX_WARNINGS), repeats counted, so no cut drops a cause.
         events = Counter(_warning(cast(dict[str, object], w)) for w in cast(list[object], warnings)
                          if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event"))))
-        if events:
-            findings.append({"key": "agens_warnings",
-                             "detail": ", ".join(e + (f" x{n}" if n > 1 else "") for e, n in events.items())[:300]})
+        findings += [{"key": "agens_warning", "detail": e + (f" x{n}" if n > 1 else "")} for e, n in events.items()]
     try:
         envelope = build(check_id=check_id, label=label, status="error",
                          summary=f"{label}: failed ({line.get('reason')})"[:300], cadence_minutes=cadence_minutes,

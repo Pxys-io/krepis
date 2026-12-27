@@ -1848,9 +1848,10 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                            "name": "Error"}] * 8 + [{"event": "lead_silent", "name": "not a token"}]}
     assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-lead-gen",
                                                 label="Gen lead", cadence_minutes=60, line=sandbox, now=now)
-    published = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]",
-                                                     store.bodies["checks/agent-lead-gen/latest.json"]["findings"])}
-    assert published["agens_warnings"] == "bash_sandbox_unavailable(code=EACCES name=Error exit=1) x8, lead_silent"
+    published = [f["detail"] for f in cast("list[dict[str, str]]",
+                                           store.bodies["checks/agent-lead-gen/latest.json"]["findings"])
+                 if f["key"] == "agens_warning"]
+    assert published == ["bash_sandbox_unavailable(code=EACCES name=Error exit=1) x8", "lead_silent"]
     assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
                                                 label="Gen wiki", cadence_minutes=60, line=line, now=now)
     envelope = store.bodies["checks/agent-wiki-gen/latest.json"]
@@ -1858,7 +1859,7 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
     findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]", envelope["findings"])}
     assert findings == {"reason": "wiki_publish_failed", "step": "publish", "exit_code": "2",
                         "agens_event": "wiki_push_refused", "agens_error": "non_fast_forward",
-                        "agens_warnings": "lead_silent"}
+                        "agens_warning": "lead_silent"}
     # A run that published its own verdict keeps it; a failed write leaves the stop hook's envelope.
     assert not publish_agens_health.publish_failure(_Puts(), settings, _envelope, check_id="x", label="x",
                                                     cadence_minutes=60, line={**line, "verdict_published": True},
