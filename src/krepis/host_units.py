@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic_core import PydanticCustomError
 
 from krepis.agent_slot.settings import UnitPath
 from krepis.unit_memory import Memory
@@ -35,6 +36,12 @@ class Deploy(_Deploy):
     root: UnitPath
     source: Source
     health: Health = Health()
+    #: With it ``nousergon_lib.host_deploy`` writes the deploy pair, so the product states no ``deploy_memory``.
+    deploy_unit: dict[str, object] | None = None
+
+    def written_once(self, memory: Memory | None) -> None:
+        if (self.deploy_unit is None) == (memory is None):
+            raise PydanticCustomError("deployer_not_stated_once", "set deploy.deploy_unit or systemd.deploy_memory, not both")
 
 
 class Units:
@@ -65,8 +72,10 @@ class Units:
             "[Unit]", f"Description={description}", "", "[Timer]", *settings, "",
             "[Install]", "WantedBy=timers.target", ""))
 
-    def deployer(self, memory: Memory) -> None:
+    def deployer(self, memory: Memory | None) -> None:
         """What keeps the product at its configuration repository's head after the first, manual deploy."""
+        if memory is None:
+            return
         name, product = f"{self.deploy.product}-deploy", self.deploy.product
         self.service(name, f"Reconcile {product} with its configuration repository", "nousergon_lib.host_deploy deploy",
                      "SuccessExitStatus=75", f"CacheDirectory={name}", f"Environment=HOME=/var/cache/{name}",
