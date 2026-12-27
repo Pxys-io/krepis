@@ -194,7 +194,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
-    from . import slot
+    from . import failure_page, slot
     from .publish_agens_health import load_builder
     from .settings import Settings
 
@@ -207,17 +207,11 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     deployment = agents.get(args.agent)
     if deployment is None or not JOB.fullmatch(args.job):
         parser.refuse("a live agent and a job name are required")
+    store, build = s3 or slot.s3_client(settings.region), load_builder()
     status, line = run(settings=settings, agent=args.agent, job=args.job, deployment=deployment,
-                       command=slot.run_command, s3=s3 or slot.s3_client(settings.region),
-                       build=load_builder(), now=datetime.now(timezone.utc))
-    if status:
-        from . import failure_page
-        from .publish_agens_health import publish_failure
-
-        check, cadence, title = failure_page.identity(settings, agents, args.agent, "job", args.job)
-        line["failure_published"] = publish_failure(s3 or slot.s3_client(settings.region), settings, load_builder(),
-                                                    check_id=check, label=title, cadence_minutes=cadence, line=line,
-                                                    now=datetime.now(timezone.utc))
+                       command=slot.run_command, s3=store, build=build, now=datetime.now(timezone.utc))
+    failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
+                                     unit="job", job_name=args.job, s3=store, build=build)
     print(json.dumps(line, sort_keys=True))
     return status
 
