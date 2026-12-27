@@ -46,6 +46,7 @@ import json as _json
 import logging as _logging
 import random as _random
 import time as _time
+from importlib import import_module
 from typing import Callable, Iterable, Mapping, Protocol, TypedDict, cast
 
 _DEFAULT_LOGGER = _logging.getLogger(__name__)
@@ -156,6 +157,10 @@ class _InvokeResponse(TypedDict, total=False):
     Payload: _Stream
 
 
+class _LambdaClient(Protocol):
+    def invoke(self, *, FunctionName: str, Payload: bytes | str) -> _InvokeResponse: ...
+
+
 class _Waiter(Protocol):
     def wait(self, *, FunctionName: str) -> object: ...
 
@@ -181,9 +186,7 @@ class _ListAliasesResponse(TypedDict, total=False):
     Aliases: list[_Alias]
 
 
-class _LambdaClient(Protocol):
-    def invoke(self, *, FunctionName: str, Payload: bytes | str) -> _InvokeResponse: ...
-
+class _LambdaEnvironmentClient(_LambdaClient, Protocol):
     def get_waiter(self, name: str) -> _Waiter: ...
 
     def get_function_configuration(
@@ -201,6 +204,16 @@ class _LambdaClient(Protocol):
     ) -> object: ...
 
     def list_aliases(self, *, FunctionName: str) -> _ListAliasesResponse: ...
+
+
+def _lambda_client(region: str | None) -> _LambdaEnvironmentClient:
+    # Load the untyped SDK lazily so injected clients need no boto3 import.
+    boto3 = import_module("boto3")
+    if not region:
+        from krepis.aws_region import resolve_region
+
+        region = resolve_region()
+    return cast("_LambdaEnvironmentClient", boto3.client("lambda", region_name=region))
 
 
 def invoke_lambda_with_retry(
@@ -240,13 +253,7 @@ def invoke_lambda_with_retry(
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
     if client is None:  # pragma: no cover — exercised via injected client in tests
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-        if not region:
-            from krepis.aws_region import resolve_region
-
-            region = resolve_region()
-        client = cast("_LambdaClient", boto3.client("lambda", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        client = _lambda_client(region)
     from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
 
     last_code = last_msg = ""
@@ -332,20 +339,13 @@ def merge_lambda_environment(
                 f"environment variable is indistinguishable from an unset "
                 f"one at the reader and silently disables whatever it gates"
             )
-    lambda_client: _LambdaClient
     if client is None:
-        import boto3  # imported lazily so `import krepis.aws` costs nothing  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-        if not region:
-            from krepis.aws_region import resolve_region
-
-            region = resolve_region()
-        lambda_client = cast("_LambdaClient", boto3.client("lambda", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        client = _lambda_client(region)
     else:
-        lambda_client = cast("_LambdaClient", client)
+        client = cast("_LambdaEnvironmentClient", client)
 
     try:
-        lambda_client.get_waiter("function_updated").wait(FunctionName=function_name)
+        client.get_waiter("function_updated").wait(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
         # DELIBERATE non-raising degradation, with rationale:
         # (a) swallowed: the waiter failed (function has never been
@@ -358,7 +358,7 @@ def merge_lambda_environment(
         _DEFAULT_LOGGER.debug("function_updated waiter skipped for %s: %s", function_name, exc)
 
     try:
-        config = lambda_client.get_function_configuration(FunctionName=function_name)
+        config = client.get_function_configuration(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(
             f"could not read the current environment of {function_name}: {exc}"
@@ -367,7 +367,7 @@ def merge_lambda_environment(
     variables.update(updates)
 
     try:
-        lambda_client.update_function_configuration(
+        client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
         )
@@ -376,7 +376,7 @@ def merge_lambda_environment(
             f"could not write the merged environment of {function_name}: {exc}"
         ) from exc
     try:
-        lambda_client.get_waiter("function_updated").wait(FunctionName=function_name)
+        client.get_waiter("function_updated").wait(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001 — same rationale as above
         _DEFAULT_LOGGER.debug("post-update waiter skipped for %s: %s", function_name, exc)
     return len(variables)
@@ -454,20 +454,13 @@ def remove_lambda_environment_keys(
         if not key or not isinstance(cast(object, key), str):
             raise LambdaEnvMergeError(f"not a usable environment key: {key!r}")
 
-    lambda_client: _LambdaClient
     if client is None:
-        import boto3  # imported lazily so `import krepis.aws` costs nothing  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-        if not region:
-            from krepis.aws_region import resolve_region
-
-            region = resolve_region()
-        lambda_client = cast("_LambdaClient", boto3.client("lambda", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        client = _lambda_client(region)
     else:
-        lambda_client = cast("_LambdaClient", client)
+        client = cast("_LambdaEnvironmentClient", client)
 
     try:
-        lambda_client.get_waiter("function_updated").wait(FunctionName=function_name)
+        client.get_waiter("function_updated").wait(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
         # DELIBERATE non-raising degradation, with rationale:
         # (a) swallowed: the waiter failed (function never deployed, or the
@@ -481,7 +474,7 @@ def remove_lambda_environment_keys(
         )
 
     try:
-        config = lambda_client.get_function_configuration(FunctionName=function_name)
+        config = client.get_function_configuration(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(
             f"could not read the current environment of {function_name}: {exc}"
@@ -526,7 +519,7 @@ def remove_lambda_environment_keys(
     if defer_publish or assert_unaliased:
         pinned: "list[str]" = []
     else:
-        pinned = _pinned_aliases(lambda_client, function_name)
+        pinned = _pinned_aliases(client, function_name)
     wanted = sorted(set(promote_aliases or ()))
     if pinned and promote_aliases is None and not defer_publish:
         raise LambdaAliasPinnedError(
@@ -546,7 +539,7 @@ def remove_lambda_environment_keys(
         )
 
     try:
-        lambda_client.update_function_configuration(
+        client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
         )
@@ -555,7 +548,7 @@ def remove_lambda_environment_keys(
             f"could not write the reduced environment of {function_name}: {exc}"
         ) from exc
     try:
-        lambda_client.get_waiter("function_updated").wait(FunctionName=function_name)
+        client.get_waiter("function_updated").wait(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001 — same rationale as above
         _DEFAULT_LOGGER.debug(
             "post-update waiter skipped for %s: %s", function_name, exc
@@ -564,7 +557,7 @@ def remove_lambda_environment_keys(
     published: "str | None" = None
     if wanted:
         try:
-            published = lambda_client.publish_version(FunctionName=function_name)["Version"]
+            published = client.publish_version(FunctionName=function_name)["Version"]
         except Exception as exc:  # noqa: BLE001
             raise LambdaEnvMergeError(
                 f"environment written but publish-version failed for "
@@ -574,7 +567,7 @@ def remove_lambda_environment_keys(
             ) from exc
         for alias in wanted:
             try:
-                lambda_client.update_alias(
+                client.update_alias(
                     FunctionName=function_name,
                     Name=alias,
                     FunctionVersion=published,
@@ -588,7 +581,7 @@ def remove_lambda_environment_keys(
     return len(variables), published
 
 
-def _pinned_aliases(client: _LambdaClient, function_name: str) -> "list[str]":
+def _pinned_aliases(client: _LambdaEnvironmentClient, function_name: str) -> "list[str]":
     """Alias names on *function_name* pinned to a published version.
 
     An alias pointing at ``$LATEST`` is not pinned — an environment edit
