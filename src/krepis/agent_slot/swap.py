@@ -35,6 +35,8 @@ LIVE_UNIT_RESTORED = "live_unit_restored"
 LIVE_IMAGE_RESTORED = "live_image_restored"
 #: The live unit mapped the container's user to a number the agent's account no longer has on this host.
 LIVE_ACCOUNT_REBOUND = "live_account_rebound"
+#: The agent's state folder, or its live unit under a running lead, names an account number this host does not use.
+ACCOUNT_ID_CHANGED = "account_id_changed"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
 #: A cutover restarts the live container, and a lead run executes inside it, so a swap defers while one runs.
 LEAD_RUNNING = "lead_running"

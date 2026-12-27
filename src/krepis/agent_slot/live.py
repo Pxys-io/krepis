@@ -297,18 +297,22 @@ class BoxRuntime:
     def _rebind(self, release: str, unit: str) -> str:
         """The release's unit, and its secret refs, set to the account's numbers on this host. A kept release keeps
         the numbers of the host that staged it; where the account's number differs (a moved state folder), the
-        container's user could not open its own state. Both staged files are rewritten, so the release stays right."""
-        if not USERNS.search(unit):
+        container's user could not open its own state. Both staged files are rewritten, so the release stays right.
+        The container-side uid stays the one the release was staged with: it belongs to that release's image."""
+        match = USERNS.search(unit)
+        if match is None:
             return unit
         identity = self._identity()
-        fixed = rebound(unit, image_uid=self.deployment.image_uid, uid=identity.pw_uid, gid=identity.pw_gid)
+        state = Path(self.deployment.state).parent
+        if state.is_dir() and state.stat().st_uid != identity.pw_uid:
+            # A moved folder that kept the old owner: no mapping can open it, so starting would only crash-loop.
+            raise swap.Refused(swap.ACCOUNT_ID_CHANGED)
+        fixed = rebound(unit, image_uid=int(match.group(1)), uid=identity.pw_uid, gid=identity.pw_gid)
         staged = swap.release_dir(self.root, release)
         refs = staged / "secrets.json"
         held = object_file(refs) if refs.is_file() else {}
         if fixed == unit and (not held or (held.get("uid"), held.get("gid")) == (identity.pw_uid, identity.pw_gid)):
             return unit
-        match = USERNS.search(unit)
-        assert match is not None
         print(json.dumps({"event": "agent_account_rebound", "agent": self.agent, "release": release,
                           "from_uid": int(match.group(2)), "to_uid": identity.pw_uid}))
         atomic_text(staged / Path(self.deployment.quadlet_path).name, fixed)
@@ -317,7 +321,7 @@ class BoxRuntime:
         return fixed
 
     def _stale(self, release: str | None) -> bool:
-        """Whether the installed unit maps the container's user to a number the account no longer has."""
+        """Whether the installed unit, or the live release's secret refs, name a number the account no longer has."""
         installed = Path(self.deployment.quadlet_path)
         if release is None or not installed.is_file():
             return False
@@ -325,7 +329,12 @@ class BoxRuntime:
         if match is None:
             return False
         identity = self._identity()
-        return (int(match.group(2)), int(match.group(4))) != (identity.pw_uid, identity.pw_gid)
+        refs = swap.release_dir(self.root, release) / "secrets.json"
+        held = object_file(refs) if refs.is_file() else {}
+        numbers = {(int(match.group(2)), int(match.group(4)))}
+        if held:
+            numbers.add((cast(int, held.get("uid")), cast(int, held.get("gid"))))
+        return numbers != {(identity.pw_uid, identity.pw_gid)}
 
     def _stage_timers(self, image_dir: Path, jobs: dict[str, str]) -> None:
         """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
@@ -471,18 +480,24 @@ class BoxRuntime:
                                      cache=self.verified, runner_version=slot.runner_version())
         except signed.ImageRefused as refused:
             raise swap.Refused(refused.code) from None
-        if self._active():
-            return swap.LIVE_IMAGE_RESTORED if restored else None
         # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
         release = cast("str | None", swap.read_pointer(self.root).get("current"))
-        lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
         stale = self._stale(release)
+        if self._active() and not stale:
+            return swap.LIVE_IMAGE_RESTORED if restored else None
+        if stale and self._active() and self.leads_running():
+            # Redrawing restarts the container a lead runs in: the mismatch stays red until the lead ends.
+            raise swap.Refused(swap.ACCOUNT_ID_CHANGED)
+        lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
         try:
             if lost or stale:
                 self.activate(release)
             else:
                 self._start()
-        except (swap.Refused, subprocess.TimeoutExpired):
+        except swap.Refused as refused:
+            raise swap.Refused(swap.ACCOUNT_ID_CHANGED if str(refused) == swap.ACCOUNT_ID_CHANGED
+                               else swap.LIVE_UNIT_NOT_RUNNING) from None
+        except subprocess.TimeoutExpired:
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
         if not self._active():
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)

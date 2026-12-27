@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -536,7 +537,7 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
         db.execute("create table jobs (run text)")
         db.commit()
     deployment = deployment.model_copy(update={"state_tables": ("jobs",)})
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
     calls = []
 
     def run(argv, *, timeout):
@@ -594,7 +595,7 @@ def test_a_first_install_takes_its_limits_from_config_and_a_failed_one_is_taken_
 
     repo, sha = candidate
     Path(deployment.generator).touch()
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
     calls = []
 
     def run(argv, *, timeout):
@@ -1251,7 +1252,7 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
     Path(deployment.generator).touch()
     Path(deployment.bundle_unit).write_text("[Service]\nExecStart=/usr/bin/python3\n")
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
     monkeypatch.setattr(live, "ensure_image", lambda *args, **kwargs: None)
     monkeypatch.setattr(live, "backup_state", lambda *args: None)
     monkeypatch.setattr(live.signed, "ensure_spec", lambda *args, **kwargs: {})
@@ -1434,7 +1435,6 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
                                                                                     monkeypatch):
     """The routine token is mounted only into the lead's short-lived container, written just before the run and
     removed after it even when the run fails; an unknown operation never reaches podman."""
-    import os
     from datetime import datetime, timezone
 
     from krepis.agent_slot import failure_page, lead, render, secret_files
@@ -1657,7 +1657,7 @@ def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):
 
     repo, sha = candidate
     Path(deployment.generator).touch()
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
 
     def run(argv, *, timeout):
         if "inspect" in argv:
@@ -1915,21 +1915,39 @@ def test_a_kept_release_staged_on_another_host_starts_under_the_accounts_number_
     """A state folder moved to a host where the agent's account has another number: the kept release's unit and secret
     refs still named the old one, so the container's user could not open its own state database."""
     from types import SimpleNamespace
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    uid, gid = os.getuid(), os.getgid()
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=uid, pw_gid=gid))
+    Path(deployment.state).parent.mkdir(parents=True, exist_ok=True)
     systemd, release = Systemd(local=True), "rel:" + "c" * 64
     runtime = box(tmp_path, settings, deployment, systemd)
     swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
     staged = swap.release_dir(tmp_path, release)
     (staged / "jobs").mkdir(parents=True)
-    old = f"[Container]\n{live.userns(deployment.image_uid, 30, 31)}\n"
+    # Staged for an older image whose user was 999: that container-side number stays the release's own.
+    old = f"[Container]\n{live.userns(999, uid + 7, gid + 7)}\n"
     (staged / Path(deployment.quadlet_path).name).write_text(old)
-    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": 30, "gid": 31, "parameters": {}})
-    # As after a move: the unit file came along with the old numbers, and the unit keeps failing.
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": uid + 7, "gid": gid + 7, "parameters": {}})
+    # As after a move: the unit file came along with the old numbers, and systemd keeps it running.
     Path(deployment.quadlet_path).write_text(old)
+    systemd.active = True
     assert runtime.ensure_running(PIN) == swap.LIVE_ACCOUNT_REBOUND
-    fixed = f"[Container]\n{live.userns(deployment.image_uid, 40, 41)}\n"
+    fixed = f"[Container]\n{live.userns(999, uid, gid)}\n"
     assert Path(deployment.quadlet_path).read_text() == fixed == (staged / Path(deployment.quadlet_path).name).read_text()
-    assert json.loads((staged / "secrets.json").read_text())["uid"] == 40 and systemd.active
-    # Once right, a stopped unit is only restarted.
+    assert json.loads((staged / "secrets.json").read_text())["uid"] == uid and systemd.active
+    # Once right, a running unit is left alone and a stopped one is only restarted.
+    assert runtime.ensure_running(PIN) is None
     systemd.active = False
     assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
+    # Secret refs that still name the old number are found too, even when the unit is right.
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": uid + 7, "gid": gid + 7, "parameters": {}})
+    assert runtime.ensure_running(PIN) == swap.LIVE_ACCOUNT_REBOUND
+    # Under a running lead the mismatch is reported, never repaired by a restart.
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": uid + 7, "gid": gid + 7, "parameters": {}})
+    monkeypatch.setattr(runtime, "leads_running", lambda: 1)
+    with pytest.raises(swap.Refused, match=f"^{swap.ACCOUNT_ID_CHANGED}$"):
+        runtime.ensure_running(PIN)
+    # A state folder that kept the old owner cannot be opened under any mapping: refused by name, not crash-looped.
+    monkeypatch.setattr(runtime, "leads_running", lambda: 0)
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=uid + 1, pw_gid=gid))
+    with pytest.raises(swap.Refused, match=f"^{swap.ACCOUNT_ID_CHANGED}$"):
+        runtime.ensure_running(PIN)
