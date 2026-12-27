@@ -386,3 +386,21 @@ def test_a_start_waits_while_a_swap_holds_the_leads_lock_or_its_transaction_is_p
     assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == ([], []) and not calls
     swap.atomic_json(root / "pointer.json", {"current": None, "previous": None, "pending": False})
     assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == (["a" * 16], [])
+
+
+def test_a_busy_server_does_not_refuse_a_run_whose_isolation_probes_take_longer_than_the_health_units_bound(
+        folder, config, monkeypatch):
+    # 12-27: two runs started with a heavy job on two cores; their probe exec passed 30 s and both were refused.
+    bounds: list[float] = []
+    monkeypatch.setattr(network, "probe", lambda *a, **k: bounds.append(k["exec_timeout"]) or network.Isolation(
+        (), (), {"probed": 5}))
+    calls, command = setup_run(folder)
+
+    def timed(argv, *, timeout):
+        if argv[-2:] == ["-e", lead_run.AWS_PROBE]:
+            bounds.append(timeout)
+        return command(argv, timeout=timeout)
+    finish(folder, config, timed, [])
+    assert bounds == [lead_run.EXEC_TIMEOUT_S] * 2 and lead_run.EXEC_TIMEOUT_S > network.EXEC_TIMEOUT_S
+    assert lead_run.SETUP_S >= 60 + network.NFT_TIMEOUT_S + network.IP_TIMEOUT_S + network.INSPECT_TIMEOUT_S \
+        + 2 * lead_run.EXEC_TIMEOUT_S
