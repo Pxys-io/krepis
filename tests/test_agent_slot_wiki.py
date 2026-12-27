@@ -40,7 +40,7 @@ def setup(tmp_path, monkeypatch):
     return settings, deployment, config, mounts
 
 
-def runner(config, mounts, codes=None, finished=None):
+def runner(config, mounts, codes=None, finished=None, errors=None):
     """A podman stand-in: the live container's mounts, then each step's exit code; it records what each step saw."""
     binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
                         {"Destination": "/etc/agent/config.json", "Source": str(config), "RW": False},
@@ -63,7 +63,7 @@ def runner(config, mounts, codes=None, finished=None):
         code = (codes or {}).get(name, 0)
         out = {"consolidate": json.dumps(line) + "\n",
                "publish": json.dumps({"event": "reports_publish_finished", "published": 2}) + "\n"}.get(name, "")
-        return subprocess.CompletedProcess(argv, code, out, "")
+        return subprocess.CompletedProcess(argv, code, out, (errors or {}).get(name, ""))
     return calls, seen, command
 
 
@@ -125,6 +125,19 @@ def test_a_remote_that_moved_apart_from_the_mirror_is_refused_before_any_model_c
     calls, _, command = runner(config, mounts, codes={"sync": wiki.DIVERGED})
     status, line, published = go(setup, command)
     assert (status, line["reason"], published, len(runs(calls))) == (1, "wiki_mirror_diverged", [], 1)
+
+
+@pytest.mark.parametrize("step", ["sync", "push"])
+def test_a_failed_git_step_names_git_s_own_error_in_the_journal_but_never_in_the_envelope(setup, step):
+    """A git step that exits 128 says why (a refused key, a missing branch) without a rerun by hand."""
+    _, _, config, mounts = setup
+    said = "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n"
+    _, _, command = runner(config, mounts, codes={step: 128}, errors={step: said})
+    status, line, published = go(setup, command)
+    assert (status, line["reason"], line["exit_code"]) == (1, f"wiki_{step}_failed", 128)
+    assert line["git_error"] == ("git@github.com: Permission denied (publickey). | "
+                                 "fatal: Could not read from remote repository.")
+    assert all("Permission" not in json.dumps(envelope) for envelope in published)
 
 
 def test_a_failed_consolidation_still_pushes_what_the_mirror_already_holds(setup):
