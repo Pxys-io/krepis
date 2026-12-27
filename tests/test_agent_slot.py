@@ -289,6 +289,15 @@ def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_pat
     assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.secret_files remove " in unit
 
 
+def test_the_live_containers_output_reaches_the_units_journal_whatever_the_hosts_default_log_driver(tmp_path, settings,
+                                                                                                     deployment):
+    """A host whose podman defaults to a file log driver kept the agent's start error out of the journal."""
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
+                        role=tmp_path / "role")
+    assert "\nLogDriver=passthrough\n" in unit
+
+
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
 def test_quadlet_mounts_role_readonly_and_pins_digest(tmp_path, settings, deployment, ref):
     unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
