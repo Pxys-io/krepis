@@ -1396,6 +1396,13 @@ def test_codex_calls_with_a_chatgpt_sign_in_do_not_make_the_day_unmeasured(tmp_p
     assert (code, found, day["chatgpt_calls"], day["calls_read"], day["rejected_requests"]) == (0, {}, 12, 1, 0)
 
 
+def test_a_chatgpt_call_that_used_tokens_and_has_no_model_is_a_finding(tmp_path):
+    lost = {**_spend("chatgpt_served"), "model": se.NO_MODEL, "total_tokens": 9}
+    _, code, found, _ = _export(tmp_path, [_spend(), lost, _spend("chatgpt_models")])
+    [(item, detail)] = found.items()
+    assert code == EXIT_FINDING and item.startswith("no_model:") and "1 calls" in str(detail)
+
+
 @pytest.mark.parametrize(("field", "kept", "refused"), [
     ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
      ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",

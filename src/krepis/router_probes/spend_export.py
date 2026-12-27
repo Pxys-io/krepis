@@ -23,7 +23,7 @@ calls, graded or not, a finding when callers got errors or mostly a fallback's
 answer, and unmeasured when a call does not say which it got; a smaller one is
 listed in ``low_traffic``, neither owed nor healthy. A call with a ChatGPT sign-in,
 such as Codex makes, asks for no model of ours and has no bill: it is only counted, in
-``chatgpt_calls``. A model
+``chatgpt_calls``. One that used tokens but has no model is a finding. A model
 is a finding when calls were priced $0 against a non-zero card. A day with at least
 :data:`TRAFFIC_MIN_CALLS` calls that recorded a scan time owes ``scans:<day>``,
 a finding when more than one in 100 scans failed, and its ``scans`` record keeps
@@ -120,6 +120,8 @@ MAX_DAYS = 7
 NOT_OFFERED = "unknown-model"
 #: LiteLLM's provider for a call that it passed on with the caller's own ChatGPT sign-in.
 CHATGPT = "chatgpt"
+#: LiteLLM's name for the model of a request that named none. Codex asks for its list of models that way, at no tokens.
+NO_MODEL = "unknown"
 
 Record = dict[str, object]
 
@@ -266,7 +268,7 @@ class Day:
 
     def __init__(self, day: date) -> None:
         self.day = day
-        self.read = self.graded = self.rejected = self.chatgpt = 0
+        self.read = self.graded = self.rejected = self.chatgpt = self.nameless = 0
         self.reasons: Counter[str] = Counter()
         self.groups: dict[str, Counter[str]] = {}
         self.chaos: set[str] = set()
@@ -281,6 +283,7 @@ class Day:
                 self.scan_failed += 1
         if r["provider"] == CHATGPT:
             self.chatgpt += 1
+            self.nameless += r["status"] == "success" and r["model_served"] in {NO_MODEL, "", None} and bool(r["tokens_total"])
             return
         self.read += 1
         route = routes.get(str(r["model_group_requested"]))
@@ -341,6 +344,10 @@ def grade_day(account: Account, d: Day) -> Record:
     if d.rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
         account.owe(f"not_offered:{day}")
         account.find(f"not_offered:{day}", f"{d.rejected} calls refused: no model name, or one the router does not offer")
+    if d.nameless:
+        account.owe(f"no_model:{day}")
+        account.find(f"no_model:{day}", f"{d.nameless} calls of the ChatGPT plan used tokens, and the router kept no model for them",
+                     condition="no_model")
     low = {g: dict(seen) for g, seen in sorted(groups.items()) if seen["calls"] < TRAFFIC_MIN_CALLS}
     for group, seen in sorted(groups.items()):
         if group in low:
