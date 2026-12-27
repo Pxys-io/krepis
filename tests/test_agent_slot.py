@@ -1908,3 +1908,14 @@ def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings
     assert failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
     store.bodies["checks/agent-wiki-gen/latest.json"] = {**envelope, "ran_at": "2026-12-26T20:23:00"}
     assert not failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
+
+
+def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_record():
+    """A lead run stopped at the sandbox probe with EACCES, but the kept warning dropped the code: the cause was unseen."""
+    from krepis.agent_slot import job
+    line = ('{"level": 50, "event": "bash_sandbox_unavailable", "step": "probe", "exit": null, "reason": "other", '
+            '"error": "unexpected_error", "name": "Error", "code": "EACCES", "msg": "free text"}')
+    assert job.agens_warnings(line) == [{"event": "bash_sandbox_unavailable", "error": "unexpected_error",
+                                        "reason": "other", "step": "probe", "code": "EACCES", "name": "Error",
+                                        "exit": None}]
+
