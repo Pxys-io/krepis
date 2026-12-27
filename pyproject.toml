@@ -218,9 +218,6 @@ ignore = ["ANN401", "E731", "B009", "B010"]
 [tool.ruff.lint.per-file-ignores]
 "!src/**" = ["ANN"]
 "tests/**" = ["DTZ"]
-# Temporary, until these two files name a zone at each call.
-"src/krepis/dates.py" = ["DTZ"]
-"src/krepis/trading_calendar.py" = ["DTZ"]
 
 [tool.basedpyright]
 # Strict typing gate. CI runs it as a BLOCKING step in the existing test job.
