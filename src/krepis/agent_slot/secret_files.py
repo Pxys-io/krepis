@@ -89,7 +89,7 @@ def write(directory: Path, secrets: dict[str, str], resolve: Callable[[str], str
             # A value of several lines is a text file (a PEM or OpenSSH key), and a text file's last line ends with a
             # line break (POSIX): OpenSSH refuses a key without it ("error in libcrypto"), and the strip above
             # removes the one the store may have kept. A one-line token stays byte-exact, since readers use it whole.
-            if "\n" in value:
+            if target not in literal and "\n" in value:
                 value += "\n"
             path = directory / target
             path.unlink(missing_ok=True)
