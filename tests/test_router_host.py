@@ -398,7 +398,7 @@ def test_upstreams_for_exactly_all_the_egress_hosts_are_accepted(tmp_path: Path)
     other = "other.example.invalid"
     doc = _upstreams({
         PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"},
-        other: {"address": "https://other.example.com/v1", "key": "/example/other"},
+        other: {"address": "https://example.com/other/v1", "key": "/example/other"},
     })
     config = release(tmp_path, doc)
 
