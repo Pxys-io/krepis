@@ -637,6 +637,18 @@ def _number(value: object) -> str | _Number:
     raise TypeError(f"not a number: {type(value).__name__}")
 
 
+def usage_field(obj: object, name: str) -> object:
+    """Read an SDK usage field from an object or a decoded JSON mapping."""
+    if isinstance(obj, Mapping):
+        return cast("Mapping[str, object]", obj).get(name)
+    return getattr(obj, name, None)
+
+
+def usage_count(details: object, name: str) -> int:
+    """Read a usage counter, treating missing or null values as zero."""
+    return int(_number(usage_field(details, name) or 0))
+
+
 def metadata_from_openai_completion(
     resp: _OpenAICompletionLike,
     *,
@@ -649,10 +661,8 @@ def metadata_from_openai_completion(
     amount billed and becomes ``provider_reported_cost_usd``.
     """
     u = getattr(resp, "usage", None)
-    details = getattr(u, "prompt_tokens_details", None) if u is not None else None
-    completion_details = (
-        getattr(u, "completion_tokens_details", None) if u is not None else None
-    )
+    details = usage_field(u, "prompt_tokens_details")
+    completion_details = usage_field(u, "completion_tokens_details")
     reported_cost = getattr(u, "cost", None) if u is not None else None
     return ModelMetadata(
         model_name=model_name if model_name is not None else resp.model,
@@ -663,23 +673,14 @@ def metadata_from_openai_completion(
         # or as ``prompt_cache_hit_tokens`` (DeepSeek), never both. Keep this in
         # step with ``krepis.llm._usage_from_openai``.
         cache_read_tokens=(
-            (int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0)
+            usage_count(details, "cached_tokens")
             + (int(getattr(u, "prompt_cache_hit_tokens", 0) or 0) if u else 0)
         ),
         prompt_cache_miss_tokens=int(getattr(u, "prompt_cache_miss_tokens", 0) or 0)
             if u else 0,
         # A part of ``output_tokens``, never an addition to it: do not price it
         # separately. A proxied provider can deliver the details as a dict.
-        reasoning_tokens=(
-            int(_number(
-                cast("dict[str, object]", completion_details).get("reasoning_tokens")
-                or 0
-            ))
-            if isinstance(completion_details, dict)
-            else int(getattr(completion_details, "reasoning_tokens", 0) or 0)
-            if completion_details is not None
-            else 0
-        ),
+        reasoning_tokens=usage_count(completion_details, "reasoning_tokens"),
         web_search_requests=int(getattr(u, "web_search_requests", 0) or 0)
             if u else 0,
         provider_reported_cost_usd=float(reported_cost)

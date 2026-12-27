@@ -10,12 +10,11 @@ So the machinery lives here, once. :class:`ProcessDefault` holds the lock, the k
 each build one instance around their own environment variables, exception, logger and counters, and keep their public
 functions as thin wrappers: names, signatures, docstrings and log text unchanged.
 
-The environment alone is the memo key, exactly as in the implementations this replaces: a process has one sink, so a
-lane that builds a fresh client per request gets the same buffer back rather than one PUT per call. The builder runs
-only when the process's bucket, prefix or extra variable changed.
+The environment is the memo key: a process has one sink per run, so a lane that builds a fresh client per request
+gets the same buffer back rather than one PUT per call. The builder runs only when the process's bucket, prefix, run
+id or extra variable changed, and the replaced sink is flushed under the run id it was built for.
 
-Nothing here knows what a sink is: :meth:`ProcessDefault.flush` writes through any object with a ``flush`` attribute,
-and the modules supply the builder and the counter text.
+The modules supply the builder and the counter text.
 """
 
 from __future__ import annotations
@@ -68,8 +67,8 @@ class ProcessDefault(Generic[S]):
         self._logger = logger
         self._counter = counter
         self._lock = threading.Lock()
-        # (bucket, prefix, extra variable) the memoized sink was built for; None = nothing memoized.
-        self._key: Optional[tuple[str, str, str]] = None
+        # (bucket, prefix, extra variable, run id) the memoized sink was built for; None = nothing memoized.
+        self._key: Optional[tuple[str, str, str, str]] = None
         self._sink: Optional[S] = None
         self._quiet = False
 
@@ -84,8 +83,9 @@ class ProcessDefault(Generic[S]):
         Reads :attr:`bucket_var` and :attr:`prefix_var`. Neither set -> ``None``. Exactly one set raises
         :attr:`error`, before the first billable call, naming the variable that is set and the one that is not: a
         half-configured process otherwise looks configured in whatever dashboard reads the environment.
-        ``status_name`` is the module's one extra variable, if it has one. One sink per process: a caller asking again
-        gets the same object back rather than a fresh buffer, which is one PUT per call.
+        ``status_name`` is the module's one extra variable, if it has one. One sink per process and run id: a caller
+        asking again gets the same object back rather than a fresh buffer, which is one PUT per call. A changed key
+        builds a new sink and flushes the old one under the run id it was built for.
         """
         bucket = os.environ.get(self._bucket_var, "").strip()
         prefix = os.environ.get(self._prefix_var, "").strip()
@@ -98,14 +98,21 @@ class ProcessDefault(Generic[S]):
             )
         if not bucket:
             return None
-        key = (bucket, prefix, status_name or "")
+        # The declared run id, not the resolved one, which is random at each call when the variable is unset.
+        key = (bucket, prefix, status_name or "", os.environ.get("KREPIS_RUN_ID", "").strip())
         with self._lock:
             if self._sink is not None and self._key == key:
                 return self._sink
             sink = build(bucket, prefix)
+            previous = self._sink
             self._key = key
             self._sink = sink
-            return sink
+        if previous is not None:
+            try:
+                self._flush_sink(previous)
+            except Exception as exc:  # noqa: BLE001 — replacing the sink must not fail on telemetry
+                self._logger.error("%s: flush of replaced sink failed: %s", self._label, exc)
+        return sink
 
     def current(self) -> Optional[S]:
         """The sink already built for this process, or ``None``. Never builds one and never raises."""

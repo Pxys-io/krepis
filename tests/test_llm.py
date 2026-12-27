@@ -1241,6 +1241,16 @@ class TestEffectiveMaxTokens:
         result = _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")
         assert result.usage.reasoning_tokens == 108
 
+    def test_the_cached_tokens_read_from_a_raw_dict_too(self):
+        """`getattr` on a dict silently returns the default, so it would read
+        0 and price cached tokens as new ones."""
+        usage = _openai_usage()
+        usage.prompt_tokens_details = {"cached_tokens": 40}
+        fake = FakeOpenAI([_openai_resp("OK", usage=usage)])
+        result = _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")
+        assert result.usage.input_tokens == 100
+        assert result.usage.cache_read_tokens == 40
+
     def test_a_non_reasoning_response_records_zero_not_an_error(self):
         fake = FakeOpenAI([_openai_resp("OK")])
         result = _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")

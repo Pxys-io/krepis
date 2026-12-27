@@ -5,15 +5,12 @@
 
 from __future__ import annotations
 
-import functools
 import logging
-import os
 import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
-from typing import ClassVar, Generic, ParamSpec, Protocol, TypeVar, cast
+from typing import ClassVar, ParamSpec, Protocol, TypeVar, cast
 
 #: The date partition and the call site. One object holds records of one group.
 Group = tuple[str, str]
@@ -165,84 +162,5 @@ class BufferedS3Sink(ABC):
         """Write what is buffered. Returns the number of record objects written. Never raises."""
 
 
-S = TypeVar("S", bound=BufferedS3Sink)
 P = ParamSpec("P")
 R = TypeVar("R")
-
-
-class ProcessDefault(Generic[S]):
-    """The one sink that a process builds from its environment.
-
-    Clients share it, so a program that makes a client per request still writes one object per group.
-    """
-
-    def __init__(self, *, label: str, bucket_var: str, prefix_var: str, error: type[ValueError], without: str,
-                 disable: str, logger: logging.Logger) -> None:
-        self._label: str = label
-        self._vars: tuple[str, str] = (bucket_var, prefix_var)
-        self._error: type[ValueError] = error
-        self._without: str = without
-        self._disable: str = disable
-        self._logger: logging.Logger = logger
-        self._sink: S | None = None
-        self._key: tuple[str, ...] | None = None
-        self._lock: threading.Lock = threading.Lock()
-
-    def get(self, build: Callable[[str, str], S], *settings: str) -> S | None:
-        """The sink, built again only when its environment or *settings* changed, or None when it is not configured.
-
-        One variable without the other raises: with no sink instead, a typo in a deployment would look like a process
-        that was never meant to emit.
-        """
-        bucket, prefix = (os.environ.get(name, "").strip() for name in self._vars)
-        if not bucket and not prefix:
-            return None
-        if not bucket or not prefix:
-            missing, present = self._vars if not bucket else self._vars[::-1]
-            raise self._error(
-                f"{present} is set but {missing} is not. The default {self._label} needs both; a half-configured "
-                f"environment would {self._without} nothing while looking exactly like one that was never configured. "
-                f"Set {missing}, or unset {present} to disable {self._disable} deliberately.")
-        # The declared run id, not the resolved one, which is random at each call when the variable is unset.
-        key = (bucket, prefix, os.environ.get("KREPIS_RUN_ID", "").strip(), *settings)
-        with self._lock:
-            if self._sink is None or self._key != key:
-                self._sink = build(bucket, prefix)
-                self._key = key
-                self._logger.info("%s: process default active -> s3://%s/%s (run_id=%s)",
-                                  self._label, bucket, prefix, self._sink.run_id)
-            return self._sink
-
-    def current(self) -> S | None:
-        with self._lock:
-            return self._sink
-
-    def flush(self) -> int:
-        """Flush the sink now. 0 when there is none."""
-        sink = self.current()
-        return 0 if sink is None else sink.flush()
-
-    def flush_on_exit(self, func: Callable[P, R], counts: Callable[[S], str]) -> Callable[P, R]:
-        """*func*, followed by a flush whether it returns or raises. The log says what was flushed, also when nothing was."""
-
-        @functools.wraps(func)
-        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            try:
-                return func(*args, **kwargs)
-            finally:
-                try:
-                    sink = self.current()
-                    if sink is None:
-                        self._logger.debug("%s: no process-default sink configured, nothing to flush on handler exit", self._label)
-                    else:
-                        written = sink.flush()
-                        self._logger.info("%s: flushed %d object(s) on handler exit (%s)", self._label, written, counts(sink))
-                except Exception:  # noqa: BLE001 - telemetry never fails the work
-                    self._logger.exception("%s: flush on handler exit failed", self._label)
-
-        return wrapper
-
-    def reset(self) -> None:
-        with self._lock:
-            self._sink = None
-            self._key = None

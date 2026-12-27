@@ -12,7 +12,12 @@ from unittest.mock import patch
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ReadTimeoutError,
+)
 from moto import mock_aws
 
 from krepis import secrets as secrets_mod
@@ -30,6 +35,24 @@ def _reset_cache():
     clear_cache()
     yield
     clear_cache()
+
+
+class _FakeClock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(secrets_mod.time, "monotonic", clock)
+    return clock
 
 
 @pytest.fixture
@@ -192,8 +215,8 @@ class TestSsmUnavailable:
         # Latch should be set — subsequent calls skip SSM entirely.
         assert secrets_mod._ssm_unavailable is True
 
-    def test_endpoint_error_latches_unavailable(self, monkeypatch):
-        """A botocore network error latches _ssm_unavailable for the process."""
+    def test_endpoint_error_pauses_then_retries(self, monkeypatch, fake_clock):
+        """A botocore network error pauses SSM, then a later read tries again."""
         monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
         monkeypatch.setenv("LOCAL_KEY", "from-env-after-network-fail")
 
@@ -201,9 +224,149 @@ class TestSsmUnavailable:
             raise EndpointConnectionError(endpoint_url="https://ssm.us-east-1.amazonaws.com")
 
         with patch("boto3.client") as mock_client:
-            mock_client.return_value.get_parameter.side_effect = boom
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = boom
             assert get_secret("LOCAL_KEY") == "from-env-after-network-fail"
-        assert secrets_mod._ssm_unavailable is True
+            assert secrets_mod._ssm_unavailable is False
+
+            get_parameter.side_effect = None
+            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
+            fake_clock.advance(30)
+            assert get_secret("OTHER_KEY") == "from-ssm"
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "ThrottlingException",
+            "TooManyRequestsException",
+            "InternalServerError",
+            "ServiceUnavailable",
+        ],
+    )
+    def test_transient_client_error_retries_after_cooldown(
+        self, monkeypatch, fake_clock, code
+    ):
+        """A transient SSM error suppresses calls for 30s, then retries."""
+        monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
+        error = ClientError(
+            {"Error": {"Code": code, "Message": "try later"}},
+            "GetParameter",
+        )
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = error
+            assert get_secret("FIRST_KEY", required=False) is None
+            assert secrets_mod._ssm_unavailable is False
+
+            get_parameter.side_effect = None
+            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
+            fake_clock.advance(29.9)
+            assert get_secret("TOO_SOON_KEY", required=False) is None
+            assert get_parameter.call_count == 1
+
+            fake_clock.advance(0.1)
+            assert get_secret("AFTER_COOLDOWN_KEY") == "from-ssm"
+            assert get_parameter.call_count == 2
+
+    def test_in_flight_success_preserves_cooldown(self, monkeypatch, fake_clock):
+        """Another lookup is throttled before the first SSM read returns."""
+        monkeypatch.setenv(SOURCE_TOGGLE_ENV, "ssm")
+
+        def read(**kwargs):
+            if kwargs["Name"].endswith("/IN_FLIGHT_KEY"):
+                assert get_secret("THROTTLED_KEY", required=False) is None
+            elif kwargs["Name"].endswith("/THROTTLED_KEY"):
+                raise ClientError(
+                    {"Error": {"Code": "ThrottlingException"}}, "GetParameter"
+                )
+            return {"Parameter": {"Value": "from-ssm"}}
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = read
+            assert get_secret("IN_FLIGHT_KEY") == "from-ssm"
+            fake_clock.advance(29)
+            assert get_secret("OTHER_KEY", required=False) is None
+            assert get_parameter.call_count == 2
+
+            fake_clock.advance(1)
+            assert get_secret("OTHER_KEY") == "from-ssm"
+            assert get_parameter.call_count == 3
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            EndpointConnectionError(endpoint_url="https://example.com"),
+            ReadTimeoutError(endpoint_url="https://example.com"),
+        ],
+    )
+    def test_transient_botocore_error_retries_after_cooldown(
+        self, monkeypatch, fake_clock, error
+    ):
+        monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = error
+            assert get_secret("FIRST_KEY", required=False) is None
+
+            get_parameter.side_effect = None
+            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
+            fake_clock.advance(30)
+            assert get_secret("AFTER_COOLDOWN_KEY") == "from-ssm"
+
+    def test_permanent_failure_stops_calls_for_process(
+        self, monkeypatch, fake_clock
+    ):
+        """No credentials cannot pass on its own; later lookups skip SSM."""
+        monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
+        monkeypatch.setenv("LOCAL_KEY", "from-env")
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = NoCredentialsError()
+            assert get_secret("LOCAL_KEY") == "from-env"
+            assert secrets_mod._ssm_unavailable is True
+
+            get_parameter.side_effect = None
+            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
+            fake_clock.advance(3600)
+            assert get_secret("OTHER_KEY", required=False) is None
+            assert get_parameter.call_count == 1
+
+    def test_clear_cache_resets_transient_cooldown(
+        self, monkeypatch, fake_clock
+    ):
+        monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
+        error = ClientError(
+            {"Error": {"Code": "ThrottlingException", "Message": "slow down"}},
+            "GetParameter",
+        )
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = error
+            assert get_secret("FIRST_KEY", required=False) is None
+
+            get_parameter.side_effect = None
+            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
+            clear_cache()
+            assert get_secret("FIRST_KEY") == "from-ssm"
+
+    def test_clear_cache_resets_permanent_latch(self, monkeypatch):
+        monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = NoCredentialsError()
+            assert get_secret("FIRST_KEY", required=False) is None
+            assert secrets_mod._ssm_unavailable is True
+
+            get_parameter.side_effect = None
+            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
+            clear_cache()
+            assert get_secret("FIRST_KEY") == "from-ssm"
 
     def test_parameter_not_found_does_not_latch(self, monkeypatch, ssm_seeded):
         """ParameterNotFound is a per-key miss, not a global SSM failure —
