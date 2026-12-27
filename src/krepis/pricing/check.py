@@ -118,17 +118,8 @@ def compare_row(
     route = str(_field(row, "route") or "")
     lookup = model.removeprefix(_REMOVED_PREFIX)
 
-    # _reconciler's own databases are unparameterised dicts; re-typing the
-    # returned card here keeps this module strict without touching that one.
-    _source, key, raw = cast(
-        "tuple[str | None, str | None, Mapping[str, object] | None]",
-        # _reconciler takes unparameterised dicts; the card it returns is typed
-        # here instead of changing that module's public signatures.
-        _reconciler.upstream_for(  # pyright: ignore[reportUnknownMemberType]
-            provider, lookup, route,
-            cast("dict[str, object]", litellm_db),
-            cast("dict[str, object]", {}),
-        ),
+    _source, key, raw = _reconciler.upstream_for(
+        provider, lookup, route, litellm_db, {},
     )
     if raw is None:
         return model, [], False
