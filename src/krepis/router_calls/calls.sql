@@ -5,8 +5,10 @@ SELECT json_agg(call)::text FROM (
     SELECT request_id, "startTime" AT TIME ZONE 'UTC' AS started_at, "endTime" AT TIME ZONE 'UTC' AS ended_at, status,
            call_type,
            -- The router passes on only two kinds of call as they come: with a ChatGPT or with a Claude plan's sign-in. LiteLLM
-           -- names the second as if it were billed to our key, or not at all when Anthropic refused it.
-           CASE WHEN call_type = 'pass_through_endpoint' AND custom_llm_provider IS DISTINCT FROM 'chatgpt' THEN 'claude-plan'
+           -- names the second as if it were billed to our key, or not at all when Anthropic refused it. It prices one only when
+           -- Anthropic says that it bills extra usage past the plan: that is spend, so it stays among the billed calls.
+           CASE WHEN call_type = 'pass_through_endpoint' AND custom_llm_provider IS DISTINCT FROM 'chatgpt' AND spend = 0
+                THEN 'claude-plan'
                 ELSE custom_llm_provider END AS provider, model,
            -- LiteLLM overwrites model_group with the group that answered. A call refused before routing has the group in model.
            CASE WHEN asked IS NOT NULL OR fallbacks > 0 THEN asked

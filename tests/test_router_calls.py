@@ -207,6 +207,12 @@ def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router
     assert made == json.loads(path.read_text())
 
 
+def test_extra_usage_past_the_claude_plan_is_still_seen_as_spend(router, run):
+    serve(router, "a", row={**CAPTURED["claude_plan_served"], "spend": 0.25})
+    assert run()[0] == 0
+    assert ours(router, "provider, spend_usd") == [("anthropic", 0.25)]
+
+
 def test_a_time_price_or_count_is_changed_on_the_way(router, run):
     at = datetime(2026, 3, 9, 23, 59, 59, 123000)
     serve(router, "a", at=at, row={**CAPTURED["served"], "spend": 4.9999999999999996e-05, "cache_hit": "True"})
