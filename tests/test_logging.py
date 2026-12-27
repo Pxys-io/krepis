@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from unittest import mock
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from krepis.logging import (
     JSONFormatter,
     SecretsRedactingFilter,
+    redact_secrets,
     _seed_flow_doctor_secrets,
     get_flow_doctor,
     guard_entrypoint,
@@ -659,6 +661,93 @@ def test_end_to_end_setup_logging_redacts_emitted_message(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "1vR8poht91Y6snXRwZdGaAUgqGAalagf" not in (captured.out + captured.err)
     assert "<REDACTED>" in (captured.out + captured.err)
+
+
+_KEY = "a1" * 12
+_BOT = "bot123456789:" + "Ab_-9" * 7
+
+
+def _fail_with_a_key() -> None:
+    try:
+        raise RuntimeError(f"GET https://host.example/x?apiKey={_KEY}")
+    except RuntimeError as error:
+        raise ValueError(f"no answer from /{_BOT}/sendMessage") from error
+
+
+@pytest.mark.parametrize("json_logs", ["0", "1"])
+def test_a_secret_in_a_traceback_is_not_logged(monkeypatch, capsys, json_logs):
+    monkeypatch.delenv("ALPHA_ENGINE_DISABLE_LOG_REDACTION", raising=False)
+    monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", json_logs)
+    setup_logging("test")
+    later = mock.Mock(level=logging.ERROR)
+    logging.getLogger().addHandler(later)
+    try:
+        _fail_with_a_key()
+    except ValueError:
+        logging.getLogger("a").exception("failed", stack_info=True)
+    text = capsys.readouterr().err
+    assert _KEY not in text and _BOT not in text
+    assert "apiKey=<REDACTED>" in text and "bot<TELEGRAM_TOKEN_REDACTED>/sendMessage" in text
+    assert "RuntimeError" in text and "in _fail_with_a_key" in text
+    assert later.handle.call_args.args[0].exc_info[0] is ValueError  # a later handler still has the error itself
+
+
+def test_a_secret_in_the_extra_fields_is_not_logged(monkeypatch, capsys):
+    monkeypatch.delenv("ALPHA_ENGINE_DISABLE_LOG_REDACTION", raising=False)
+    monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", "1")
+    setup_logging("test")
+    url = f"https://host.example/x?apiKey={_KEY}"
+    logging.getLogger("a").warning("asked", extra={"ctx": {"url": url, "tries": [url, {"error": RuntimeError(url)}],
+                                                           "n": 3, "ok": True, "none": None, "share": 0.5}})
+    clean = "https://host.example/x?apiKey=<REDACTED>"
+    assert json.loads(capsys.readouterr().err)["ctx"] == {
+        "url": clean, "tries": [clean, {"error": clean}], "n": 3, "ok": True, "none": None, "share": 0.5}
+
+
+@pytest.mark.parametrize("json_logs", ["0", "1"])
+def test_a_secret_in_a_traceback_from_another_process_is_not_logged(monkeypatch, capsys, json_logs):
+    monkeypatch.delenv("ALPHA_ENGINE_DISABLE_LOG_REDACTION", raising=False)
+    monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", json_logs)
+    setup_logging("test")
+    # As a SocketHandler sends it: the text of the traceback, without the error itself.
+    logging.getLogger().handle(logging.makeLogRecord({"levelno": logging.ERROR, "msg": "failed", "exc_text": f"E: {_BOT}"}))
+    text = capsys.readouterr().err
+    assert _BOT not in text and "E: bot<TELEGRAM_TOKEN_REDACTED>" in text
+
+
+def test_an_empty_cached_traceback_is_replaced_by_the_cleaned_one():
+    try:
+        _fail_with_a_key()
+    except ValueError:
+        record = logging.makeLogRecord({"msg": "failed", "exc_text": "", "exc_info": sys.exc_info()})
+    SecretsRedactingFilter().filter(record)
+    for formatter in (JSONFormatter(), logging.Formatter()):
+        assert _KEY not in formatter.format(record) and "in _fail_with_a_key" in formatter.format(record)
+
+
+@pytest.mark.parametrize("before", ["", "TELEGRAM_BOT_TOKEN:", "token=", "/bot"])
+def test_a_bot_token_is_cleaned_wherever_it_stands(before):
+    assert _BOT[3:] not in redact_secrets(f"{before}{_BOT[3:]} is it")
+
+
+@pytest.mark.parametrize("token", [_BOT[3:], "abc+def/ghi==", "eyJ.a-b_c.d"])
+def test_a_bearer_token_goes_as_a_whole(token):
+    assert redact_secrets(f'"Authorization: Bearer {token}", next') == '"Authorization: Bearer <REDACTED>", next'
+
+
+def test_two_keys_that_differ_only_in_their_secret_are_both_logged(monkeypatch, capsys):
+    monkeypatch.delenv("ALPHA_ENGINE_DISABLE_LOG_REDACTION", raising=False)
+    monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", "1")
+    setup_logging("test")
+    url = "https://host.example/x?apiKey="
+    logging.getLogger("a").warning("asked", extra={"ctx": {url + _KEY: 1, url + _KEY[::-1]: 2, url + "<REDACTED>": 3}})
+    assert json.loads(capsys.readouterr().err)["ctx"] == {
+        url + "<REDACTED>": 1, url + "<REDACTED> (2)": 2, url + "<REDACTED> (3)": 3}
+
+
+def test_a_time_a_port_and_a_commit_are_no_bot_token():
+    text = "12:30:45 127.0.0.1:8980 12345678:short 1234567890:" + "a" * 40
+    assert redact_secrets(text) == text
 
 
 # ── alert_source ─────────────────────────────────────────────────────────

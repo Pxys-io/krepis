@@ -60,6 +60,7 @@ import requests
 
 from krepis import alert_send, fleet_events
 from krepis.logging import redact_secrets
+from krepis.safe_errors import failure
 from krepis.secrets import get_secret
 
 #: Markers :func:`redact_secrets` writes (`<REDACTED>`, `<AWS_ACCESS_KEY_REDACTED>`...).
@@ -816,8 +817,9 @@ def _post(token: str, body: dict[str, str | int | bool]) -> "tuple[bool, str | N
             json=body,
             timeout=TELEGRAM_TIMEOUT_SEC,
         )
-    except requests.RequestException:
-        logger.warning("Telegram send failed (request exception)", exc_info=True)
+    except requests.RequestException as error:
+        # Its text and its traceback quote the address, and the address holds the token.
+        logger.warning("Telegram send failed: %s", failure(error))
         return False, None
     if resp.status_code == 200:
         return True, None
