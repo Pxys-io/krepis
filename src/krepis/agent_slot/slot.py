@@ -370,9 +370,12 @@ def rerun_failed(cases: list[dict[str, object]], events: Sequence[dict[str, str]
         return cases
     second = bench("rerun", [{**event, "event_id": f"{event['event_id']}-again"} for event in again])
     passed = {name for name in failed if all(c["passed"] for c in second if str(c["case"]) == name)}
+    # A row that passed on its rerun takes the rerun's reading (status, time, style), keeping its own id and first miss.
+    retried = {str(c["event_id"]).removesuffix("-again"): c for c in second}
     # A rerun the router could not serve confirms nothing: the case is unknown, and the bench retries after RETRY_S.
     unserved = {str(c["case"]): c["error"] for c in second if c.get("error") in ROUTER_UNAVAILABLE}
-    return [{**case, "passed": True, "flaky": True, "first_failed": case["failed"], "failed": []}
+    return [{**retried[str(case["event_id"])], "event_id": case["event_id"], "flaky": True,
+             "first_failed": case["failed"]}
             if str(case["case"]) in passed and not case["passed"]
             else {**case, "error": unserved[str(case["case"])]} if str(case["case"]) in unserved and not case["passed"]
             else case for case in cases]
@@ -670,7 +673,7 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
                             run, podman=settings.podman, reference=release.pin.reference))):
                     assert last is not None
                     record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "signature",
-                                                             "verdict", "reason", "cases", "build_s", "run_s")})
+                                                             "verdict", "reason", "cases", "build_s", "run_s", "flaky")})
                     record.update(reused=last.get("ops_sha") != sha,
                                   reused_from=last.get("reused_from") or last.get("ops_sha"))
                     reached_at = last.get("at")
@@ -703,7 +706,8 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
     publish(s3, record, settings)
     remembered = {k: record.get(k) for k in ("agent", "ops_sha", "config_release", "inputs_sha256", "runner_version",
                                             "image", "image_digest", "signature", "verdict", "reason", "cases",
-                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend")}
+                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend",
+                                            "flaky")}
     remembered["at"] = reached_at if isinstance(reached_at, (int, float)) else now.timestamp()
     tmp_path = last_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(remembered, sort_keys=True))
