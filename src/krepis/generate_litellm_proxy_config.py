@@ -28,6 +28,7 @@ from typing import cast
 import krepis as _krepis
 import yaml as _yaml  # serialisation of the OUTPUT only — the registry is never parsed here
 from krepis import model_registry as _mr
+from krepis.router import caching_flags
 
 _MIN_ADMISSIBLE_TPM = _mr.MIN_ADMISSIBLE_TPM
 
@@ -324,6 +325,12 @@ def _params_for(
         params["tpm"] = tpm
     if "deployment_timeout" in proxy_settings:
         params["timeout"] = proxy_settings["deployment_timeout"]
+
+    if entry.get("provider") == "anthropic" and caching_flags(entry)[0]:
+        # Anthropic caches only what a request marks. LiteLLM marks for every caller, beside a caller's own marks and
+        # never more than the four that Anthropic takes; the end of the conversation comes first.
+        params["cache_control_injection_points"] = [
+            {"location": "message", "index": -1}, {"location": "message", "role": "system"}]
 
     params.update(_mr.litellm_prices(entry))
     return params

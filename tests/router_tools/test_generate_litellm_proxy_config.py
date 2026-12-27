@@ -906,3 +906,16 @@ def test_a_short_database_outage_does_not_stop_every_call(
         settings_path.write_text(json.dumps({"user_api_key_cache_ttl": bad}), encoding="utf-8")
         with pytest.raises(ValueError, match="user_api_key_cache_ttl"):
             g.generate(registry)
+
+
+@pytest.mark.parametrize("provider, capabilities, marked", [
+    ("anthropic", {"prompt_caching": True}, True),
+    ("anthropic", {}, False),
+    ("deepseek", {"prompt_caching": True}, False),
+])
+def test_repeated_claude_input_is_not_paid_at_full_price(tmp_path, provider, capabilities, marked):
+    cfg = g.generate(_write(tmp_path, [_model(provider=provider, capabilities=capabilities)], {"low": ["alpha"]}))
+    points = [m["litellm_params"].get("cache_control_injection_points") for m in cfg["model_list"]]
+    assert len(points) == 2
+    expected = [{"location": "message", "index": -1}, {"location": "message", "role": "system"}] if marked else None
+    assert points == [expected, expected]
