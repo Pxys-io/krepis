@@ -44,6 +44,8 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
 #: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+#: A system error name an Agens warning carries (`EACCES`, `ENOENT`): a fixed token, never free text.
+ERRNO = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
 
 
 def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, *, check_id: str, label: str,
@@ -61,7 +63,7 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
                      if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
     warnings = line.get("agens_warnings")
     if isinstance(warnings, list):
-        events = [str(cast(dict[str, object], w).get("event")) for w in cast(list[object], warnings)
+        events = [_warning(cast(dict[str, object], w)) for w in cast(list[object], warnings)
                   if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event")))]
         if events:
             findings.append({"key": "agens_warnings", "detail": ", ".join(events)[:300]})
@@ -73,6 +75,14 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
     except Exception:  # noqa: BLE001 - the stop hook's failure envelope still stands
         return False
     return True
+
+
+def _warning(warning: dict[str, object]) -> str:
+    """A warning's event with the cause it names in fixed tokens (`bash_sandbox_unavailable(code=EACCES exit=1)`), so
+    the published record says why without the journal. Its `unmatched` line is free text and stays in the journal."""
+    cause = [f"{key}={warning[key]}" for key in ("code", "name") if ERRNO.fullmatch(str(warning.get(key)))]
+    cause += [f"exit={warning['exit']}"] if type(warning.get("exit")) is int else []
+    return f"{warning['event']}({' '.join(cause)})" if cause else str(warning["event"])
 
 
 def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:

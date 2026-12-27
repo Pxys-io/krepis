@@ -1842,6 +1842,15 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                "agens": {"event": "wiki_push_refused", "error": "non_fast_forward", "msg": "text"},
                                "agens_warnings": [{"event": "lead_silent", "fire": "f1"}], "detail": "free text"}
     now = datetime(2026, 12, 26, tzinfo=timezone.utc)
+    # A lead whose sandbox could not start (2026-12-27) said only bash_sandbox_unavailable off the box: its system
+    # error is published with it, and the free-text bubblewrap line is not.
+    sandbox = {**line, "agens_warnings": [{"event": "bash_sandbox_unavailable", "code": "EACCES", "exit": 1,
+                                           "name": "not a token", "unmatched": "bwrap: text"}]}
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-lead-gen",
+                                                label="Gen lead", cadence_minutes=60, line=sandbox, now=now)
+    published = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]",
+                                                     store.bodies["checks/agent-lead-gen/latest.json"]["findings"])}
+    assert published["agens_warnings"] == "bash_sandbox_unavailable(code=EACCES exit=1)"
     assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
                                                 label="Gen wiki", cadence_minutes=60, line=line, now=now)
     envelope = store.bodies["checks/agent-wiki-gen/latest.json"]
