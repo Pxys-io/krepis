@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import importlib
 import json
 import logging
 import os
@@ -383,7 +384,7 @@ def _attach_flow_doctor(
     _log = logging.getLogger("krepis.logging")
 
     try:
-        import flow_doctor
+        flow_doctor = importlib.import_module("flow_doctor")
     except ImportError as exc:
         msg = (
             # The hyphen in `[flow-doctor]` matters: pip before 23.3 does not

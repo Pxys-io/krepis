@@ -21,7 +21,8 @@ from typing import Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import JsonSchemaValue
 
-from .router import EXEC_CONTEXTS, RESOLVE_SCHEMA_VERSION, WIRE_FORMATS
+from .model_registry import ExecContext
+from .router import RESOLVE_SCHEMA_VERSION
 
 __all__ = [
     "ResolveCapabilities",
@@ -50,6 +51,8 @@ AuthTokenType = Literal[
     "litellm_master_key",
     "direct_api_key",
 ]
+#: The wire format of an endpoint. Keep in step with ``krepis.router.WIRE_FORMATS``.
+WireFormat = Literal["anthropic", "openai"]
 class ResolveCapabilities(BaseModel):
     """Per-model feature flags as declared in the registry."""
 
@@ -299,7 +302,7 @@ class ResolveContract(BaseModel):
             "exclude_route constraint."
         ),
     )
-    exec_context: Optional[Literal[EXEC_CONTEXTS]] = Field(  # type: ignore[valid-type]
+    exec_context: Optional[ExecContext] = Field(
         default=None,
         description=(
             "The execution context this resolution was performed for. "
@@ -311,7 +314,7 @@ class ResolveContract(BaseModel):
             "a context added there cannot be missing here."
         ),
     )
-    wire: Optional[Literal[WIRE_FORMATS]] = Field(  # type: ignore[valid-type]
+    wire: Optional[WireFormat] = Field(
         default=None,
         description=(
             "The wire format api_base_url speaks. 'anthropic' is the Claude CLI's "
