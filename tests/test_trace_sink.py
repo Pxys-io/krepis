@@ -392,12 +392,49 @@ class TestDefaultSink:
         first(_row(), {})
         assert ts.flush_default_trace_sink() == 1
 
+    def test_unset_run_id_still_gives_one_sink_per_process(self, monkeypatch):
+        monkeypatch.setenv(ts.BUCKET_ENV_VAR, "bucket")
+        monkeypatch.setenv(ts.PREFIX_ENV_VAR, "llm_traces/v1")
+        first = ts.default_trace_sink_from_env(s3_client=FakeS3())
+        second = ts.default_trace_sink_from_env(s3_client=FakeS3())
+        assert first is second
+        assert first.run_id.startswith("krepis-")
+
+    def test_blank_run_id_counts_as_none(self, monkeypatch):
+        monkeypatch.setenv(ts.BUCKET_ENV_VAR, "bucket")
+        monkeypatch.setenv(ts.PREFIX_ENV_VAR, "llm_traces/v1")
+        monkeypatch.setenv("KREPIS_RUN_ID", "   ")
+        first = ts.default_trace_sink_from_env(s3_client=FakeS3())
+        monkeypatch.delenv("KREPIS_RUN_ID", raising=False)
+        second = ts.default_trace_sink_from_env(s3_client=FakeS3())
+        assert first is second
+
+    def test_a_new_run_id_gets_a_new_sink_and_flushes_the_old_one(self, monkeypatch):
+        monkeypatch.setenv(ts.BUCKET_ENV_VAR, "bucket")
+        monkeypatch.setenv(ts.PREFIX_ENV_VAR, "llm_traces/v1")
+        monkeypatch.setenv("KREPIS_RUN_ID", "one")
+        s3 = FakeS3()
+        first = ts.default_trace_sink_from_env(s3_client=s3)
+        assert first.run_id == "one"
+        first(_row(callsite="c"), {})
+        monkeypatch.setenv("KREPIS_RUN_ID", "two")
+        second = ts.default_trace_sink_from_env(s3_client=s3)
+        assert second is not first
+        assert second.run_id == "two"
+        second(_row(callsite="c"), {})
+        second.flush()
+        row_keys = [key for key in s3.objects if "/rows/" in key]
+        assert any("/one." in key for key in row_keys)
+        assert any("/two." in key for key in row_keys)
+
     def test_the_status_name_comes_from_the_environment(self, monkeypatch):
         monkeypatch.setenv(ts.BUCKET_ENV_VAR, "bucket")
         monkeypatch.setenv(ts.PREFIX_ENV_VAR, "llm_traces/v1")
-        assert ts.default_trace_sink_from_env(s3_client=FakeS3()).status_key is None
+        first = ts.default_trace_sink_from_env(s3_client=FakeS3())
+        assert first.status_key is None
         monkeypatch.setenv(ts.STATUS_ENV_VAR, "thinktank")
         sink = ts.default_trace_sink_from_env(s3_client=FakeS3())
+        assert sink is not first
         assert sink.status_key == STATUS
 
 def test_the_sink_declares_its_s3_surface_as_the_variable():
