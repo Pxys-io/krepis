@@ -52,9 +52,16 @@ from __future__ import annotations
 import json
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import SupportsFloat, SupportsIndex, cast
 
 from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS
+
+#: One decoded JSON object: its values are whatever the source wrote.
+JsonObject = dict[str, object]
+#: An upstream catalogue keyed by model name.
+PriceDatabase = dict[str, JsonObject]
+#: A value ``float()`` accepts: a number-like object, a string or bytes.
+_FloatInput = str | bytes | bytearray | SupportsFloat | SupportsIndex
 
 _LITELLM_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
@@ -96,7 +103,7 @@ class UnknownOpenRouterModel(ReconcileError):
 # ── upstream loaders ────────────────────────────────────────────────────────
 
 
-def _fetch_json(url: str) -> Any:
+def _fetch_json(url: str) -> object:
     """GET *url* over HTTPS and decode JSON. Any failure is fatal.
 
     The scheme is enforced rather than assumed: ``urlopen`` will happily
@@ -113,14 +120,14 @@ def _fetch_json(url: str) -> Any:
         with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT) as resp:  # noqa: S310 — scheme enforced above
             if resp.status != 200:
                 raise ReconcileError(f"{url} returned HTTP {resp.status}")
-            return json.loads(resp.read().decode("utf-8"))
+            return cast(object, json.loads(resp.read().decode("utf-8")))
     except ReconcileError:
         raise
     except Exception as exc:  # network, DNS, TLS, JSON — all fatal
         raise ReconcileError(f"could not load {url}: {exc}") from exc
 
 
-def _read_document(offline: str | None, url: str, source: str) -> Any:  # pyright: ignore[reportExplicitAny] — raw decoded JSON: its shape is whatever the source wrote, and the loaders below are the validators
+def _read_document(offline: str | None, url: str, source: str) -> object:
     """Return the decoded JSON document for *source*, from disk or over HTTPS.
 
     An unreadable or undecodable file is a :exc:`ReconcileError` naming the
@@ -134,14 +141,14 @@ def _read_document(offline: str | None, url: str, source: str) -> Any:  # pyrigh
     except OSError as exc:
         raise ReconcileError(f"could not load {source} from {offline}: {exc}") from exc
     try:
-        return json.loads(text)
+        return cast(object, json.loads(text))
     except ValueError as exc:
         raise ReconcileError(
             f"{source} document at {offline} is not valid JSON: {exc}"
         ) from exc
 
 
-def load_litellm_prices(offline: str | None = None) -> dict:
+def load_litellm_prices(offline: str | None = None) -> PriceDatabase:
     """Return the litellm price database keyed by litellm model name.
 
     The document must be a non-empty JSON object of objects (one price card per
@@ -150,25 +157,31 @@ def load_litellm_prices(offline: str | None = None) -> dict:
     empty or malformed catalogue would report "no price differs" on no data.
     """
     source = "litellm"
-    document: Any = _read_document(offline, _LITELLM_URL, source)  # pyright: ignore[reportExplicitAny] — raw decoded JSON, validated by the isinstance checks below
+    document = _read_document(offline, _LITELLM_URL, source)
     if not isinstance(document, dict):
         raise ReconcileError(
             f"{source} price database must be a JSON object of price cards, "
             f"got {type(document).__name__}"
         )
-    doc: dict[str, object] = document  # pyright: ignore[reportUnknownVariableType] — json.loads gives untrusted keys; each value is checked next
+    doc = cast("JsonObject", document)
     if not doc:
         raise ReconcileError(f"{source} price database is empty — no models to reconcile against")
-    not_objects = [key for key, card in doc.items() if not isinstance(card, dict)]
+    catalogue: PriceDatabase = {}
+    not_objects: list[str] = []
+    for key, card in doc.items():
+        if isinstance(card, dict):
+            catalogue[key] = cast("JsonObject", card)
+        else:
+            not_objects.append(key)
     if not_objects:
         raise ReconcileError(
             f"{source} price database has non-object entries for "
             f"{not_objects[:5]!r} — every model must map to a price card"
         )
-    return doc
+    return catalogue
 
 
-def load_openrouter_models(offline: str | None = None) -> dict:
+def load_openrouter_models(offline: str | None = None) -> PriceDatabase:
     """Return OpenRouter's model catalogue keyed by model id (slug).
 
     The document must be a JSON object whose ``data`` is a non-empty list of
@@ -177,37 +190,34 @@ def load_openrouter_models(offline: str | None = None) -> dict:
     naming the source instead of yielding an empty catalogue.
     """
     source = "openrouter"
-    document: Any = _read_document(offline, _OPENROUTER_URL, source)  # pyright: ignore[reportExplicitAny] — raw decoded JSON, validated by the isinstance checks below
+    document = _read_document(offline, _OPENROUTER_URL, source)
     if not isinstance(document, dict):
         raise ReconcileError(
             f"{source} catalogue must be a JSON object with a 'data' list, "
             f"got {type(document).__name__}"
         )
-    doc: dict[str, object] = document  # pyright: ignore[reportUnknownVariableType] — json.loads gives untrusted keys; the 'data' value is checked next
+    doc = cast("JsonObject", document)
     raw = doc.get("data")
     if not isinstance(raw, list):
         raise ReconcileError(
             f"{source} catalogue has no 'data' list (got {type(raw).__name__})"
         )
-    entries: list[object] = raw  # pyright: ignore[reportUnknownVariableType] — json.loads gives an untyped list; each entry is checked below
+    entries = cast("list[object]", raw)
     if not entries:
         raise ReconcileError(f"{source} catalogue 'data' is empty — no models to reconcile against")
-    models: list[dict[str, object]] = []
+    catalogue: PriceDatabase = {}
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise ReconcileError(
                 f"{source} catalogue entry at index {index} is not a JSON object "
                 f"(got {type(entry).__name__})"
             )
-        model: dict[str, object] = dict(entry)  # pyright: ignore[reportUnknownArgumentType] — untrusted keys from json.loads; 'id' is checked next
+        model = cast("JsonObject", entry)
         if not model.get("id"):
             raise ReconcileError(
                 f"{source} catalogue entry at index {index} has no 'id' — "
                 "models are keyed by slug"
             )
-        models.append(model)
-    catalogue: dict[str, dict[str, object]] = {}
-    for model in models:
         catalogue[str(model["id"])] = model
     return catalogue
 
@@ -215,17 +225,17 @@ def load_openrouter_models(offline: str | None = None) -> dict:
 # ── normalisation helpers ───────────────────────────────────────────────────
 
 
-def per_1m(per_token: Any) -> float | None:
+def per_1m(per_token: object) -> float | None:
     """Convert an upstream per-token price to per-1M-tokens."""
     if per_token in (None, ""):
         return None
     try:
-        return round(float(per_token) * 1_000_000, 10)
+        return round(float(cast("_FloatInput", per_token)) * 1_000_000, 10)
     except (TypeError, ValueError):
         return None
 
 
-def normalise_litellm(card: dict[str, object]) -> dict[str, object]:
+def normalise_litellm(card: JsonObject) -> JsonObject:
     """Normalise a litellm price card into canonical field names."""
     prices = {
         canonical: per_1m(card.get(upstream))
@@ -241,10 +251,12 @@ def normalise_litellm(card: dict[str, object]) -> dict[str, object]:
     }
 
 
-def normalise_openrouter(model: dict) -> dict:
+def normalise_openrouter(model: JsonObject) -> JsonObject:
     """Normalise an OpenRouter catalogue entry into canonical field names."""
-    pricing = model.get("pricing", {}) or {}
-    top = model.get("top_provider", {}) or {}
+    raw_pricing = model.get("pricing")
+    pricing = cast("JsonObject", raw_pricing) if isinstance(raw_pricing, dict) else {}
+    raw_top = model.get("top_provider")
+    top = cast("JsonObject", raw_top) if isinstance(raw_top, dict) else {}
     return {
         "input_per_1m": per_1m(pricing.get("prompt")),
         "output_per_1m": per_1m(pricing.get("completion")),
@@ -257,7 +269,7 @@ def normalise_openrouter(model: dict) -> dict:
 # ── comparison ──────────────────────────────────────────────────────────────
 
 
-def values_agree(ours: Any, theirs: Any, *, price_field: bool = False) -> bool:
+def values_agree(ours: object, theirs: object, *, price_field: bool = False) -> bool:
     """True when *ours* matches *theirs* within the tolerance for the field type.
 
     Prices get a band (FX-denominated upstreams drift); limits are exact.
@@ -265,7 +277,8 @@ def values_agree(ours: Any, theirs: Any, *, price_field: bool = False) -> bool:
     if ours is None or theirs is None:
         return ours is None and theirs is None
     try:
-        a, b = float(ours), float(theirs)
+        a = float(cast("_FloatInput", ours))
+        b = float(cast("_FloatInput", theirs))
     except (TypeError, ValueError):
         return ours == theirs
     if a == b:
@@ -279,9 +292,9 @@ def upstream_for(
     provider: str,
     model: str,
     route: str,
-    litellm_db: dict,
-    openrouter_db: dict,
-) -> tuple[str | None, str | None, dict | None]:
+    litellm_db: PriceDatabase,
+    openrouter_db: PriceDatabase,
+) -> tuple[str | None, str | None, JsonObject | None]:
     """Resolve ``(provider, model, route)`` against the route-appropriate source.
 
     Returns ``(source_name, matched_key, canonical_fields)``; all three are
