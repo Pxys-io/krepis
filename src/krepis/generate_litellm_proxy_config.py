@@ -162,6 +162,7 @@ def committed_registry_blob(registry_path: Path) -> tuple[bytes, str]:
             ["git", "-C", directory, *args],  # noqa: S607 — git from PATH
             capture_output=True,
             timeout=10,
+            check=False,
         )
 
     top = _git("rev-parse", "--show-toplevel")
@@ -249,6 +250,7 @@ def registry_provenance(
             capture_output=True,
             text=True,
             timeout=10,
+            check=False,
         )
         if res.returncode == 0:
             prov["git_sha"] = res.stdout.strip()

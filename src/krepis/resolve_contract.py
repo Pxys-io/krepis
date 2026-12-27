@@ -41,8 +41,6 @@ SCHEMA_ID = (
 
 #: Routes that a resolution can name. The registry's ``route`` field decides.
 ResolveRoute = Literal["litellm_proxy", "egress_proxy", "openrouter", "direct"]
-#: Wire formats a resolution can name. Keep in step with ``krepis.router.WIRE_FORMATS``.
-WireFormat = Literal["anthropic", "openai"]
 #: What kind of name ``model`` and ``deployment_id`` carry.
 WireAddressing = Literal["group", "capability_group", "deployment"]
 #: Which credential the caller must present. Keep in step with the table of secret
@@ -53,6 +51,8 @@ AuthTokenType = Literal[
     "litellm_master_key",
     "direct_api_key",
 ]
+#: The wire format of an endpoint. Keep in step with ``krepis.router.WIRE_FORMATS``.
+WireFormat = Literal["anthropic", "openai"]
 class ResolveCapabilities(BaseModel):
     """Per-model feature flags as declared in the registry."""
 

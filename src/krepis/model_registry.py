@@ -67,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 #: A mapping parsed from the registry YAML (the document or one of its rows).
 #: Its values are whatever the YAML holds; nothing narrower is known statically.
-RegistryMapping = Dict[str, Any]  # pyright: ignore[reportExplicitAny]  # values parsed from YAML are untyped
+RegistryMapping = Dict[str, Any]  # pyright: ignore[reportExplicitAny]  # raw YAML; `object` values break callers that index into them
 # Public ``entry`` parameters take ``Any``: strict consumers pass bare ``dict``
 # rows parsed from YAML, and a ``Dict[str, Any]`` parameter turns each call
 # into a new reportUnknownArgumentType error in their CI.
@@ -880,7 +880,7 @@ class Keyword(Strict):
         if current.until is not None or any(version.until is None for version in earlier):
             raise refused("only the first version has no until")
         if any(version.until and version.until < version.since for version in earlier) or any(
-                newer.since < older.since for newer, older in zip(self.versions, earlier)):
+                newer.since < older.since for newer, older in zip(self.versions, earlier, strict=False)):  # the oldest has none
             raise refused("versions must be in order, the newest first")
         names = [entry.offered_as for entry in (*self.versions, *self.skip)]
         try:

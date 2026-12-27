@@ -1403,7 +1403,7 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
     events = [{"event_id": "slot-abc-dm-merged", "kind": "dm", "text": prompts[0].text},
               {"event_id": "slot-abc-ch-merged", "kind": "mention", "text": prompts[0].text}]
     results = [{"event_id": e["event_id"], "status": "delivered", "reply": r, "seconds": 3}
-               for e, r in zip(events, (dm, mention))]
+               for e, r in zip(events, (dm, mention), strict=True)]
     cases = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts),
                        compared=frozenset({"merged"}))
     assert [reply_check.PAIR_CHECK in c["failed"] for c in cases] == [not agrees] * 2
@@ -1628,6 +1628,10 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
     # A lead stopped after a deploy removed its leads, or its agent, still pages under its fixed check id.
     assert failure_page.identity(settings, {}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
+    # A run pages under its own check, never stale between runs, so the next check's ok does not cover its failure.
+    instance = "run-0123456789abcdef"
+    assert lead.check_id(AGENT, "check") == lead.check_id(AGENT) != lead.check_id(AGENT, instance)
+    assert lead.check_id(AGENT, "fire-12") == lead.check_id(AGENT)
 
 
 def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):
@@ -1740,6 +1744,60 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     assert lead.idle_tracks(stdout + "\n") == idle
 
 
+def test_a_swap_deferred_for_a_running_lead_neither_pages_nor_reads_as_trouble(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    """Waiting for a lead run is the swap working; the lag pages again once the wait ends without a cutover."""
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    pages: list[tuple[str, str, str]] = []
+    latest: dict[str, bytes] = {}
+
+    class Store:
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+            raise KeyError(Key)
+
+        def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object:
+            latest[Key] = Body
+            return None
+
+    store = Store()
+    gate: dict[str, object] = {"verdict": "pass", "reason": "10/10 passed", "inputs_sha256": "c" * 64}
+
+    def tick(result: dict[str, object], now: float) -> object:
+        lag = promote.release_lag(tmp_path, gate, result, now)
+        promote.publish_result(tmp_path, gate, result, store, now, lag=lag, settings=settings,
+                               deployment=deployment, agent=AGENT, queue_metrics=lambda _: None)
+        promote.alert_lag(AGENT, tmp_path, lag, page=lambda m, s, k: pages.append((m, s, k)),
+                          clear=lambda m, s, k: None)
+        envelope: dict[str, object] = json.loads(latest["checks/agent-swap-assistant/latest.json"])
+        return envelope["status"]
+
+    deferred: dict[str, object] = {"outcome": "deferred", "reason": swap.LEAD_RUNNING}
+    refused: dict[str, object] = {"outcome": "refused", "reason": "a stored slot pass is required"}
+    assert tick(deferred, 1000) == "ok"
+    assert tick(deferred, 1000 + 2 * promote.LAG_S) == "ok" and pages == []
+    assert tick(refused, 1000 + 3 * promote.LAG_S) == "error" and len(pages) == 1
+
+
+def test_lead_runs_unknown_to_systemd_never_count_as_idle(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    def runtime(listed: str, code: int, jobs: str = "") -> live.BoxRuntime:
+        def run(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str]:
+            assert argv[1] in ("list-units", "list-jobs") and argv[-1] == f"agent-lead-{AGENT}@run-*.service"
+            if argv[1] == "list-units":
+                assert "--state=activating,active,deactivating" in argv
+            return subprocess.CompletedProcess(argv, code, listed if argv[1] == "list-units" else jobs, "")
+        return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
+
+    line = f"agent-lead-{AGENT}@run-f1.service loaded active running lead run\n"
+    other = f"agent-lead-{AGENT}@run-f2.service loaded activating start lead run\n"
+    assert runtime(line + other, 0).leads_running() == 2
+    assert runtime("", 0).leads_running() == 0
+    # A run started with --no-block is a queued start job before it is activating: it counts, once.
+    queued = f"7 agent-lead-{AGENT}@run-f3.service start waiting\n8 agent-lead-{AGENT}@run-f1.service start running\n"
+    assert runtime(line, 0, queued).leads_running() == 2
+    with pytest.raises(swap.Refused):
+        runtime("", 1).leads_running()
+
 class _Puts:
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
@@ -1757,7 +1815,7 @@ class _Puts:
 
 def _envelope(*, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
               findings: list[dict[str, str]], now: datetime, grace_minutes: int | None = None) -> dict[str, object]:
-    return {"check_id": check_id, "status": status, "summary": summary, "findings": findings}
+    return {"check_id": check_id, "status": status, "summary": summary, "findings": findings, "cadence_minutes": cadence_minutes}
 
 
 def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Settings) -> None:
@@ -1804,6 +1862,12 @@ def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: 
     assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store) == 1
     envelope = store.bodies[f"checks/{lead.check_id(AGENT)}/latest.json"]
     assert "lead_tracks_unread" in str(envelope["summary"])
+    # A failed run pages under its own check, which the next check's ok never overwrites.
+    failed["reason"] = "lead_result_unread"
+    instance = "run-0123456789abcdef"
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", instance], s3=store) == 1
+    envelope = store.bodies[f"checks/agent-lead-run-{AGENT}/latest.json"]
+    assert "lead_result_unread" in str(envelope["summary"]) and envelope["cadence_minutes"] == lead.RUN_CADENCE_MINUTES
 
 
 def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings: Settings) -> None:

@@ -72,7 +72,10 @@ def _usage(prompt=100, completion=50):
     )
 
 
-def _text_stream(pieces, *, finish_reason="stop", usage=_usage()):
+USAGE = _usage()
+
+
+def _text_stream(pieces, *, finish_reason="stop", usage=USAGE):
     chunks = [_chunk(content=p) for p in pieces]
     chunks.append(_chunk(finish_reason=finish_reason))
     if usage is not None:

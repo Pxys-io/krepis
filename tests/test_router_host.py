@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -12,6 +13,7 @@ import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
@@ -382,6 +384,33 @@ def test_an_upstream_that_no_model_uses_is_refused(tmp_path: Path, capfd: pytest
     assert "no egress_proxy row names" in capfd.readouterr().err
 
 
+def test_an_upstream_named_only_by_a_row_of_another_route_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A direct row's upstream_host must not make an egress proxy host look used."""
+    config = release(tmp_path, UPSTREAM)
+    _registry(lambda registry, _: registry["models"][0].update(route="direct"))(config.parent)
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert "no egress_proxy row names" in capfd.readouterr().err
+
+
+def test_upstreams_for_exactly_all_the_egress_hosts_are_accepted(tmp_path: Path) -> None:
+    other = "other.example.invalid"
+    doc = _upstreams({
+        PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"},
+        other: {"address": "https://example.com/other/v1", "key": "/example/other"},
+    })
+    config = release(tmp_path, doc)
+
+    def name_hosts(registry: Any, _: Any) -> None:
+        by_id = {row["id"]: row for row in registry["models"]}
+        by_id["beta"]["upstream_host"] = other
+        by_id["by-name"]["upstream_host"] = PROVIDER
+
+    _registry(name_hosts)(config.parent)
+    assert main(["config", "check", "--config", str(config)]) == 0
+
+
 def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
     tmp_path: Path, capfd: pytest.CaptureFixture[str],
 ) -> None:
@@ -411,14 +440,35 @@ def _shares_its_wire(doc: Any, folder: Path) -> None:
     doc["models"][1]["endpoints"] = doc["models"][0]["endpoints"]
 
 
+def _speaks_two_wires(doc: Any, _: Path) -> None:
+    """Only this provider's models remain, and they speak two wires between them."""
+    doc["models"] = [row for row in doc["models"] if row["id"] in ("alpha", "beta")]
+    doc["model_groups"] = {name: members for name, members in doc["model_groups"].items()
+                           if all(member in ("alpha", "beta") for member in members)}
+    for row in doc["models"]:
+        row["upstream_host"] = PROVIDER
+        row.setdefault("cost_per_1m_input", 1.0)
+        row.setdefault("cost_per_1m_output", 2.0)
+    doc["models"][1]["endpoints"] = {"anthropic": "http://127.0.0.1:9"}
+
+
 def _has_no_price(doc: Any, folder: Path) -> None:
     _speaks_anthropic(doc, folder)
     del doc["models"][0]["cost_per_1m_output"]
 
 
+def _has_no_input_price(doc: Any, folder: Path) -> None:
+    _speaks_anthropic(doc, folder)
+    del doc["models"][0]["cost_per_1m_input"]
+
+
 @pytest.mark.parametrize("broken, reason", [
-    (_shares_its_wire, "another host speaks the same one"), (_has_no_price, "no input or output price"),
-], ids=["cost-of-another-host-counts-too", "cost-that-is-never-counted"])
+    (_shares_its_wire, "another host speaks the same one"),
+    (_speaks_two_wires, "speaks two wires"),
+    (_has_no_price, "no input or output price"),
+    (_has_no_input_price, "no input or output price"),
+], ids=["cost-of-another-host-counts-too", "two-wires-of-one-provider", "cost-that-is-never-counted",
+        "input-cost-that-is-never-counted"])
 def test_a_budget_that_litellm_would_count_wrong_is_refused(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], broken: Callable[[Any, Path], None], reason: str,
 ) -> None:
@@ -651,6 +701,91 @@ def test_the_proxy_is_ready_only_once_it_listens_itself(monkeypatch: pytest.Monk
             host.ready(_settings(client_port), sleep=waits)  # it uses the port but does not listen on it
 
 
+class _ReportResponse:
+    status_code = 200
+
+    def json(self) -> dict[str, list[dict[str, str]]]:
+        return {"data": [{"id": "m"}]}
+
+
+def _connection(pid: int | None, status: str, port: int) -> SimpleNamespace:
+    return SimpleNamespace(pid=pid, status=status, laddr=SimpleNamespace(port=port))
+
+
+def _report_dependencies(
+    monkeypatch: pytest.MonkeyPatch, connections: list[SimpleNamespace], environment: dict[str, str],
+) -> list[str]:
+    asked: list[str] = []
+
+    class Session:
+        def __enter__(self) -> Session:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def get(self, url: str, **_: object) -> _ReportResponse:
+            asked.append(url)
+            return _ReportResponse()
+
+    psutil = SimpleNamespace(
+        CONN_LISTEN="LISTEN",
+        net_connections=lambda **_kwargs: connections,
+        Process=lambda _pid: SimpleNamespace(environ=lambda: environment),
+    )
+    requests = SimpleNamespace(Session=Session, codes=SimpleNamespace(ok=200))
+    monkeypatch.setitem(sys.modules, "psutil", psutil)
+    monkeypatch.setitem(sys.modules, "requests", requests)
+    return asked
+
+
+def test_a_connection_on_the_port_that_does_not_listen_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router, _ = loaded(release(tmp_path))
+    asked = _report_dependencies(
+        monkeypatch, [_connection(123, "ESTABLISHED", router.listen.port)],
+        {host.FOLDER: "/srv/example/releases/old/config"},
+    )
+    with pytest.raises(host.Refused, match="0 known processes"):
+        host.report(router, "config.yaml", fetch=lambda _name: MASTER_KEY)
+    assert asked == []
+
+
+def test_a_listening_socket_of_an_unknown_process_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router, _ = loaded(release(tmp_path))
+    asked = _report_dependencies(
+        monkeypatch, [_connection(None, "LISTEN", router.listen.port)],
+        {host.FOLDER: "/srv/example/releases/old/config"},
+    )
+    with pytest.raises(host.Refused, match="known processes"):
+        host.report(router, "config.yaml", fetch=lambda _name: MASTER_KEY)
+    assert asked == []
+
+
+@pytest.mark.parametrize(("listen", "asked_at"), [
+    ("0.0.0.0", "127.0.0.1"),
+    ("::", "[::1]"),
+    ("127.0.0.1", "127.0.0.1"),
+    ("::1", "[::1]"),
+    ("192.0.2.1", "192.0.2.1"),
+    ("2001:db8::1", "[2001:db8::1]"),
+])
+def test_the_report_asks_the_router_at_the_local_address_of_the_same_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listen: str, asked_at: str,
+) -> None:
+    router, _ = loaded(release(tmp_path, _set("router", listen={"host": listen, "port": 4000})))
+    asked = _report_dependencies(
+        monkeypatch, [_connection(123, "LISTEN", 4000)],
+        {host.FOLDER: "/srv/example/releases/old/config"},
+    )
+    assert host.report(router, "config.yaml", fetch=lambda _name: MASTER_KEY) == {
+        "pid": 123, "release": "/srv/example/releases/old/config/config.yaml"}
+    assert asked == [f"http://{asked_at}:4000/v1/models"]
+
+
 #: Stands in for litellm: waits, listens, and answers the one request that the report makes.
 PROXY = """
 import http.server, os, sys, time
@@ -757,3 +892,82 @@ def test_a_step_that_crashes_fails_and_logs_no_exception_text(
     [line] = capsys.readouterr().err.splitlines()
     assert "LEAKED" not in line
     assert json.loads(line)["outcome"] == "failed" and "OSError" in json.loads(line)["reason"]
+
+
+@pytest.mark.parametrize("block", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(("outcome", "failed"), [
+    ("clean", False), ("redacted", False), ("blocked", False), ("scan_error", True), ("exception", True)])
+def test_the_time_of_every_scan_is_on_the_call(
+    monkeypatch: pytest.MonkeyPatch, block: str, outcome: str, failed: bool,
+) -> None:
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_BLOCKED, DLP_OK, DLP_SCAN_ERROR, DLPVerdict
+
+    text = "request text that must not be recorded"
+    now = iter([10.0, 10.1234])
+
+    def redact(data: dict[str, object], block: str | None) -> DLPVerdict:
+        if outcome == "exception":
+            raise RuntimeError(text)
+        if outcome == "blocked":
+            return DLPVerdict(DLP_BLOCKED, text, 0.0, 1.0)
+        if outcome == "scan_error":
+            return DLPVerdict(DLP_SCAN_ERROR, text, 0.0, 1.0)
+        if outcome == "redacted":
+            return DLPVerdict(DLP_OK, "", 0.0, 1.0, ("rule",))
+        return DLPVerdict(DLP_OK, "", 0.0, 1.0)
+
+    monkeypatch.setattr(request_scan, "_redact", redact)
+    monkeypatch.setattr(request_scan, "time", SimpleNamespace(monotonic=lambda: next(now)))
+    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *_args: None))
+    data: dict[str, object] = {
+        block: {"user_api_key_hash": "hash", "spend_logs_metadata": {
+            "callsite_id": "site", "scan_seconds": 99, "scan_failed": not failed}},
+        "messages": [{"role": "user", "content": text}],
+    }
+    key = SimpleNamespace(request_route="/v1/messages" if block == "litellm_metadata" else "/chat/completions",
+                          key_alias="probe")
+    refused = outcome in {"blocked", "scan_error", "exception"}
+    try:
+        result = asyncio.run(request_scan.scan.async_pre_call_hook(key, None, data, "acompletion"))
+    except request_scan.Refusal as error:
+        assert refused and error.status_code == (400 if outcome == "blocked" else 503)
+        result = data
+    else:
+        assert not refused and result is data
+    own = data[block]
+    assert isinstance(own, dict)
+    logs = own["spend_logs_metadata"]
+    assert logs == {"callsite_id": "site", "scan_seconds": 0.123, "scan_failed": failed}
+    assert text not in json.dumps(logs)
+    if refused:
+        metadata = data["metadata"]
+        assert isinstance(metadata, dict)
+        assert metadata["spend_logs_metadata"] is logs
+    elif block == "litellm_metadata":
+        assert "metadata" not in data
+
+
+@pytest.mark.parametrize(("route", "call_type"), [
+    ("/backend-api/codex/responses", "pass_through_endpoint"),
+    ("/v1/messages", "anthropic_messages"), ("/v1/responses", "aresponses"), ("/responses", "aresponses")])
+def test_a_callers_key_hash_does_not_put_scan_times_in_the_provider_request(
+    monkeypatch: pytest.MonkeyPatch, route: str, call_type: str,
+) -> None:
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_OK, DLPVerdict
+
+    monkeypatch.setattr(request_scan, "_redact", lambda *_: DLPVerdict(DLP_OK, "", 0.0, 1.0))
+    key = SimpleNamespace(request_route=route, key_alias="probe")
+    data: dict[str, object] = {"metadata": {"user_api_key_hash": "caller"}}
+    if call_type != "pass_through_endpoint":
+        data["litellm_metadata"] = {"user_api_key_hash": "hash", "spend_logs_metadata": "bad"}
+    asyncio.run(request_scan.scan.async_pre_call_hook(key, None, data, call_type))
+    assert data["metadata"] == {"user_api_key_hash": "caller"}
+    if call_type == "pass_through_endpoint":
+        assert "litellm_metadata" not in data
+    else:
+        own = data["litellm_metadata"]
+        assert isinstance(own, dict)
+        logs = own["spend_logs_metadata"]
+        assert logs["scan_seconds"] >= 0 and logs["scan_failed"] is False

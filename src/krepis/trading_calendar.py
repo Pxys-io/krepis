@@ -5,9 +5,13 @@ The holiday and early-close tables are static and cover
 them with ``exchange_calendars``, which is a development dependency only: it would
 bring numpy and pandas to every user of this package.
 
+When a function asks for "today" it means today in New York (``America/New_York``),
+the exchange's own clock — not the UTC date of the machine running it. At
+2026-12-25 01:30 UTC, New York is still 2026-12-24 (Thursday), an open session.
+
 Command line::
 
-    python trading_calendar.py              # today
+    python trading_calendar.py              # today in New York
     python trading_calendar.py 2026-04-03   # a given date
 
 Prints ``TRADING DAY`` or ``MARKET_CLOSED`` and exits 0 in both cases, so read the
@@ -230,13 +234,16 @@ class TradingCalendarPrecedesCoverageError(TradingCalendarRangeError):
 
 
 def is_trading_day(d: date | None = None) -> bool:
-    """Return True if ``d`` (default: today) is an NYSE trading day.
+    """Return True if ``d`` (default: today in New York) is an NYSE trading day.
+
+    The default is the date on the exchange's own clock (``America/New_York``),
+    not the UTC date: at 2026-12-25 01:30 UTC the date is still 2026-12-24.
 
     Raises :class:`TradingCalendarRangeError` for a date that the tables do not
     cover. Every function of this module that asks for a trading day does the same.
     """
     if d is None:
-        d = date.today()
+        d = _today_new_york()
     if d < NYSE_CALENDAR_COVERS_FROM:
         raise TradingCalendarPrecedesCoverageError(
             f"is_trading_day({d.isoformat()}): NYSE_HOLIDAYS starts at "
@@ -262,9 +269,12 @@ def is_trading_day(d: date | None = None) -> bool:
 
 
 def next_trading_day(d: date | None = None) -> date:
-    """Return the next NYSE trading day after the given date."""
+    """Return the next NYSE trading day after the given date.
+
+    ``d`` defaults to today in New York, the exchange's own clock.
+    """
     if d is None:
-        d = date.today()
+        d = _today_new_york()
     d = d + timedelta(days=1)
     while not is_trading_day(d):
         d = d + timedelta(days=1)
@@ -272,9 +282,12 @@ def next_trading_day(d: date | None = None) -> date:
 
 
 def previous_trading_day(d: date | None = None) -> date:
-    """Return the most recent NYSE trading day strictly before the given date."""
+    """Return the most recent NYSE trading day strictly before the given date.
+
+    ``d`` defaults to today in New York, the exchange's own clock.
+    """
     if d is None:
-        d = date.today()
+        d = _today_new_york()
     d = d - timedelta(days=1)
     while not is_trading_day(d):
         d = d - timedelta(days=1)
@@ -398,6 +411,15 @@ def _new_york(now: datetime | None) -> datetime:
     return now.astimezone(_NYSE_TZ)
 
 
+def _today_new_york() -> date:
+    """Return today's date on the exchange's own clock (``America/New_York``).
+
+    The one place the "today" default comes from, so it is New York's date and
+    not the UTC date of the host — at 2026-12-25 01:30 UTC this is 2026-12-24.
+    """
+    return _new_york(None).date()
+
+
 def is_market_hours(
     now: datetime | None = None,
     *,
@@ -502,7 +524,7 @@ def last_closed_trading_day(now: datetime | None = None) -> date:
 
 
 if __name__ == "__main__":
-    check_date = date.today()
+    check_date = _today_new_york()
     if len(sys.argv) > 1:
         check_date = date.fromisoformat(sys.argv[1])
 
