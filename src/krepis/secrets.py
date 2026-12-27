@@ -9,10 +9,11 @@ Order: the per-process cache, SSM under :data:`SSM_PREFIX`, ``os.environ``,
 ``default``. ``ALPHA_ENGINE_SECRETS_SOURCE`` changes it: ``env`` never asks SSM, and
 ``ssm`` never reads the environment.
 
-When SSM itself cannot be used (no boto3, no credentials, no network), the process
-stops asking it, so that local work does not wait for repeated timeouts. A missing or
-denied parameter does not do that: a role with few permissions is denied most
-parameters, and the others must still resolve.
+When SSM itself cannot be used (no boto3, no credentials), the process stops asking
+it. Transient failures (throttling, service errors, connection and timeout errors)
+pause SSM for :data:`SSM_RETRY_COOLDOWN_S` seconds instead, so a later lookup can try
+again. A missing or denied parameter does not stop either: a role with few permissions
+is denied most parameters, and the others must still resolve.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from typing import Final, Mapping, Protocol, cast
 
 logger = logging.getLogger(__name__)
@@ -30,11 +32,23 @@ SSM_PREFIX: Final[str] = "/alpha-engine/"
 _PER_PARAMETER_MISS_CODES: Final[frozenset[str]] = frozenset(
     {"ParameterNotFound", "AccessDeniedException", "ParameterVersionNotFound"}
 )
+#: Error codes from SSM that can pass on their own.
+_TRANSIENT_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "ThrottlingException",
+        "TooManyRequestsException",
+        "InternalServerError",
+        "ServiceUnavailable",
+    }
+)
+#: How long to leave SSM alone after a transient failure.
+SSM_RETRY_COOLDOWN_S: Final[float] = 30.0
 SOURCE_TOGGLE_ENV: Final[str] = "ALPHA_ENGINE_SECRETS_SOURCE"
 
 _cache: dict[str, str] = {}
 _cache_lock = threading.Lock()
 _ssm_unavailable = False
+_ssm_retry_after = 0.0
 
 
 class _SSMClient(Protocol):
@@ -108,21 +122,29 @@ def get_secret(
 
 def clear_cache() -> None:
     """Clear the cache and let the next lookup ask SSM again. For tests."""
-    global _ssm_unavailable
+    global _ssm_unavailable, _ssm_retry_after
     with _cache_lock:
         _cache.clear()
         _ssm_unavailable = False
+        _ssm_retry_after = 0.0
 
 
 def _fetch_from_ssm(name: str) -> str | None:
     """Read one parameter; ``None`` if it is absent or SSM cannot be used."""
-    global _ssm_unavailable
+    global _ssm_unavailable, _ssm_retry_after
     if _ssm_unavailable:
+        return None
+    if time.monotonic() < _ssm_retry_after:
         return None
 
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-        from botocore.exceptions import BotoCoreError, ClientError  # pyright: ignore[reportMissingTypeStubs]  # ditto
+        from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # ditto
+            BotoCoreError,
+            ClientError,
+            ConnectionError as BotoConnectionError,
+            HTTPClientError,
+        )
     except ImportError:
         logger.debug("boto3 not installed — skipping SSM for %s", name)
         _ssm_unavailable = True
@@ -137,6 +159,7 @@ def _fetch_from_ssm(name: str) -> str | None:
             Name=f"{SSM_PREFIX}{name}",
             WithDecryption=True,
         )
+        _ssm_retry_after = 0.0
         return resp["Parameter"]["Value"]
     except ClientError as e:
         response = cast("Mapping[str, Mapping[str, str]]", e.response)
@@ -144,6 +167,15 @@ def _fetch_from_ssm(name: str) -> str | None:
         if code in _PER_PARAMETER_MISS_CODES:
             # Do not stop asking SSM: the other secrets can still resolve.
             logger.debug("SSM miss for %s (%s)", name, code)
+            return None
+        if code in _TRANSIENT_ERROR_CODES:
+            logger.warning(
+                "SSM read for %s failed (%s) — retrying in %ss",
+                name,
+                code,
+                SSM_RETRY_COOLDOWN_S,
+            )
+            _ssm_retry_after = time.monotonic() + SSM_RETRY_COOLDOWN_S
             return None
         logger.warning(
             "SSM read for %s failed (%s) — latching unavailable for this process",
@@ -153,6 +185,15 @@ def _fetch_from_ssm(name: str) -> str | None:
         _ssm_unavailable = True
         return None
     except BotoCoreError as e:
+        if isinstance(e, (BotoConnectionError, HTTPClientError)):
+            logger.warning(
+                "SSM read for %s failed (%s) — retrying in %ss",
+                name,
+                type(e).__name__,
+                SSM_RETRY_COOLDOWN_S,
+            )
+            _ssm_retry_after = time.monotonic() + SSM_RETRY_COOLDOWN_S
+            return None
         logger.warning(
             "SSM read for %s failed (%s) — latching unavailable for this process",
             name,
