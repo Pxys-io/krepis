@@ -159,7 +159,6 @@ def _fetch_from_ssm(name: str) -> str | None:
             Name=f"{SSM_PREFIX}{name}",
             WithDecryption=True,
         )
-        _ssm_retry_after = 0.0
         return resp["Parameter"]["Value"]
     except ClientError as e:
         response = cast("Mapping[str, Mapping[str, str]]", e.response)

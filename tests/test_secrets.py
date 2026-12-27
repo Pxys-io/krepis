@@ -269,6 +269,31 @@ class TestSsmUnavailable:
             assert get_secret("AFTER_COOLDOWN_KEY") == "from-ssm"
             assert get_parameter.call_count == 2
 
+    def test_in_flight_success_preserves_cooldown(self, monkeypatch, fake_clock):
+        """Another lookup is throttled before the first SSM read returns."""
+        monkeypatch.setenv(SOURCE_TOGGLE_ENV, "ssm")
+
+        def read(**kwargs):
+            if kwargs["Name"] == "/alpha-engine/IN_FLIGHT_KEY":
+                assert get_secret("THROTTLED_KEY", required=False) is None
+            elif kwargs["Name"] == "/alpha-engine/THROTTLED_KEY":
+                raise ClientError(
+                    {"Error": {"Code": "ThrottlingException"}}, "GetParameter"
+                )
+            return {"Parameter": {"Value": "from-ssm"}}
+
+        with patch("boto3.client") as mock_client:
+            get_parameter = mock_client.return_value.get_parameter
+            get_parameter.side_effect = read
+            assert get_secret("IN_FLIGHT_KEY") == "from-ssm"
+            fake_clock.advance(29)
+            assert get_secret("OTHER_KEY", required=False) is None
+            assert get_parameter.call_count == 2
+
+            fake_clock.advance(1)
+            assert get_secret("OTHER_KEY") == "from-ssm"
+            assert get_parameter.call_count == 3
+
     @pytest.mark.parametrize(
         "error",
         [
