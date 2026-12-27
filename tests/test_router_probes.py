@@ -238,12 +238,13 @@ def _spend(kind="served", asked=None, **over):
     return {**CAPTURED[kind], "started_at": YESTERDAY, **({"group_asked": asked} if asked else {}), **over}
 
 
-def _export(tmp_path, spend, registry=REGISTRY, now=NOW, rec=None, **table):
+def _export(tmp_path, spend, registry=REGISTRY, now=NOW, rec=None, probe_consumer=None, **table):
     """``(payload, exit code, {finding key: detail}, recorder)``."""
     cur = Cur(spend, **table)
     rec = rec or Recorder()
     io = dataclasses.replace(rec.io(), connect=cur.connection)
-    code = se.run(RouterProbeSettings.load(_settings(tmp_path, registry)), io, dry_run=False, now=now)
+    settings = _settings(tmp_path, registry, probe_consumer=probe_consumer)
+    code = se.run(RouterProbeSettings.load(settings), io, dry_run=False, now=now)
     payload = json.loads(gzip.decompress([*rec.objects.values()][-1])) if rec.objects else {}
     return payload, code, {f["key"]: f["detail"] for c in rec.checks[-1:] for f in c["findings"]}, rec
 
@@ -1387,6 +1388,30 @@ def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_n
     assert payload["spend_records"][-1]["model_served"] == CAPTURED["name_not_offered"]["model"] == se.NOT_OFFERED
     out = gzip.decompress(*rec.objects.values()).decode() + repr(rec.checks)
     assert "gone-group" not in out and "please answer" not in out
+
+
+@pytest.mark.parametrize("group", ["low", "alpha"])
+def test_probe_calls_alone_are_not_callers_calls(tmp_path, group):
+    calls = [_spend("upstream_failed", asked=group, app="probe")] * 17
+    payload, code, found, _ = _export(tmp_path, calls, probe_consumer="probe")
+    day = payload["days"][0]
+    assert (code, found, day["probe_calls"]) == (0, {}, 17)
+    assert group in day["groups_without_calls"] and group not in day["groups"] and group not in day["low_traffic"]
+    assert (day["calls_read"], day["calls_graded"]) == (17, 17)
+
+
+def test_probe_failures_do_not_inflate_a_callers_failures(tmp_path):
+    calls = [_spend("upstream_failed", app="probe")] * 17 + [_spend("upstream_failed", app="caller")] * 10
+    payload, code, found, _ = _export(tmp_path, calls, probe_consumer="probe")
+    assert (code, found) == (EXIT_FINDING, {"traffic:low:2026-12-20": "10 of 10 calls failed; a fallback answered 0 of 0"})
+    assert payload["days"][0]["probe_calls"] == 17
+
+
+def test_probe_good_calls_do_not_thin_out_a_callers_failures(tmp_path):
+    calls = [_spend("served", app="probe")] * 20 + [_spend("upstream_failed", app="caller")] * 10
+    payload, code, found, _ = _export(tmp_path, calls, probe_consumer="probe")
+    assert (code, found) == (EXIT_FINDING, {"traffic:low:2026-12-20": "10 of 10 calls failed; a fallback answered 0 of 0"})
+    assert payload["days"][0]["probe_calls"] == 20
 
 
 def test_codex_calls_with_a_chatgpt_sign_in_do_not_make_the_day_unmeasured(tmp_path):
