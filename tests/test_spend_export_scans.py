@@ -1,8 +1,8 @@
-"""The secret scan's time and outcome in the daily spend export."""
+"""The secret scan's time and outcome, and removed names, in the daily spend export."""
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,7 +21,8 @@ REGISTRY = {
     "model_groups": {"low": ["alpha"]},
 }
 ROUTES = {"low": Route("low", False)}
-MODELS = se.ServedModels(Registry(Path("registry.yaml"), REGISTRY))
+REG = Registry(Path("registry.yaml"), REGISTRY)
+MODELS = se.ServedModels(REG)
 
 
 def _row(**over: object) -> dict[str, object]:
@@ -104,3 +105,41 @@ def test_scan_failed_counts_only_when_it_is_exactly_true():
     assert account.status == "ok"
     assert record["scans"] == {
         "calls": len(values), "failed": 1, "p99_seconds": 0.5, "max_seconds": 0.5}
+
+
+def _grade_days(*rows: dict[str, object]) -> tuple[Account, list[se.Record]]:
+    """DAY and the day after it, each with one call for a name the config has, and *rows*."""
+    days = [DAY, DAY + timedelta(days=1)]
+    grades = se.Grades(days, REG, ROUTES, MODELS)
+    for row in [*(_row(started_at=f"{day}T12:00:00+00:00") for day in days), *rows]:
+        grades.add(row)
+    account = Account(logging.getLogger("test"), "run")
+    return account, grades.close(account)
+
+
+def _old_name(day: date, **over: object) -> dict[str, object]:
+    return _row(model_group_requested="gone", started_at=f"{day}T12:00:00+00:00", **over)
+
+
+def test_a_removed_name_does_not_leave_its_past_day_unmeasured():
+    account, (first, second) = _grade_days(_old_name(DAY), _old_name(DAY, spend_usd=0.0, tokens_prompt=5))
+    assert account.measured(f"calls:{DAY}")
+    assert (first["calls_graded"], first["calls_of_removed_names"], first["calls_ungraded"]) == (3, 2, {})
+    assert second["calls_of_removed_names"] == 0
+    # Its price is still held against the served model's card.
+    assert [f["key"] for f in account.findings()] == [f"zero_priced:openai/m-alpha:{DAY}"]
+
+
+@pytest.mark.parametrize("days_later", [1, 2])
+def test_a_name_still_served_is_not_taken_for_a_removed_one(days_later):
+    account, (first, _) = _grade_days(_old_name(DAY + timedelta(days=days_later)), _old_name(DAY))
+    assert not account.measured(f"calls:{DAY}")
+    assert first["calls_of_removed_names"] == 0
+    assert first["calls_ungraded"] == {"requested a name the proxy config does not have": 1}
+
+
+@pytest.mark.parametrize("gap", [{"model_served": "openai/unknown-x"}, {"attempted_fallbacks": None}])
+def test_a_removed_name_does_not_excuse_a_call_that_cannot_be_priced(gap):
+    account, (first, _) = _grade_days(_old_name(DAY, **gap))
+    assert not account.measured(f"calls:{DAY}")
+    assert first["calls_of_removed_names"] == 0

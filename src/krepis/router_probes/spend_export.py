@@ -16,6 +16,9 @@ matches one registry row, that row has a price card and LiteLLM recorded
 whether a fallback answered. A failed call that named no model, or one the
 router does not offer, is counted in ``rejected_requests``, a finding at
 :data:`TRAFFIC_MIN_CALLS` a day. Any other call is ungraded with a reason.
+The config is today's, so a served call may have asked for a name removed since:
+once a name was last served before the newest graded day, its calls need no route,
+and ``calls_of_removed_names`` counts them. One still served stays ungraded.
 A day is graded only once the table has a later call (:func:`check_holds`).
 The three counts must equal the rows read, and a day with no graded call is
 unmeasured. It also owes every group asked for in :data:`TRAFFIC_MIN_CALLS`
@@ -46,7 +49,7 @@ import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Container, Iterator, Mapping, Sequence
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -249,10 +252,8 @@ def known_names(r: Record, routes: Mapping[str, Route], models: ServedModels) ->
     r["call_type"] = r["cache_hit"] = None
 
 
-def ungraded(call: Call, routes: Mapping[str, Route], models: ServedModels) -> str | None:
-    """Why this call cannot be graded, or None."""
-    if call.model_group_requested not in routes:
-        return "requested a name the proxy config does not have"
+def ungraded(call: Call, models: ServedModels) -> str | None:
+    """Why this call cannot be graded, whatever name it asked for, or None."""
     if call.status == "failure":
         return None
     if call.attempted_fallbacks is None:
@@ -270,6 +271,9 @@ class Day:
         self.day = day
         self.read = self.graded = self.rejected = self.chatgpt = self.nameless = 0
         self.reasons: Counter[str] = Counter()
+        #: Calls that could be graded, but asked for a name the config does not have; by that name.
+        self.unrouted: Counter[str] = Counter()
+        self.removed = 0
         self.groups: dict[str, Counter[str]] = {}
         self.chaos: set[str] = set()
         self.zero: dict[str, Counter[str]] = {}
@@ -297,17 +301,27 @@ class Day:
         if c.status == "failure" and c.model_group_requested not in routes:
             self.rejected += 1
             return
-        why = ungraded(c, routes, models)
+        why = ungraded(c, models)
         if why:
             self.reasons[why] += 1
             return
-        self.graded += 1
+        if c.model_group_requested in routes:
+            self.graded += 1
+        else:
+            self.unrouted[c.model_group_requested] += 1
         if c.status == "failure":
             return
         card = cast(Card, models.match(c.model_served))
         usd_in, usd_out = cast("tuple[float, float]", card.usd_per_1m)
         if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
             self.zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
+
+    def settle(self, removed: Container[str]) -> None:
+        """Every call is read: grade those that asked for a *removed* name."""
+        self.removed = sum(calls for name, calls in self.unrouted.items() if name in removed)
+        self.graded += self.removed
+        if left := self.unrouted.total() - self.removed:
+            self.reasons["requested a name the proxy config does not have"] += left
 
     def _traffic(self, route: Route, r: Mapping[str, object]) -> None:
         """What its caller got, whether or not the call can be priced: a share of the priced ones alone is not true."""
@@ -370,7 +384,7 @@ def grade_day(account: Account, d: Day) -> Record:
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
-            "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt, "scans": scans,
+            "calls_of_removed_names": d.removed, "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt, "scans": scans,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
 
@@ -404,13 +418,21 @@ class Grades:
     def __init__(self, days: Sequence[date], registry: Registry, routes: Mapping[str, Route], models: ServedModels) -> None:
         self.days = {day: Day(day) for day in days}
         self.registry, self.routes, self.models = registry, routes, models
+        #: The last day each name without a route was served, over the whole table.
+        self.last_served: dict[str, date] = {}
 
     def add(self, r: Mapping[str, object]) -> None:
         day = datetime.fromisoformat(str(r["started_at"])).date()
+        name = str(r["model_group_requested"])
+        if r["status"] == "success" and name not in self.routes:
+            self.last_served[name] = max(day, self.last_served.get(name, day))
         if day in self.days:
             self.days[day].add(r, self.routes, self.models)
 
     def close(self, account: Account) -> list[Record]:
+        removed = {name for name, last in self.last_served.items() if last < max(self.days, default=last)}
+        for d in self.days.values():
+            d.settle(removed)
         graded = [grade_day(account, day) for day in self.days.values()]
         # Nothing is owed for a group nobody called, but the check says which they were.
         return [{**d, "groups_without_calls": sorted(
