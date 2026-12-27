@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import threading
+import weakref
 
 import pytest
 
@@ -421,6 +422,9 @@ class TestDefaultSink:
         second = ts.default_trace_sink_from_env(s3_client=s3)
         assert second is not first
         assert second.run_id == "two"
+        replaced = weakref.ref(first)
+        del first
+        assert replaced() is None, "the exit hook still holds the flushed sink"
         second(_row(callsite="c"), {})
         second.flush()
         row_keys = [key for key in s3.objects if "/rows/" in key]

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 import uuid
@@ -142,6 +143,15 @@ class BufferedS3Sink(ABC):
                         self.label, overflow, self.noun, group, cap, self._dropped)
                 self._buffers[group] = merged[overflow:]
 
+    def unregister_if_empty(self) -> None:
+        """Release a replaced sink, keeping its exit retry if a failed PUT left records or trace blobs."""
+        with self._lock:
+            if self._buffers or getattr(self, "_blobs", None):
+                return
+            # Cost registers flush, trace registers close. Unregister ignores an absent callback.
+            atexit.unregister(self.flush)
+            atexit.unregister(self.close)
+
     def _abandon(self) -> int:
         """Close the buffer and count what is left as lost, because no flush follows. Call it with the lock held."""
         self._closed = True
@@ -160,6 +170,10 @@ class BufferedS3Sink(ABC):
     @abstractmethod
     def flush(self) -> int:
         """Write what is buffered. Returns the number of record objects written. Never raises."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Flush, then count anything still buffered as permanently lost."""
 
 
 P = ParamSpec("P")
