@@ -123,6 +123,9 @@ ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
 {unmask}Network={network.BRIDGE}
+# The container's output is the unit's own (systemd's journal), whatever the host's default log driver: a file driver
+# would keep it from the journal and from any shipper that reads it. Passthrough needs no podman build tag.
+LogDriver=passthrough
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
