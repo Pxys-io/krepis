@@ -52,9 +52,9 @@ def agens_line(stdout: str) -> dict[str, object] | None:
 #: Agens's (pino) level numbers for a warning and worse, and the fixed fields kept from such a line: codes and ids only,
 #: never message text, so a failure's cause reaches the journal without a rerun and without anything private.
 WARN_LEVEL = 40
-#: `code`, `name`, `exit` and `unmatched` say why a step failed. Agens logs each as a fixed value (a system error
-#: code, an error class, an exit status, a runtime message with every path dropped), so none carries a path or secret.
-WARNING_FIELDS = ("event", "error", "reason", "track", "fire", "step", "proposal", "code", "name", "exit", "unmatched")
+#: `code`, `name` and `exit` say why a step failed: a system error code, an error class and an exit status, each a
+#: fixed value. Agens's free-text lines (such as `unmatched`) stay in its own log, never in this record.
+WARNING_FIELDS = ("event", "error", "reason", "track", "fire", "step", "proposal", "code", "name", "exit")
 #: The last warnings kept: enough for every fire a check names, bounded so one bad run cannot flood the journal.
 MAX_WARNINGS = 8
 

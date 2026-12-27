@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -44,8 +45,8 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
 #: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-#: A system error name an Agens warning carries (`EACCES`, `ENOENT`): a fixed token, never free text.
-ERRNO = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
+#: A system error code or error class an Agens warning carries (`EACCES`, `TypeError`): a fixed token, never free text.
+TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 
 
 def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, *, check_id: str, label: str,
@@ -63,10 +64,12 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
                      if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
     warnings = line.get("agens_warnings")
     if isinstance(warnings, list):
-        events = [_warning(cast(dict[str, object], w)) for w in cast(list[object], warnings)
-                  if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event")))]
+        # Repeats of one warning collapse to a count, so the cause of every distinct warning fits the detail.
+        events = Counter(_warning(cast(dict[str, object], w)) for w in cast(list[object], warnings)
+                         if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event"))))
         if events:
-            findings.append({"key": "agens_warnings", "detail": ", ".join(events)[:300]})
+            findings.append({"key": "agens_warnings",
+                             "detail": ", ".join(e + (f" x{n}" if n > 1 else "") for e, n in events.items())[:300]})
     try:
         envelope = build(check_id=check_id, label=label, status="error",
                          summary=f"{label}: failed ({line.get('reason')})"[:300], cadence_minutes=cadence_minutes,
@@ -79,8 +82,9 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
 
 def _warning(warning: dict[str, object]) -> str:
     """A warning's event with the cause it names in fixed tokens (`bash_sandbox_unavailable(code=EACCES exit=1)`), so
-    the published record says why without the journal. Its `unmatched` line is free text and stays in the journal."""
-    cause = [f"{key}={warning[key]}" for key in ("code", "name") if ERRNO.fullmatch(str(warning.get(key)))]
+    the published record says why without the journal."""
+    cause = [f"{key}={value}" for key in ("code", "name")
+             if isinstance(value := warning.get(key), str) and TOKEN.fullmatch(value)]
     cause += [f"exit={warning['exit']}"] if type(warning.get("exit")) is int else []
     return f"{warning['event']}({' '.join(cause)})" if cause else str(warning["event"])
 
