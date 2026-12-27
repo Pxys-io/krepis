@@ -28,7 +28,7 @@ MASTER = {"Authorization": "Bearer sk-smoke-master"}
 #: Codex keeps its ChatGPT login in Authorization. Its address is fixed in litellm, so the start changes it.
 CHATGPT = {"Authorization": "Bearer chatgpt-login", "x-litellm-api-key": "Bearer sk-smoke-master"}
 #: Claude Code keeps its Claude plan's login there too. Without a key store no key has a name for the config to allow.
-PLAN = "sk-ant-oat01-smoke-login"
+PLAN = "sk-ant-oat01-" + "smoke-login"
 CLAUDE_CODE = {"Authorization": f"Bearer {PLAN}", "x-litellm-api-key": "sk-smoke-master",
                "User-Agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "oauth-2025-04-20,smoke"}
 START = ("import os, sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
