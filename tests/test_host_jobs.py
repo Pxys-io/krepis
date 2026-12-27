@@ -135,6 +135,15 @@ def test_a_folder_with_one_package_gets_its_own_jobs_and_a_deployer(tmp_path: Pa
     assert bool(steps) == (section == "router_probes")
 
 
+def test_the_deploy_units_are_written_twice_when_host_deploy_writes_them(tmp_path: Path) -> None:
+    doc = changed({"every_minutes": 5}, "deploy", "deploy_unit")
+    del doc["systemd"]["deploy_memory"]
+    for folder in ("before", "after"):
+        (tmp_path / folder).mkdir()
+    before, after = render(tmp_path / "before", document()), render(tmp_path / "after", doc)
+    assert after == {name: text for name, text in before.items() if name not in DEPLOY}
+
+
 INJECTED = "x\nExecStartPre=+/bin/LEAKED"
 
 
@@ -155,7 +164,8 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
     (changed(None, "systemd", "jobs", "edge-secrets", "memory"), "jobs.<key>.memory: missing"),
     (changed(None, "systemd", "lanes", "cli-one", "memory"), "lanes.<key>.memory: missing"),
-    (changed(None, "systemd", "deploy_memory"), "systemd.deploy_memory: missing"),
+    (changed(None, "systemd", "deploy_memory"), "deployer_not_stated_once"),
+    (changed({}, "deploy", "deploy_unit"), "deployer_not_stated_once"),
     (changed(None, "systemd", "deploy_memory", "high"), "systemd.deploy_memory.high: missing"),
     (changed("infinity", "systemd", "deploy_memory", "max"), "systemd.deploy_memory.max"),
     (changed({"high": "2G", "max": "2047M"}, "systemd", "deploy_memory"), "high_above_max"),

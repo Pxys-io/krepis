@@ -218,16 +218,18 @@ def test_a_refused_argument_is_not_repeated(capsys: pytest.CaptureFixture[str]) 
     assert "LEAKED" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("section, field", [("router", "user"), ("systemd", "deploy_memory")])
+@pytest.mark.parametrize("section, field, found", [
+    ("router", "user", "router.user: missing"), ("systemd", "deploy_memory", "deployer_not_stated_once"),
+])
 def test_a_missing_field_is_refused_by_name(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str, field: str,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str, field: str, found: str,
 ) -> None:
     doc = document()
     del cast("dict[str, object]", doc[section])[field]
     config = release(tmp_path, doc)
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config)])
-    assert f"{section}.{field}: missing" in capsys.readouterr().err
+    assert found in capsys.readouterr().err
 
 
 class Exec(Exception):
