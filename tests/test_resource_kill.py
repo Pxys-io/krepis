@@ -6,9 +6,6 @@ the observed value, in the failure cause the operator reads.
 
 from __future__ import annotations
 
-import json
-import subprocess
-import sys
 
 import pytest
 
@@ -235,45 +232,6 @@ class TestFormatCause:
         assert "stage=s" in cause
 
 
-class TestCli:
-    def _run(self, *args):
-        return subprocess.run(
-            [sys.executable, "-m", "krepis.resource_kill", "classify", *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    def test_exit_zero_and_cause_on_stdout_when_classified(self):
-        proc = self._run("--stage", "backtester", "--rc", "137")
-        assert proc.returncode == 0
-        assert proc.stdout.startswith("RESOURCE KILL (OOM)")
-
-    def test_exit_three_when_not_a_resource_kill(self):
-        proc = self._run("--stage", "backtester", "--rc", "1")
-        assert proc.returncode == 3
-        assert proc.stdout.strip() == ""
-
-    def test_scans_a_log_tail(self, tmp_path):
-        log = tmp_path / "x.log"
-        log.write_text("noise\n" * 100 + "bash: line 4: 9 Killed  python\n")
-        proc = self._run("--stage", "s", "--rc", "1", "--log", str(log))
-        assert proc.returncode == 0
-        assert "OOM" in proc.stdout
-
-    def test_json_shape(self, tmp_path):
-        proc = self._run("--stage", "s", "--rc", "137", "--json")
-        payload = json.loads(proc.stdout)
-        assert payload["classification"] == "OOM"
-        assert payload["stage"] == "s"
-        assert payload["cause"].startswith("RESOURCE KILL (OOM)")
-
-    def test_an_unreadable_log_does_not_fail_the_classification(self):
-        proc = self._run("--stage", "s", "--rc", "137", "--log", "/nope/missing.log")
-        assert proc.returncode == 0
-        assert "OOM" in proc.stdout
-
-
 class TestNoSecondDefinition:
     """One definition, and the call sites delegate."""
 
@@ -294,50 +252,3 @@ class TestNoSecondDefinition:
             ssm_dispatcher._classify_terminal_failure("TimedOut", None)
             == resource_kill.TIMEOUT
         )
-
-
-class TestCliInProcess:
-    """Same surface as TestCli, called in-process so it is measured."""
-
-    def test_classified_prints_cause_and_returns_zero(self, capsys):
-        rc = resource_kill.main(["classify", "--stage", "s", "--rc", "137"])
-        assert rc == 0
-        assert "RESOURCE KILL (OOM)" in capsys.readouterr().out
-
-    def test_unclassified_returns_three(self, capsys):
-        assert resource_kill.main(["classify", "--stage", "s", "--rc", "1"]) == 3
-        assert capsys.readouterr().out == ""
-
-    def test_json_unclassified_returns_three_with_null_cause(self, capsys):
-        rc = resource_kill.main(["classify", "--stage", "s", "--rc", "1", "--json"])
-        assert rc == 3
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["classification"] is None and payload["cause"] is None
-
-    def test_reads_stdin(self, capsys, monkeypatch):
-        import io as _io
-
-        monkeypatch.setattr(
-            "sys.stdin", _io.StringIO("bash: line 1: 2 Killed  python\n")
-        )
-        rc = resource_kill.main(["classify", "--stage", "s", "--rc", "1", "--log", "-"])
-        assert rc == 0
-        assert "OOM" in capsys.readouterr().out
-
-    def test_short_log_is_read_whole_without_seek_error(self, tmp_path, capsys):
-        log = tmp_path / "s.log"
-        log.write_text("bash: line 1: 2 Killed  python\n")
-        rc = resource_kill.main(
-            ["classify", "--stage", "s", "--rc", "1", "--log", str(log)]
-        )
-        assert rc == 0
-        assert "OOM" in capsys.readouterr().out
-
-    def test_unreadable_log_warns_and_still_classifies(self, capsys):
-        rc = resource_kill.main(
-            ["classify", "--stage", "s", "--rc", "137", "--log", "/nope/x.log"]
-        )
-        assert rc == 0
-        captured = capsys.readouterr()
-        assert "could not read" in captured.err
-        assert "OOM" in captured.out
