@@ -86,9 +86,10 @@ class JSONFormatter(logging.Formatter):
             "func": record.funcName,
             "msg": record.getMessage(),
         }
-        if record.exc_info and record.exc_info[0] is not None:
-            # SecretsRedactingFilter leaves the cleaned traceback here.
-            entry["exc"] = record.exc_text or self.formatException(record.exc_info)
+        if record.exc_text:  # SecretsRedactingFilter leaves the cleaned traceback here.
+            entry["exc"] = record.exc_text
+        elif record.exc_info and record.exc_info[0] is not None:
+            entry["exc"] = self.formatException(record.exc_info)
         if hasattr(record, "ctx"):
             entry["ctx"] = getattr(record, "ctx")
         return json.dumps(entry, default=str)
@@ -127,7 +128,7 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "<GITHUB_TOKEN_REDACTED>"),
     # Telegram bot tokens, alone or in the address of a request (`/bot<token>/sendMessage`).
     (
-        re.compile(r"(?<![A-Za-z0-9:])(bot)?[0-9]{8,10}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
+        re.compile(r"(?<![A-Za-z0-9])(bot)?[0-9]{8,10}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
         r"\1<TELEGRAM_TOKEN_REDACTED>",
     ),
 )
@@ -175,7 +176,7 @@ class SecretsRedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if getattr(record, "no_redact", False):
             return True
-        for clean in (self._message, self._traceback, self._ctx):
+        for clean in (self._message, self._traceback, self._stack, self._ctx):
             with contextlib.suppress(Exception):  # the filter must not stop the log line
                 clean(record)
         return True
@@ -192,9 +193,15 @@ class SecretsRedactingFilter(logging.Filter):
 
     @staticmethod
     def _traceback(record: logging.LogRecord) -> None:
-        # A formatter adds these after the filters have run. It takes `exc_text` when that is set.
-        if record.exc_info and record.exc_info[0] is not None:
-            record.exc_text = redact_secrets(record.exc_text or logging.Formatter().formatException(record.exc_info))
+        # A formatter adds this after the filters have run. It takes `exc_text` when that is set, and a record from
+        # another process has nothing else.
+        if record.exc_text is None and record.exc_info and record.exc_info[0] is not None:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
+
+    @staticmethod
+    def _stack(record: logging.LogRecord) -> None:
         if record.stack_info:
             record.stack_info = redact_secrets(record.stack_info)
 

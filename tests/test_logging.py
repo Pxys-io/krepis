@@ -703,6 +703,22 @@ def test_a_secret_in_the_extra_fields_is_not_logged(monkeypatch, capsys):
         "url": clean, "tries": [clean, {"error": clean}], "n": 3, "ok": True, "none": None, "share": 0.5}
 
 
+@pytest.mark.parametrize("json_logs", ["0", "1"])
+def test_a_secret_in_a_traceback_from_another_process_is_not_logged(monkeypatch, capsys, json_logs):
+    monkeypatch.delenv("ALPHA_ENGINE_DISABLE_LOG_REDACTION", raising=False)
+    monkeypatch.setenv("ALPHA_ENGINE_JSON_LOGS", json_logs)
+    setup_logging("test")
+    # As a SocketHandler sends it: the text of the traceback, without the error itself.
+    logging.getLogger().handle(logging.makeLogRecord({"levelno": logging.ERROR, "msg": "failed", "exc_text": f"E: {_BOT}"}))
+    text = capsys.readouterr().err
+    assert _BOT not in text and "E: bot<TELEGRAM_TOKEN_REDACTED>" in text
+
+
+@pytest.mark.parametrize("before", ["", "TELEGRAM_BOT_TOKEN:", "token=", "/bot"])
+def test_a_bot_token_is_cleaned_wherever_it_stands(before):
+    assert _BOT[3:] not in redact_secrets(f"{before}{_BOT[3:]} is it")
+
+
 def test_a_time_a_port_and_a_commit_are_no_bot_token():
     text = "12:30:45 127.0.0.1:8980 12345678:short 1234567890:" + "a" * 40
     assert redact_secrets(text) == text
