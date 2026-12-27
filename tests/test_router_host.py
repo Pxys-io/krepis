@@ -384,6 +384,33 @@ def test_an_upstream_that_no_model_uses_is_refused(tmp_path: Path, capfd: pytest
     assert "no egress_proxy row names" in capfd.readouterr().err
 
 
+def test_an_upstream_named_only_by_a_row_of_another_route_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A direct row's upstream_host must not make an egress proxy host look used."""
+    config = release(tmp_path, UPSTREAM)
+    _registry(lambda registry, _: registry["models"][0].update(route="direct"))(config.parent)
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert "no egress_proxy row names" in capfd.readouterr().err
+
+
+def test_upstreams_for_exactly_all_the_egress_hosts_are_accepted(tmp_path: Path) -> None:
+    other = "other.example.invalid"
+    doc = _upstreams({
+        PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"},
+        other: {"address": "https://example.com/other/v1", "key": "/example/other"},
+    })
+    config = release(tmp_path, doc)
+
+    def name_hosts(registry: Any, _: Any) -> None:
+        by_id = {row["id"]: row for row in registry["models"]}
+        by_id["beta"]["upstream_host"] = other
+        by_id["by-name"]["upstream_host"] = PROVIDER
+
+    _registry(name_hosts)(config.parent)
+    assert main(["config", "check", "--config", str(config)]) == 0
+
+
 def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
     tmp_path: Path, capfd: pytest.CaptureFixture[str],
 ) -> None:
@@ -413,14 +440,35 @@ def _shares_its_wire(doc: Any, folder: Path) -> None:
     doc["models"][1]["endpoints"] = doc["models"][0]["endpoints"]
 
 
+def _speaks_two_wires(doc: Any, _: Path) -> None:
+    """Only this provider's models remain, and they speak two wires between them."""
+    doc["models"] = [row for row in doc["models"] if row["id"] in ("alpha", "beta")]
+    doc["model_groups"] = {name: members for name, members in doc["model_groups"].items()
+                           if all(member in ("alpha", "beta") for member in members)}
+    for row in doc["models"]:
+        row["upstream_host"] = PROVIDER
+        row.setdefault("cost_per_1m_input", 1.0)
+        row.setdefault("cost_per_1m_output", 2.0)
+    doc["models"][1]["endpoints"] = {"anthropic": "http://127.0.0.1:9"}
+
+
 def _has_no_price(doc: Any, folder: Path) -> None:
     _speaks_anthropic(doc, folder)
     del doc["models"][0]["cost_per_1m_output"]
 
 
+def _has_no_input_price(doc: Any, folder: Path) -> None:
+    _speaks_anthropic(doc, folder)
+    del doc["models"][0]["cost_per_1m_input"]
+
+
 @pytest.mark.parametrize("broken, reason", [
-    (_shares_its_wire, "another host speaks the same one"), (_has_no_price, "no input or output price"),
-], ids=["cost-of-another-host-counts-too", "cost-that-is-never-counted"])
+    (_shares_its_wire, "another host speaks the same one"),
+    (_speaks_two_wires, "speaks two wires"),
+    (_has_no_price, "no input or output price"),
+    (_has_no_input_price, "no input or output price"),
+], ids=["cost-of-another-host-counts-too", "two-wires-of-one-provider", "cost-that-is-never-counted",
+        "input-cost-that-is-never-counted"])
 def test_a_budget_that_litellm_would_count_wrong_is_refused(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], broken: Callable[[Any, Path], None], reason: str,
 ) -> None:
@@ -651,6 +699,91 @@ def test_the_proxy_is_ready_only_once_it_listens_itself(monkeypatch: pytest.Monk
         host.ready(_settings(port), sleep=waits)
         with pytest.raises(Waits):
             host.ready(_settings(client_port), sleep=waits)  # it uses the port but does not listen on it
+
+
+class _ReportResponse:
+    status_code = 200
+
+    def json(self) -> dict[str, list[dict[str, str]]]:
+        return {"data": [{"id": "m"}]}
+
+
+def _connection(pid: int | None, status: str, port: int) -> SimpleNamespace:
+    return SimpleNamespace(pid=pid, status=status, laddr=SimpleNamespace(port=port))
+
+
+def _report_dependencies(
+    monkeypatch: pytest.MonkeyPatch, connections: list[SimpleNamespace], environment: dict[str, str],
+) -> list[str]:
+    asked: list[str] = []
+
+    class Session:
+        def __enter__(self) -> Session:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def get(self, url: str, **_: object) -> _ReportResponse:
+            asked.append(url)
+            return _ReportResponse()
+
+    psutil = SimpleNamespace(
+        CONN_LISTEN="LISTEN",
+        net_connections=lambda **_kwargs: connections,
+        Process=lambda _pid: SimpleNamespace(environ=lambda: environment),
+    )
+    requests = SimpleNamespace(Session=Session, codes=SimpleNamespace(ok=200))
+    monkeypatch.setitem(sys.modules, "psutil", psutil)
+    monkeypatch.setitem(sys.modules, "requests", requests)
+    return asked
+
+
+def test_a_connection_on_the_port_that_does_not_listen_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router, _ = loaded(release(tmp_path))
+    asked = _report_dependencies(
+        monkeypatch, [_connection(123, "ESTABLISHED", router.listen.port)],
+        {host.FOLDER: "/srv/example/releases/old/config"},
+    )
+    with pytest.raises(host.Refused, match="0 known processes"):
+        host.report(router, "config.yaml", fetch=lambda _name: MASTER_KEY)
+    assert asked == []
+
+
+def test_a_listening_socket_of_an_unknown_process_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router, _ = loaded(release(tmp_path))
+    asked = _report_dependencies(
+        monkeypatch, [_connection(None, "LISTEN", router.listen.port)],
+        {host.FOLDER: "/srv/example/releases/old/config"},
+    )
+    with pytest.raises(host.Refused, match="known processes"):
+        host.report(router, "config.yaml", fetch=lambda _name: MASTER_KEY)
+    assert asked == []
+
+
+@pytest.mark.parametrize(("listen", "asked_at"), [
+    ("0.0.0.0", "127.0.0.1"),
+    ("::", "[::1]"),
+    ("127.0.0.1", "127.0.0.1"),
+    ("::1", "[::1]"),
+    ("192.0.2.1", "192.0.2.1"),
+    ("2001:db8::1", "[2001:db8::1]"),
+])
+def test_the_report_asks_the_router_at_the_local_address_of_the_same_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listen: str, asked_at: str,
+) -> None:
+    router, _ = loaded(release(tmp_path, _set("router", listen={"host": listen, "port": 4000})))
+    asked = _report_dependencies(
+        monkeypatch, [_connection(123, "LISTEN", 4000)],
+        {host.FOLDER: "/srv/example/releases/old/config"},
+    )
+    assert host.report(router, "config.yaml", fetch=lambda _name: MASTER_KEY) == {
+        "pid": 123, "release": "/srv/example/releases/old/config/config.yaml"}
+    assert asked == [f"http://{asked_at}:4000/v1/models"]
 
 
 #: Stands in for litellm: waits, listens, and answers the one request that the report makes.
