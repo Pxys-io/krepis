@@ -13,13 +13,6 @@ Usage::
     python3 -m krepis.router resolve ultra
     # → moonshotai/kimi-k3
 
-    # resolve-shell-env — print KEY=value lines for `eval` in a shell caller.
-    # Replaces a bash-side `resolve --json` + contract-checking `python3 -c`
-    # heredoc with one krepis-side derivation.
-    eval "$(python3 -m krepis.router resolve-shell-env med)"
-    # → RESOLVED_MODEL, ROUTE, PROVIDER, ANTHROPIC_BASE_URL, DEPLOYMENT_ID,
-    #   AUTH_TYPE set in the calling shell
-
     # List all groups
     python3 -m krepis.router groups
 
@@ -53,12 +46,11 @@ import sys
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NotRequired, Optional, Protocol, TextIO, TypedDict, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, NotRequired, Optional, Protocol, TextIO, TypedDict, cast, get_args
 
 if TYPE_CHECKING:
     from _thread import LockType
 
-    from .cursor_runner import AgentResult
     from krepis.llm_config import ModelSpec
     from krepis.model_registry import RegistryMapping
 
@@ -196,10 +188,6 @@ class NativeRoute(TypedDict):
     upstream_host: str
     thinking_levels: dict[str, object] | str
     cache_pricing: dict[str, object]
-    thinking: NotRequired[RouteThinking]
-
-
-_RouteT = TypeVar("_RouteT", Route, NativeRoute)
 
 
 class DeploymentParams(TypedDict):
@@ -1220,12 +1208,12 @@ class _StderrOnlyHandler(logging.StreamHandler[TextIO]):
 def _pin_litellm_logs_to_stderr() -> None:
     """Replace litellm's own log handlers with stderr-pinned equivalents.
 
-    ``python -m krepis.router groups|models|resolve|resolve-shell-env`` is a
-    MACHINE interface — shell consumers ``eval`` its output and read
-    ``resolve``'s single line. litellm's ``LevelRoutingStreamHandler`` sends
-    every record below WARNING to **stdout**, so building a Router prints
-    ``LiteLLM Router:INFO: Routing strategy: simple-shuffle`` into that data
-    channel: a line we did not write, in the output someone is parsing.
+    ``python -m krepis.router groups|models|resolve`` is a MACHINE interface
+    — shell consumers read ``resolve``'s single line. litellm's
+    ``LevelRoutingStreamHandler`` sends every record below WARNING to
+    **stdout**, so building a Router prints ``LiteLLM Router:INFO: Routing
+    strategy: simple-shuffle`` into that data channel: a line we did not
+    write, in the output someone is parsing.
 
     The records are MOVED, not suppressed: same level, same formatter, same
     logger — only the sink is fixed at stderr. Nothing is silenced, because a
@@ -2666,25 +2654,14 @@ def _declared_thinking(entry: RegistryRow, model_id: str) -> "_th.Declared | Non
     return _th.parse(entry.get("thinking"), owner=f"registry entry {model_id!r}")
 
 
-def _choose_thinking(route: _RouteT, level: str | None, *, name: str) -> _RouteT:
+def _choose_thinking(route: Route, level: str | None, *, name: str) -> Route:
     """Stamp the chosen level and its request-body fields onto *route*.
 
     The route already says which levels its model declares
     (``thinking_levels``); this adds ``thinking: {"level", "params"}``, the
-    fields a caller merges into its request body. A group route has no single
-    model to choose a level for, so only ``default`` is accepted there.
+    fields a caller merges into its request body.
     """
-    declared_raw = route.get("thinking_levels")
-    if declared_raw is None:
-        if level not in (None, _th.DEFAULT):
-            raise _th.ThinkingLevelError(
-                "thinking_not_per_model",
-                f"{name!r} is a model group; thinking levels are declared per model, "
-                f"so only {_th.DEFAULT!r} may be passed (got {level!r}). Resolve a model id instead.",
-            )
-        route["thinking"] = RouteThinking(level=_th.DEFAULT, params={})
-        return route
-    declared = _th.parse(declared_raw, owner=f"route for {name!r}")
+    declared = _th.parse(route.get("thinking_levels"), owner=f"route for {name!r}")
     chosen, params = _th.select(declared, level, wire=str(route.get("wire") or DEFAULT_WIRE), model=repr(name))
     route["thinking"] = RouteThinking(level=chosen, params=params)
     return route
@@ -3033,97 +3010,6 @@ def agent_command(argv: Sequence[str], flags: Sequence[str]) -> list[str]:
     return [*argv[:at], *flags, *argv[at:]]
 
 
-def run_agent(name: str, prompt: str, *, cwd: Path | None = None,
-              deadline_s: float = 300.0) -> "AgentResult":
-    """Run a resolved subscription target as the calling lane user.
-
-    Cursor is the supported execution family. Other agent kinds refuse rather
-    than falling back to another provider or crossing a credential boundary.
-    """
-    from .cursor_runner import run_resolved
-
-    return run_resolved(resolve_target(name), prompt, cwd=cwd, deadline_s=deadline_s)
-
-
-def resolve_target(
-    name: str,
-    *,
-    exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
-    thinking: str | None = None,
-) -> dict[str, object]:
-    """One lookup for any caller: a paid plan, an API model id or group, or an agent CLI.
-
-    A plan name (``agent_registry.plans``) is replaced by its target first,
-    one hop, and the answer carries ``"plan"``. Then: ``{"kind": "agent",
-    ...}`` from :func:`resolve_agent_structured` for an agent id or group;
-    otherwise ``{"kind": "api", ...}`` wrapping :func:`resolve_group_structured`
-    (a group), :func:`_native_egress_route`'s answer (an opted-in native
-    egress model: a direct credit route, or a chat-wire provider), or
-    :func:`resolve_model_structured` (any other model id). Names are disjoint
-    (enforced on load), so the order is not a preference.
-
-    *thinking* chooses one of a model's declared levels; every ``api`` answer
-    carries ``thinking: {"level", "params"}``, the request-body fields to send
-    (empty for ``default``; no level means the router's default,
-    :func:`krepis.thinking.router_level`). An agent CLI or a group takes only
-    ``default``.
-    """
-    from . import model_registry as _mr
-
-    reg_path = _find_registry()
-    if not reg_path:
-        raise FileNotFoundError("LLM_MODEL_REGISTRY.yaml not found")
-    registry = _mr.load_registry(reg_path)
-    plan: str | None = None
-    agents = _mr.load_agents(registry) if "agent_registry" in registry.doc else None
-    if agents is not None and name in agents.plans:
-        plan, name = name, agents.plans[name]
-    answer: dict[str, object]
-    if agents is not None and (name in agents.agents or name in agents.groups):
-        if thinking not in (None, _th.DEFAULT):
-            raise _th.ThinkingLevelError(
-                "thinking_not_per_model",
-                f"{name!r} is an agent CLI; thinking levels apply to API models only",
-            )
-        answer = resolve_agent_structured(name)
-    elif name in registry.groups:
-        info = resolve_group_structured(name, exec_context=exec_context, wire=wire)
-        answer = {"kind": "api", **_choose_thinking(Route(**info), thinking, name=name)}
-    elif registry.models.get(name, {}).get("native_egress") is True:
-        _entry, route = _native_egress_route(name, exec_context=_resolve_exec_context(exec_context))
-        answer = {"kind": "api", **_choose_thinking(NativeRoute(**route), thinking, name=name)}
-    else:
-        info = resolve_model_structured(
-            name, exec_context=exec_context, wire=wire, thinking=thinking)
-        answer = {"kind": "api", **info}
-    if plan is not None:
-        answer["plan"] = plan
-    return answer
-
-
-def list_plans() -> dict[str, dict[str, str]]:
-    """Every paid plan with its target and kind, read from the registry only.
-
-    No probe and no resolution: this is the static listing (the edge, the
-    egress proxy and subscription quota are checked when a plan is resolved).
-    """
-    from . import model_registry as _mr
-
-    reg_path = _find_registry()
-    if not reg_path:
-        raise FileNotFoundError("LLM_MODEL_REGISTRY.yaml not found")
-    registry = _mr.load_registry(reg_path)
-    if "agent_registry" not in registry.doc:
-        return {}
-    agents = _mr.load_agents(registry)
-    return {
-        plan: {"target": target,
-               "kind": "agent" if target in agents.agents or target in agents.groups else "api"}
-        for plan, target in agents.plans.items()
-    }
-
-
 def resolve_model_spec(
     model_id: str,
     *,
@@ -3169,206 +3055,18 @@ def resolve_model_spec(
 
 # ── CLI ──────────────────────────────────────────────────────────────────
 
-#: Fields a shell consumer needs to configure the Claude CLI environment, and
-#: the ``KEY=`` name each is printed under by ``resolve-shell-env``. This is
-#: one krepis-side derivation, so no shell caller parses the JSON itself.
-_ShellEnvField = Literal[
-    "model", "route", "provider", "api_base_url", "deployment_id", "auth_token_type"
-]
-
-_SHELL_ENV_FIELDS: tuple[tuple[_ShellEnvField, str], ...] = (
-    ("model", "RESOLVED_MODEL"),
-    ("route", "ROUTE"),
-    ("provider", "PROVIDER"),
-    ("api_base_url", "ANTHROPIC_BASE_URL"),
-    ("deployment_id", "DEPLOYMENT_ID"),
-    ("auth_token_type", "AUTH_TYPE"),
-)
-
-
-def _resolve_shell_env(argv: list[str]) -> None:
-    """``resolve-shell-env <group>`` — print ``KEY=value`` lines for ``eval``.
-
-    One resolve, one contract check, one output format, so a shell caller
-    needs no JSON parsing of its own.
-
-    Exits nonzero with a stderr message on failure: unresolvable group (a
-    :class:`ValueError`/:class:`FileNotFoundError` from resolution) or a
-    resolved dict missing a required field (a contract mismatch, which would
-    otherwise silently produce an empty environment). Prints nothing to stdout
-    on failure, so a caller doing
-    ``out="$(... resolve-shell-env ...)" || true; [ -z "$out" ]`` still
-    detects the failure.
-    """
-    if not argv:
-        print(
-            "Usage: python3 -m krepis.router resolve-shell-env <low|med|high|ultra> "
-            "[--exec-context <ctx>] [--wire <fmt>]",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    group = argv[0]
-    exec_context: str | None = None
-    wire = DEFAULT_WIRE
-    for i, arg in enumerate(argv):
-        if arg == "--exec-context" and i + 1 < len(argv):
-            exec_context = argv[i + 1]
-        elif arg == "--wire" and i + 1 < len(argv):
-            wire = argv[i + 1]
-
-    info = resolve_group_structured(group, exec_context=exec_context, wire=wire)
-
-    missing = [field for field, _ in _SHELL_ENV_FIELDS if field not in info]
-    if missing:
-        print(
-            f"krepis.router resolve-shell-env: resolved JSON missing fields: {missing}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    for field, key in _SHELL_ENV_FIELDS:
-        value = info[field]
-        # Values come from the registry (operator-controlled YAML) and the
-        # router's own resolution, not free-form user input, but a bare
-        # newline in one would still split into a second, unintended
-        # `eval`-able line. Refuse rather than emit a shell statement no
-        # caller wrote.
-        if "\n" in str(value):
-            print(
-                f"krepis.router resolve-shell-env: field {field!r} contains a "
-                f"newline, cannot be emitted as a shell KEY=value line",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        print(f"{key}={value}")
-
-
-def _messages_cli(argv: list[str], stdin: str) -> int:
-    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--check]``.
-
-    ``--check`` sends nothing: it answers ``{"open": true}`` when the credit route is open above
-    the reserve, and refuses (exit 3) otherwise.
-
-    Reads ``{"messages", "max_tokens", "system"?, "tools"?, "tool_choice"?, "user_id"?,
-    "trace_id"?}`` on stdin and prints :func:`krepis.credit_messages.send`'s answer. A certain
-    refusal prints ``{"refused": <fixed reason>}`` and exits 3; a malformed request exits 2.
-    """
-    from . import credit_messages as cm
-
-    if not argv or argv[0].startswith("--"):
-        print("Usage: python3 -m krepis.router messages <plan> [--exec-context <ctx>] "
-              "[--reserve-microusd <n>] [--timeout <s>] < request.json", file=sys.stderr)
-        return 2
-    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600"}
-    for i, arg in enumerate(argv[1:], start=1):
-        if arg in options and i + 1 < len(argv):
-            options[arg] = argv[i + 1]
-    try:
-        if "--check" in argv:
-            route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
-            cm.check(route, reserve_microusd=int(str(options["--reserve-microusd"])),
-                     timeout=float(str(options["--timeout"])))
-            print(json.dumps({"open": True}))
-            return 0
-        parsed: object = json.loads(stdin)
-        if not isinstance(parsed, dict):
-            raise ValueError("request must be a JSON object")
-        request = cast("dict[str, object]", parsed)
-        messages, max_tokens = request["messages"], request["max_tokens"]
-        system, tools, choice = request.get("system"), request.get("tools"), request.get("tool_choice")
-        user_id, trace_id = request.get("user_id"), request.get("trace_id")
-        if (not isinstance(messages, list) or type(max_tokens) is not int
-                or not all(v is None or isinstance(v, str) for v in (system, user_id, trace_id))
-                or not (tools is None or isinstance(tools, list)) or not (choice is None or isinstance(choice, dict))):
-            raise ValueError("malformed messages request")
-        route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
-        try:
-            body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
-                                    system=cast("str | None", system), tools=cast("list[object] | None", tools),
-                                    tool_choice=cast("dict[str, object] | None", choice),
-                                    user_id=cast("str | None", user_id))
-        except ValueError:
-            # Certain and nothing sent: a request that is not a conversation ending in a user turn.
-            raise cm.CreditRefusal(f"request is not a user-ending conversation; {cm.NOTHING_SENT}") from None
-        answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
-                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id))
-    except cm.CreditRefusal as exc:
-        print(json.dumps({"refused": exc.reason}))
-        return 3
-    except (KeyError, TypeError, ValueError) as exc:
-        print(f"krepis.router messages: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(answer))
-    return 0
-
-
-def _agent_command_cli(argv: list[str]) -> int:
-    """Print a resolved agent command with the caller's flags."""
-    from argparse import ArgumentParser
-
-    parser = ArgumentParser(prog="python3 -m krepis.router agent-command")
-    _ = parser.add_argument("name")
-    _ = parser.add_argument("--flag", action="append", default=[])
-    args = parser.parse_args(argv)
-    try:
-        answer = resolve_target(cast(str, args.name))
-        if answer["kind"] != "agent":
-            raise ValueError("target is not an agent")
-        command = agent_command(cast("Sequence[str]", answer["argv"]), cast("list[str]", args.flag))
-        print(json.dumps({"registry_id": answer["registry_id"], "argv": command, "prompt": answer["prompt"]}))
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
-        print("krepis.router agent-command: " + " ".join(str(exc).splitlines()), file=sys.stderr)
-        return 2
-    return 0
-
-
 def _cli() -> None:
     """Entry point for ``python3 -m krepis.router``."""
     if len(sys.argv) < 2:
         print("Usage: python3 -m krepis.router <command> [args]", file=sys.stderr)
         print("  resolve <group> [--json]  — print first healthy model for group", file=sys.stderr)
-        print("  resolve-shell-env <group> — print KEY=value lines for `eval` (shell consumers)", file=sys.stderr)
-        print("  resolve-target <name>     — JSON for a plan, API model/group (kind api) or agent CLI (kind agent)", file=sys.stderr)
-        print("  agent-command <name> [--flag F ...] — JSON for an agent's final argv and prompt channel", file=sys.stderr)
-        print("  messages <plan>           — one Messages call on a native credit route (request JSON on stdin)", file=sys.stderr)
-        print("  plans                     — list paid plans and the registry name serving each", file=sys.stderr)
         print("  groups                    — list all model groups", file=sys.stderr)
         print("  models                    — list all models in the Router", file=sys.stderr)
         sys.exit(1)
 
     cmd = sys.argv[1]
 
-    if cmd == "resolve-shell-env":
-        _resolve_shell_env(sys.argv[2:])
-
-    elif cmd == "agent-command":
-        sys.exit(_agent_command_cli(sys.argv[2:]))
-
-    elif cmd == "resolve-target":
-        if len(sys.argv) < 3:
-            print("Usage: python3 -m krepis.router resolve-target <model-id|group|agent-id|agent-group> "
-                  "[--exec-context <ctx>] [--wire <fmt>] [--thinking <level>]", file=sys.stderr)
-            sys.exit(1)
-        target_context: str | None = None
-        target_wire = DEFAULT_WIRE
-        target_thinking: str | None = None
-        for i, arg in enumerate(sys.argv):
-            if arg == "--exec-context" and i + 1 < len(sys.argv):
-                target_context = sys.argv[i + 1]
-            elif arg == "--wire" and i + 1 < len(sys.argv):
-                target_wire = sys.argv[i + 1]
-            elif arg == "--thinking" and i + 1 < len(sys.argv):
-                target_thinking = sys.argv[i + 1]
-        print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire,
-                                        thinking=target_thinking)))
-
-    elif cmd == "messages":
-        sys.exit(_messages_cli(sys.argv[2:], "" if "--check" in sys.argv else sys.stdin.read()))
-
-    elif cmd == "plans":
-        print(json.dumps(list_plans(), indent=2, sort_keys=True))
-
-    elif cmd == "resolve":
+    if cmd == "resolve":
         if len(sys.argv) < 3:
             print("Usage: python3 -m krepis.router resolve <low|med|high|ultra> [--json] [--exec-context <ctx>] [--wire <fmt>]", file=sys.stderr)
             print(f"  --exec-context  one of {list(EXEC_CONTEXTS)} (default: $KREPIS_EXEC_CONTEXT, else {DEFAULT_EXEC_CONTEXT})", file=sys.stderr)

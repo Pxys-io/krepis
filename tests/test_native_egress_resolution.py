@@ -81,14 +81,6 @@ def test_chat_wire_route_is_the_openai_loopback_with_host_and_prices(chat_entry)
                                        "cost_per_1m_cache_read": 0.006}}
 
 
-def test_resolve_target_answers_the_chat_wire_route(chat_entry, monkeypatch):
-    monkeypatch.setattr(model_registry, "load_registry",
-                        lambda path: SimpleNamespace(models={"native-fixture": chat_entry}, groups={},
-                                                     doc={}))
-    got = router.resolve_target("native-fixture", exec_context="ec2")
-    assert (got["kind"], got["wire"], got["upstream_host"]) == ("api", "openai", "api.deepseek.com")
-
-
 def test_chat_wire_entry_gets_an_openai_spec_that_names_its_upstream(chat_entry):
     spec, route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
     assert spec.transport == "openai"
