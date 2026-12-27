@@ -33,6 +33,8 @@ INPUTS = re.compile(r"[0-9a-f]{64}")
 LIVE_UNIT_RESTARTED = "live_unit_restarted"
 LIVE_UNIT_RESTORED = "live_unit_restored"
 LIVE_IMAGE_RESTORED = "live_image_restored"
+#: The live unit mapped the container's user to a number the agent's account no longer has on this host.
+LIVE_ACCOUNT_REBOUND = "live_account_rebound"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
 #: A cutover restarts the live container, and a lead run executes inside it, so a swap defers while one runs.
 LEAD_RUNNING = "lead_running"

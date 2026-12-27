@@ -1908,3 +1908,28 @@ def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings
     assert failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
     store.bodies["checks/agent-wiki-gen/latest.json"] = {**envelope, "ran_at": "2026-12-26T20:23:00"}
     assert not failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
+
+
+def test_a_kept_release_staged_on_another_host_starts_under_the_accounts_number_here(tmp_path, settings, deployment,
+                                                                                      monkeypatch):
+    """A state folder moved to a host where the agent's account has another number: the kept release's unit and secret
+    refs still named the old one, so the container's user could not open its own state database."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    systemd, release = Systemd(local=True), "rel:" + "c" * 64
+    runtime = box(tmp_path, settings, deployment, systemd)
+    swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
+    staged = swap.release_dir(tmp_path, release)
+    (staged / "jobs").mkdir(parents=True)
+    old = f"[Container]\n{live.userns(deployment.image_uid, 30, 31)}\n"
+    (staged / Path(deployment.quadlet_path).name).write_text(old)
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": 30, "gid": 31, "parameters": {}})
+    # As after a move: the unit file came along with the old numbers, and the unit keeps failing.
+    Path(deployment.quadlet_path).write_text(old)
+    assert runtime.ensure_running(PIN) == swap.LIVE_ACCOUNT_REBOUND
+    fixed = f"[Container]\n{live.userns(deployment.image_uid, 40, 41)}\n"
+    assert Path(deployment.quadlet_path).read_text() == fixed == (staged / Path(deployment.quadlet_path).name).read_text()
+    assert json.loads((staged / "secrets.json").read_text())["uid"] == 40 and systemd.active
+    # Once right, a stopped unit is only restarted.
+    systemd.active = False
+    assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED

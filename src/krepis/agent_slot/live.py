@@ -77,6 +77,20 @@ def hook_command(python: str, module: str, *args: str) -> str:
 START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
 
 
+#: The rendered unit's user mapping: the image's user runs as the host account's uid and gid. The numbers are the
+#: account's on the host that rendered it, so a kept release moved to another host can name a stale account number.
+USERNS = re.compile(r"^UserNS=auto:uidmapping=(\d+):(\d+):1,gidmapping=(\d+):(\d+):1$", re.MULTILINE)
+
+
+def userns(image_uid: int, uid: int, gid: int) -> str:
+    return f"UserNS=auto:uidmapping={image_uid}:{uid}:1,gidmapping={image_uid}:{gid}:1"
+
+
+def rebound(unit: str, *, image_uid: int, uid: int, gid: int) -> str:
+    """The unit with its user mapping set to the account's current numbers; a unit without one (a bundle unit) as is."""
+    return USERNS.sub(userns(image_uid, uid, gid), unit)
+
+
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
             tasks_max: int, config: Path, role: Path, deployment: LiveSettings, umount: str,
             image_spec: Path, refs: Path | None = None, targets: list[str] | None = None,
@@ -118,7 +132,7 @@ StartLimitBurst=20
 Image={image}
 Pull=never
 ContainerName={deployment.container_name}
-UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1
+{userns(deployment.image_uid, uid, gid)}
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
@@ -256,10 +270,7 @@ class BoxRuntime:
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)
         memory_max, tasks_max = self._limits(first)
-        try:
-            identity = pwd.getpwnam(self.deployment.account)
-        except KeyError:
-            raise swap.Refused("the agent's account does not exist on this host") from None
+        identity = self._identity()
         parameter_refs = {**manifest.secrets, **manifest.live_secrets}
         # Names only: the unit's ExecStartPre reads the values from SSM onto a ramfs.
         refs = image_dir / "secrets.json"
@@ -276,6 +287,45 @@ class BoxRuntime:
                           proc_unmask=manifest.proc_unmask)
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         self._back_up(image_dir, first)
+
+    def _identity(self) -> pwd.struct_passwd:
+        try:
+            return pwd.getpwnam(self.deployment.account)
+        except KeyError:
+            raise swap.Refused("the agent's account does not exist on this host") from None
+
+    def _rebind(self, release: str, unit: str) -> str:
+        """The release's unit, and its secret refs, set to the account's numbers on this host. A kept release keeps
+        the numbers of the host that staged it; where the account's number differs (a moved state folder), the
+        container's user could not open its own state. Both staged files are rewritten, so the release stays right."""
+        if not USERNS.search(unit):
+            return unit
+        identity = self._identity()
+        fixed = rebound(unit, image_uid=self.deployment.image_uid, uid=identity.pw_uid, gid=identity.pw_gid)
+        staged = swap.release_dir(self.root, release)
+        refs = staged / "secrets.json"
+        held = object_file(refs) if refs.is_file() else {}
+        if fixed == unit and (not held or (held.get("uid"), held.get("gid")) == (identity.pw_uid, identity.pw_gid)):
+            return unit
+        match = USERNS.search(unit)
+        assert match is not None
+        print(json.dumps({"event": "agent_account_rebound", "agent": self.agent, "release": release,
+                          "from_uid": int(match.group(2)), "to_uid": identity.pw_uid}))
+        atomic_text(staged / Path(self.deployment.quadlet_path).name, fixed)
+        if held:
+            swap.atomic_json(refs, {**held, "uid": identity.pw_uid, "gid": identity.pw_gid})
+        return fixed
+
+    def _stale(self, release: str | None) -> bool:
+        """Whether the installed unit maps the container's user to a number the account no longer has."""
+        installed = Path(self.deployment.quadlet_path)
+        if release is None or not installed.is_file():
+            return False
+        match = USERNS.search(installed.read_text())
+        if match is None:
+            return False
+        identity = self._identity()
+        return (int(match.group(2)), int(match.group(4))) != (identity.pw_uid, identity.pw_gid)
 
     def _stage_timers(self, image_dir: Path, jobs: dict[str, str]) -> None:
         """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
@@ -342,6 +392,8 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
+        if release is not None:
+            unit = self._rebind(release, unit)
         # The retained bundle has no jobs; a release's timers are those it staged.
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
@@ -424,8 +476,9 @@ class BoxRuntime:
         # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
         release = cast("str | None", swap.read_pointer(self.root).get("current"))
         lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
+        stale = self._stale(release)
         try:
-            if lost:
+            if lost or stale:
                 self.activate(release)
             else:
                 self._start()
@@ -433,7 +486,7 @@ class BoxRuntime:
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
         if not self._active():
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
-        return swap.LIVE_UNIT_RESTORED if lost else swap.LIVE_UNIT_RESTARTED
+        return swap.LIVE_ACCOUNT_REBOUND if stale else swap.LIVE_UNIT_RESTORED if lost else swap.LIVE_UNIT_RESTARTED
 
     def health(self, since: float) -> str | None:
         status = _checked(self.run, ["systemctl", "show", self.deployment.unit,
