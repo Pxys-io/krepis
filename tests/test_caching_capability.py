@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from krepis.router import _caching_flags
+from krepis.router import caching_flags
 
 
 EXPLICIT = {"capabilities": {"prompt_caching": True, "automatic_prefix_caching": False}}
@@ -20,17 +20,17 @@ NEITHER = {"capabilities": {"prompt_caching": False, "automatic_prefix_caching":
 
 class TestCachingFlags:
     def test_explicit_breakpoints(self):
-        assert _caching_flags(EXPLICIT) == (True, False)
+        assert caching_flags(EXPLICIT) == (True, False)
 
     def test_automatic_prefix(self):
-        assert _caching_flags(AUTOMATIC) == (False, True)
+        assert caching_flags(AUTOMATIC) == (False, True)
 
     def test_neither(self):
-        assert _caching_flags(NEITHER) == (False, False)
+        assert caching_flags(NEITHER) == (False, False)
 
     def test_missing_capabilities_block_is_no_caching(self):
-        assert _caching_flags({}) == (False, False)
-        assert _caching_flags({"capabilities": None}) == (False, False)
+        assert caching_flags({}) == (False, False)
+        assert caching_flags({"capabilities": None}) == (False, False)
 
     def test_both_true_resolves_to_automatic_not_explicit(self):
         """The invalid state must never yield "send markers".
@@ -42,14 +42,14 @@ class TestCachingFlags:
         both = {"id": "kimi-k3-direct",
                 "capabilities": {"prompt_caching": True,
                                  "automatic_prefix_caching": True}}
-        assert _caching_flags(both) == (False, True)
+        assert caching_flags(both) == (False, True)
 
     def test_both_true_warns(self, caplog):
         both = {"id": "glm-5.2-direct",
                 "capabilities": {"prompt_caching": True,
                                  "automatic_prefix_caching": True}}
         with caplog.at_level("WARNING"):
-            _caching_flags(both)
+            caching_flags(both)
         assert "mutually exclusive" in caplog.text
         assert "glm-5.2-direct" in caplog.text
 
@@ -64,7 +64,7 @@ class TestCachingMechanismEnum:
         ("none", (False, False)),
     ])
     def test_enum_is_honored(self, mechanism, expected):
-        assert _caching_flags({"capabilities": {"caching_mechanism": mechanism}}) == expected
+        assert caching_flags({"capabilities": {"caching_mechanism": mechanism}}) == expected
 
     def test_enum_wins_over_contradicting_legacy_booleans(self):
         entry = {"capabilities": {
@@ -72,10 +72,10 @@ class TestCachingMechanismEnum:
             "prompt_caching": True,
             "automatic_prefix_caching": False,
         }}
-        assert _caching_flags(entry) == (False, True)
+        assert caching_flags(entry) == (False, True)
 
     def test_legacy_booleans_used_when_enum_absent(self):
-        assert _caching_flags(EXPLICIT) == (True, False)
+        assert caching_flags(EXPLICIT) == (True, False)
 
 
 class TestGroupCapabilityComesFromPrimary:
@@ -87,12 +87,12 @@ class TestGroupCapabilityComesFromPrimary:
         primary would get markers it does not accept.
         """
         chain = [AUTOMATIC, NEITHER, EXPLICIT, NEITHER]
-        primary_explicit, primary_automatic = _caching_flags(chain[0])
+        primary_explicit, primary_automatic = caching_flags(chain[0])
         assert primary_explicit is False, "primary must not inherit a fallback's capability"
         assert primary_automatic is True
 
         # The old behaviour, kept here as the thing we must NOT do:
-        any_explicit = any(_caching_flags(e)[0] for e in chain)
+        any_explicit = any(caching_flags(e)[0] for e in chain)
         assert any_explicit is True
         assert any_explicit != primary_explicit, (
             "this asymmetry IS the bug — any() over the chain disagrees with "
@@ -100,7 +100,7 @@ class TestGroupCapabilityComesFromPrimary:
         )
 
     def test_primary_with_explicit_caching_is_reported(self):
-        assert _caching_flags([EXPLICIT, AUTOMATIC][0]) == (True, False)
+        assert caching_flags([EXPLICIT, AUTOMATIC][0]) == (True, False)
 
 
 class TestCapabilityGate:

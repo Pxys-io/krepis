@@ -16,11 +16,8 @@ where the value is missing.
 
 from __future__ import annotations
 
-import argparse
-import json
 import re
-import sys
-from typing import Final, Optional, Sequence
+from typing import Final, Optional
 
 #: The only two classifications. Consumers match on these words.
 OOM: Final[str] = "OOM"
@@ -200,111 +197,3 @@ def format_cause(
     if clipped:
         return "{} — {}".format(head, clipped)
     return "{} — no kill line survived in the captured output".format(head)
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """``classify`` for shell launchers.
-
-    Exit 0 when a resource kill is classified, with the cause line on stdout;
-    3 when it is not::
-
-        if cause=$(... classify --stage "$S" --rc "$rc" --log "$L"); then
-            echo "$cause" >&2
-        fi
-
-    An unreadable log is reported on stderr and does not change the exit code.
-    """
-    parser = argparse.ArgumentParser(
-        prog="python -m krepis.resource_kill",
-        description=(
-            "Classify a terminal failure as an OOM / TIMEOUT resource kill and "
-            "render the operator-facing cause line."
-        ),
-    )
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("classify", help="Classify and render a cause line.")
-    p.add_argument("--stage", required=True, help="Stage name for the cause line.")
-    p.add_argument("--rc", type=int, default=None, help="Observed return code.")
-    p.add_argument("--status", default=None, help="SSM terminal status, if any.")
-    p.add_argument(
-        "--log",
-        default=None,
-        help="Path to a captured log to scan for a kill line ('-' for stdin).",
-    )
-    p.add_argument(
-        "--tail-bytes",
-        type=int,
-        default=64 * 1024,
-        help="Bytes of --log to scan, from the END (default: 65536).",
-    )
-    p.add_argument("--limit", default=None, help="The resource limit that was hit.")
-    p.add_argument("--observed", default=None, help="The observed value, if known.")
-    p.add_argument("--json", action="store_true", help="Emit a JSON object.")
-
-    args = parser.parse_args(argv)
-
-    text = None
-    if args.log == "-":
-        text = sys.stdin.read()
-    elif args.log:
-        try:
-            with open(args.log, "rb") as fh:
-                try:
-                    fh.seek(-abs(args.tail_bytes), 2)
-                except OSError:
-                    fh.seek(0)
-                text = fh.read().decode("utf-8", errors="replace")
-        except OSError as exc:
-            # The return code and status still classify without the log.
-            print(
-                "resource_kill: could not read {!r} ({}); "
-                "classifying from rc/status only".format(args.log, exc),
-                file=sys.stderr,
-            )
-
-    kill_line = find_kill_line(text)
-    classification = classify(
-        returncode=args.rc, status=args.status, kill_line=kill_line
-    )
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "classification": classification,
-                    "stage": args.stage,
-                    "returncode": args.rc,
-                    "status": args.status,
-                    "kill_line": kill_line,
-                    "cause": (
-                        format_cause(
-                            classification=classification,
-                            stage=args.stage,
-                            returncode=args.rc,
-                            kill_line=kill_line,
-                            limit=args.limit,
-                            observed=args.observed,
-                        )
-                        if classification
-                        else None
-                    ),
-                }
-            )
-        )
-        return 0 if classification else 3
-    if not classification:
-        return 3
-    print(
-        format_cause(
-            classification=classification,
-            stage=args.stage,
-            returncode=args.rc,
-            kill_line=kill_line,
-            limit=args.limit,
-            observed=args.observed,
-        )
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -271,13 +271,15 @@ def outcome(document: str) -> tuple[list[str], dict[str, object]]:
     return [str(target) for target in cast(list[object], reached)], cast(dict[str, object], router)
 
 
-def probe(run: Runner, *, podman: str, container: str, config: str) -> Isolation:
+def probe(run: Runner, *, podman: str, container: str, config: str, exec_timeout: float = EXEC_TIMEOUT_S) -> Isolation:
     """Check the guard table, then try each target from inside the running container. `podman exec`
     runs in the container's network namespace, so its packets enter from the bridge. `config` is
     the agent's config inside the container; its `router.base_url` names the router.
 
     It never raises: a step that fails is a fixed reason code, so the health record is always
-    published. A guard that is not loaded whole is `failed`; any other step is `degraded`."""
+    published. A guard that is not loaded whole is `failed`; any other step is `degraded`. `exec_timeout` bounds
+    the probe inside the container: the health unit's default fits its start timeout, and a caller with no such
+    limit passes a wider one."""
     failed: list[str] = []
     degraded: list[str] = []
     details: dict[str, object] = {}
@@ -293,7 +295,7 @@ def probe(run: Runner, *, podman: str, container: str, config: str) -> Isolation
             details["probed"] = len(targets)
             output = step(run, [podman, "exec", container, "node", "-e", PROBE,
                                 json.dumps({"targets": targets, "config": config})],
-                          timeout=EXEC_TIMEOUT_S, refused=PROBE_FAILED)
+                          timeout=exec_timeout, refused=PROBE_FAILED)
         reached, router = outcome(output)
     except Refused as refused:
         return Isolation(tuple(failed), tuple(dict.fromkeys([*degraded, refused.code])), details)

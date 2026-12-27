@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "models": [
         *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
-           "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
+           "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
         {"id": "one", "provider": "openai", "model": "m", "status": "active", "route": "egress_proxy", "api_base": provider,
          "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}]}))
     for name in ("rpm.json", "settings.json"):
@@ -171,6 +171,8 @@ with tempfile.TemporaryDirectory() as folder:
                                json={"model": model, "no-log": True, **ask})  # the caller asks not to be counted
         check((answer.status_code, len(received)) == ((200, 1) if served else (429, 0)),
               f"{model}, when two and three share $3: {answer.status_code}")
+        check(received == [] or ("cache_control" in received[0]) == (model != "one" and model != "med"),
+              f"{model}: only what goes to Claude is marked to be cached")
         time.sleep(1)  # litellm adds the cost up after it has answered
     received.clear()
     known = requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]

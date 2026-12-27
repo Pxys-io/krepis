@@ -16,6 +16,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
@@ -52,7 +53,17 @@ def agens_line(stdout: str) -> dict[str, object] | None:
 #: Agens's (pino) level numbers for a warning and worse, and the fixed fields kept from such a line: codes and ids only,
 #: never message text, so a failure's cause reaches the journal without a rerun and without anything private.
 WARN_LEVEL = 40
-WARNING_FIELDS = ("event", "error", "reason", "track", "fire", "step", "proposal")
+#: `code`, `name` and `exit` say why a step failed: a system error code, an error class and an exit status. Each is
+#: kept only in that shape (CAUSE), so no free text enters the record; Agens's free-text lines (such as `unmatched`)
+#: stay in its own log.
+WARNING_FIELDS = ("event", "error", "reason", "track", "fire", "step", "proposal", "code", "name", "exit")
+#: A system error code or error class (`EACCES`, `TypeError`).
+TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+CAUSE: dict[str, Callable[[object], bool]] = {
+    "code": lambda v: isinstance(v, str) and TOKEN.fullmatch(v) is not None,
+    "name": lambda v: isinstance(v, str) and TOKEN.fullmatch(v) is not None,
+    "exit": lambda v: v is None or type(v) is int,
+}
 #: The last warnings kept: enough for every fire a check names, bounded so one bad run cannot flood the journal.
 MAX_WARNINGS = 8
 
@@ -71,7 +82,8 @@ def agens_warnings(stdout: str) -> list[dict[str, object]]:
         entry = cast(dict[str, object], row)
         level = entry.get("level")
         if type(level) is int and level >= WARN_LEVEL:
-            kept.append({key: entry[key] for key in WARNING_FIELDS if key in entry})
+            kept.append({key: entry[key] for key in WARNING_FIELDS
+                         if key in entry and CAUSE.get(key, lambda _: True)(entry[key])})
     return kept[-MAX_WARNINGS:]
 
 

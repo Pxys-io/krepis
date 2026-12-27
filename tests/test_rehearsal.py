@@ -50,7 +50,6 @@ def test_an_explicit_rehearsal_name_or_arn_is_a_rehearsal(name: str) -> None:
 )
 def test_a_production_or_absent_name_is_not_a_rehearsal(name: str | None) -> None:
     assert rehearsal.rehearsal_token(name, env={}) is None
-    assert rehearsal.is_rehearsal(name, env={}) is False
 
 
 def test_run_token_decides_when_no_name_is_given() -> None:

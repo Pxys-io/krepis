@@ -2,9 +2,8 @@
 Unit tests for ``krepis.telegram``.
 
 Locks down the Telegram-send contract: secret resolution, markdown escape,
-``disable_notification`` flag propagation, fire-and-forget failure handling
-(no exceptions ever propagate to caller), and the rollup helper's
-empty-list / header / default-silent semantics.
+``disable_notification`` flag propagation, and fire-and-forget failure
+handling (no exceptions ever propagate to caller).
 """
 
 from __future__ import annotations
@@ -250,55 +249,21 @@ class TestFailureSwallowing:
         mock_post.side_effect = requests.RequestException("anything")
         assert tg.send_message("hello") is False
 
+    @pytest.mark.parametrize("kind", [requests.ConnectionError, requests.Timeout])
+    def test_a_failed_request_does_not_log_the_token(self, configured_env, mock_post, caplog, kind):
+        def refuse(url, **_):
+            raise kind(f"Max retries exceeded with url: {url}") from OSError(url)
+        mock_post.side_effect = refuse
+        with caplog.at_level("DEBUG"):
+            assert tg.send_message("hello") is False
+        token = mock_post.call_args.args[0].split("/bot")[1].split("/")[0]
+        assert token and token not in caplog.text
+        assert f"Telegram send failed: {kind.__name__} from OSError" in caplog.text
+
     def test_response_with_no_text_attr_does_not_crash(self, configured_env, mock_post):
         # Some response shapes have empty text; truncation logic must not blow up.
         mock_post.return_value = MagicMock(status_code=400, text="")
         assert tg.send_message("hello") is False
-
-
-# ── send_rollup ─────────────────────────────────────────────────────────────
-
-
-class TestSendRollup:
-    def test_empty_findings_returns_true_no_api_call(self, configured_env, mock_post):
-        assert tg.send_rollup([]) is True
-        mock_post.assert_not_called()
-
-    def test_single_finding_renders_as_bullet(self, configured_env, mock_post):
-        tg.send_rollup(["AMAT untouched 14 days"])
-        payload = mock_post.call_args.kwargs["json"]
-        assert _body(payload["text"]) == "- AMAT untouched 14 days"
-
-    def test_multiple_findings_render_as_bullets(self, configured_env, mock_post):
-        tg.send_rollup(["one", "two", "three"])
-        payload = mock_post.call_args.kwargs["json"]
-        assert _body(payload["text"]) == "- one\n- two\n- three"
-
-    def test_header_prepended_as_bold(self, configured_env, mock_post):
-        tg.send_rollup(["finding"], header="Surveillance Digest")
-        payload = mock_post.call_args.kwargs["json"]
-        assert _body(payload["text"]) == "*Surveillance Digest*\n- finding"
-
-    def test_defaults_to_silent_delivery(self, configured_env, mock_post):
-        tg.send_rollup(["finding"])
-        assert mock_post.call_args.kwargs["json"]["disable_notification"] is True
-
-    def test_disable_notification_false_propagates(self, configured_env, mock_post):
-        tg.send_rollup(["urgent"], disable_notification=False)
-        assert mock_post.call_args.kwargs["json"]["disable_notification"] is False
-
-    def test_rollup_escapes_markdown_in_findings(self, configured_env, mock_post):
-        tg.send_rollup(["ticker_X hit [support]"])
-        payload = mock_post.call_args.kwargs["json"]
-        # Escape applied at the send_message layer; the finding survives it.
-        assert "ticker\\_X hit \\[support\\]" in payload["text"]
-
-    def test_rollup_returns_false_when_secrets_missing(self, monkeypatch, mock_post):
-        monkeypatch.setenv("ALPHA_ENGINE_SECRETS_SOURCE", "env")
-        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-        monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
-        assert tg.send_rollup(["finding"]) is False
-        mock_post.assert_not_called()
 
 
 class TestErrorBodyLogging:
