@@ -239,16 +239,19 @@ def check_id_for(context: str) -> str:
 def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
     """What to say of the entries out of credit, the groups that serve nothing and those whose depth is *unknown*."""
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
+    empty_clause = f"group(s) {', '.join(empty)} can serve NOTHING" if empty else ""
+    unknown_clause = f"group(s) {', '.join(unknown)} could not be measured" if unknown else ""
     if empty:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
                   for m in cast("list[Mapping[str, object]]", g["non_serving"])}
         action = ("fund the provider today, or rule on dropping the group" if causes == {"unfunded"}
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
-        head = f"group(s) {', '.join(empty)} can serve NOTHING" + (f"; {issue}" if issue else "")
+        head = "; ".join(part for part in (empty_clause, unknown_clause, issue) if part)
         return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
                       impact=f"every call routed to {', '.join(empty)} fails now")
     if unknown:
-        return Notice(issue=f"router: group(s) {', '.join(unknown)} could not be measured" + (f"; {issue}" if issue else ""),
+        head = "; ".join(part for part in (unknown_clause, issue) if part)
+        return Notice(issue=f"router: {head}",
                       impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
                       action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
     return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
