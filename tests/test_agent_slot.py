@@ -1851,6 +1851,16 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                "agens": {"event": "wiki_push_refused", "error": "non_fast_forward", "msg": "text"},
                                "agens_warnings": [{"event": "lead_silent", "fire": "f1"}], "detail": "free text"}
     now = datetime(2026, 12, 26, tzinfo=timezone.utc)
+    # A lead whose sandbox could not start (2026-12-27) said only bash_sandbox_unavailable off the box: its system
+    # error is published with it, and the free-text bubblewrap line is not.
+    sandbox = {**line, "agens_warnings": [{"event": "bash_sandbox_unavailable", "code": "EACCES", "exit": 1,
+                                           "name": "Error"}] * 8 + [{"event": "lead_silent"}]}
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-lead-gen",
+                                                label="Gen lead", cadence_minutes=60, line=sandbox, now=now)
+    published = [f["detail"] for f in cast("list[dict[str, str]]",
+                                           store.bodies["checks/agent-lead-gen/latest.json"]["findings"])
+                 if f["key"] == "agens_warning"]
+    assert published == ["bash_sandbox_unavailable(code=EACCES name=Error exit=1) x8", "lead_silent"]
     assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
                                                 label="Gen wiki", cadence_minutes=60, line=line, now=now)
     envelope = store.bodies["checks/agent-wiki-gen/latest.json"]
@@ -1858,7 +1868,7 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
     findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]", envelope["findings"])}
     assert findings == {"reason": "wiki_publish_failed", "step": "publish", "exit_code": "2",
                         "agens_event": "wiki_push_refused", "agens_error": "non_fast_forward",
-                        "agens_warnings": "lead_silent"}
+                        "agens_warning": "lead_silent"}
     # A run that published its own verdict keeps it; a failed write leaves the stop hook's envelope.
     assert not publish_agens_health.publish_failure(_Puts(), settings, _envelope, check_id="x", label="x",
                                                     cadence_minutes=60, line={**line, "verdict_published": True},
@@ -1917,3 +1927,16 @@ def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings
     assert failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
     store.bodies["checks/agent-wiki-gen/latest.json"] = {**envelope, "ran_at": "2026-12-26T20:23:00"}
     assert not failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
+
+
+def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_record():
+    """A lead run stopped at the sandbox probe with EACCES, but the kept warning dropped the code: the cause was unseen."""
+    from krepis.agent_slot import job
+    line = ('{"level": 50, "event": "bash_sandbox_unavailable", "step": "probe", "exit": null, "reason": "other", '
+            '"error": "unexpected_error", "name": "Error", "code": "EACCES", "msg": "free text", '
+            '"unmatched": "free text"}\n'
+            '{"level": 40, "event": "lead_silent", "code": "not a token", "name": 3, "exit": "1"}')
+    assert job.agens_warnings(line) == [{"event": "bash_sandbox_unavailable", "error": "unexpected_error",
+                                        "reason": "other", "step": "probe", "code": "EACCES", "name": "Error",
+                                        "exit": None}, {"event": "lead_silent"}]
+
