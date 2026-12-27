@@ -86,6 +86,11 @@ def write(directory: Path, secrets: dict[str, str], resolve: Callable[[str], str
             value = literal[target] if target in literal else resolve(parameter).strip()
             if not value:
                 raise ValueError("empty parameter")
+            # A value of several lines is a text file (a PEM or OpenSSH key), and a text file's last line ends with a
+            # line break (POSIX): OpenSSH refuses a key without it ("error in libcrypto"), and the strip above
+            # removes the one the store may have kept. A one-line token stays byte-exact, since readers use it whole.
+            if "\n" in value:
+                value += "\n"
             path = directory / target
             path.unlink(missing_ok=True)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
