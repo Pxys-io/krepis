@@ -40,8 +40,13 @@ MAX_BUNDLE = 4 << 20
 MAX_RESULT = 128 << 10
 #: Agens ends a run by `leads.run.timeout_s`, at most an hour; this is the backstop past it.
 RUN_LIMIT_S = 3600 + 5 * 60
+#: Each `podman exec` of the isolation probes before a run. The health unit's 30 s bound fits its start timeout; a run
+#: has an hour ahead of it, and on 12-27 two runs that started together on a busy two-core server both hit 30 s
+#: (network_probe_timeout) while the same probe passed in the health unit minutes before and after. The bound only
+#: ends a hung exec, so it is wide.
+EXEC_TIMEOUT_S = 180
 #: Before the run: the container inspect, the network probe and the AWS probe, each under its own timeout.
-SETUP_S = 60 + network.PROBE_BUDGET_S + network.EXEC_TIMEOUT_S
+SETUP_S = 60 + network.PROBE_BUDGET_S - network.EXEC_TIMEOUT_S + 2 * EXEC_TIMEOUT_S
 #: One bot call: the bot client's answer timeout, plus its two STS calls, each under boto's default 60 s
 #: connect and read timeouts and its legacy retry mode's five attempts.
 BOT_CALL_S = 330 + 2 * 5 * (60 + 60)
@@ -255,11 +260,12 @@ def _object(folder: int, name: str, code: str) -> dict[str, object]:
 
 def isolated(command: Runner, *, podman: str, container: str, config: str) -> dict[str, object]:
     """Refuse unless the live container reaches no host address and no metadata service, and sees no AWS credential."""
-    found = network.probe(command, podman=podman, container=container, config=config)
+    found = network.probe(command, podman=podman, container=container, config=config,
+                          exec_timeout=EXEC_TIMEOUT_S)
     if found.failed or found.degraded:
         raise Refused("isolation_unproven", failed=list(found.failed), degraded=list(found.degraded))
     try:
-        seen = command([podman, "exec", container, "node", "-e", AWS_PROBE], timeout=network.EXEC_TIMEOUT_S)
+        seen = command([podman, "exec", container, "node", "-e", AWS_PROBE], timeout=EXEC_TIMEOUT_S)
         row = cast(dict[str, list[str]], json.loads(seen.stdout))
         env, files = list(row["env"]), list(row["files"])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
