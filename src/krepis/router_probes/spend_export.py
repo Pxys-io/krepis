@@ -276,6 +276,7 @@ class Day:
         self.unrouted: Counter[str] = Counter()
         self.removed = 0
         self.groups: dict[str, Counter[str]] = {}
+        self.probe_groups: set[str] = set()
         self.chaos: set[str] = set()
         self.zero: dict[str, Counter[str]] = {}
         self.scan_times: list[float] = []
@@ -295,6 +296,7 @@ class Day:
         if route:
             if self.probe_consumer is not None and r.get("consumer") == self.probe_consumer:
                 self.probe_calls += 1
+                self.probe_groups.add(route.group)
             else:
                 self._traffic(route, r)
         try:
@@ -437,12 +439,14 @@ class Grades:
 
     def close(self, account: Account) -> list[Record]:
         removed = {name for name, last in self.last_served.items() if last < max(self.days, default=last)}
+        graded: list[Record] = []
         for d in self.days.values():
             d.settle(removed)
-        graded = [grade_day(account, day) for day in self.days.values()]
-        # Nothing is owed for a group nobody called, but the check says which they were.
-        return [{**d, "groups_without_calls": sorted(
-            set(self.registry.groups) - set(cast(Record, d["groups"])) - set(cast(Record, d["low_traffic"])))} for d in graded]
+            record = grade_day(account, d)
+            # The probe also asks for model IDs that are groups of their own.
+            record["groups_without_calls"] = sorted((set(self.registry.groups) | d.probe_groups) - d.groups.keys())
+            graded.append(record)
+        return graded
 
 
 def _dumps(value: object) -> str:

@@ -1390,11 +1390,14 @@ def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_n
     assert "gone-group" not in out and "please answer" not in out
 
 
-def test_probe_calls_alone_are_not_callers_calls(tmp_path):
-    payload, code, found, _ = _export(tmp_path, [_spend("upstream_failed", app="probe")] * 17, probe_consumer="probe")
+@pytest.mark.parametrize("group", ["low", "alpha"])
+def test_probe_calls_alone_are_not_callers_calls(tmp_path, group):
+    calls = [_spend("upstream_failed", asked=group, app="probe")] * 17
+    payload, code, found, _ = _export(tmp_path, calls, probe_consumer="probe")
     day = payload["days"][0]
     assert (code, found, day["probe_calls"]) == (0, {}, 17)
-    assert "low" in day["groups_without_calls"] and "low" not in day["groups"] and "low" not in day["low_traffic"]
+    assert group in day["groups_without_calls"] and group not in day["groups"] and group not in day["low_traffic"]
+    assert (day["calls_read"], day["calls_graded"]) == (17, 17)
 
 
 def test_probe_failures_do_not_inflate_a_callers_failures(tmp_path):

@@ -76,7 +76,7 @@ class RouterProbeSettings(_Strict):
     request_timeout_s: float = Field(gt=0, le=600)
     #: Console page an alert links to; omitted means alerts carry the record URI only.
     details_url: Optional[str] = None
-    #: The router's name for the probe's own calls; omitted means none is left out of caller traffic.
+    #: The consumer whose calls the spend export counts in probe_calls and leaves out of caller traffic.
     probe_consumer: Optional[str] = None
     #: Subscription CLI lanes probed under their own identity: agent id -> flags
     #: inserted after ``exec`` in the router's argv.
