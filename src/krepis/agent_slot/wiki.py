@@ -49,11 +49,10 @@ from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import lead, network, secret_files
+from . import lead, network, secret_files, slot
 from .job import agens_line
 
 if TYPE_CHECKING:
-    from . import slot
     from .image import Runner
     from .publish_agens_health import BuildEnvelope
     from .settings import LiveSettings, Settings
@@ -287,8 +286,9 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
                       git_env, hosts)
         if synced.returncode == DIVERGED:
             return failed("wiki_mirror_diverged")
+        # git's own words go in the journal line only: the published envelope carries codes, never free text.
         if synced.returncode != 0:
-            return failed("wiki_sync_failed", exit_code=synced.returncode)
+            return failed("wiki_sync_failed", exit_code=synced.returncode, git_error=slot.error_lines(synced)[:400])
         published = step("publish", {}, [*shell, MERGE, "publish", KEY_REPO_MOUNT, mirror, repo_path, *entrypoint,
                                           "wiki", "publish-reports", "--config", deployment.config_target,
                                           "--run-id", run_id],
@@ -311,7 +311,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     if pushed.returncode == DIVERGED:
         return failed("wiki_mirror_diverged")
     if pushed.returncode != 0:
-        return failed("wiki_push_failed", exit_code=pushed.returncode)
+        return failed("wiki_push_failed", exit_code=pushed.returncode, git_error=slot.error_lines(pushed)[:400])
     published_count = reported.get("published") if reported is not None else None
     if merged is None:
         # The nightly record covers the job; an hourly run that fails pages through the unit's stop hook.
@@ -345,7 +345,6 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
     from . import context as ctx
-    from . import slot
     from .publish_agens_health import load_builder
     from .settings import Settings
 

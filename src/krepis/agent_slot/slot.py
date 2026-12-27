@@ -413,13 +413,17 @@ def slot_secrets(agent: str, secrets: dict[str, str], resolve: Callable[[str], s
 LINE_CHARS = 110
 
 
+def error_lines(proc: subprocess.CompletedProcess[str]) -> str:
+    """A failed process's own words, cut to fit a record: the first error lines even when teardown adds
+    diagnostic noise, and the last."""
+    lines = [line.strip()[:LINE_CHARS] for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip()]
+    kept = lines if len(lines) <= 3 else [*lines[:2], "...", lines[-1]]
+    return " | ".join(kept)
+
+
 def _ok(proc: subprocess.CompletedProcess[str], what: str) -> str:
-    """Keep the first error lines even when teardown adds diagnostic noise."""
     if proc.returncode != 0:
-        lines = [line.strip()[:LINE_CHARS] for line in (proc.stderr or proc.stdout or "").splitlines()
-                 if line.strip()]
-        kept = lines if len(lines) <= 3 else [*lines[:2], "...", lines[-1]]
-        raise StepFailed(f"{what} exited {proc.returncode}: {' | '.join(kept)}"[:400])
+        raise StepFailed(f"{what} exited {proc.returncode}: {error_lines(proc)}"[:400])
     return proc.stdout.strip()
 
 
