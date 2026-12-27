@@ -188,7 +188,7 @@ def _check_fallback_transition(
     primary: str,
     cause: str,
 ) -> str | None:
-    """Claim each group transition once across processes before announcing it."""
+    """Claim a group transition across processes and confirm it on delivery."""
     try:
         from krepis import _dedup, alerts
 
@@ -221,10 +221,11 @@ def _check_fallback_transition(
             outcome = alerts.publish_clear(
                 message, source=FALLBACK_ALERT_SOURCE, identity_key=identity,
             )
-        if not outcome.any_ok:
-            raise RuntimeError("no delivery surface accepted the alert")
+        sent = outcome.any_ok
         if settle is not None:
-            settle(True)
+            settle(sent)
+        if not sent:
+            raise RuntimeError("no delivery surface accepted the alert")
         return None
     except Exception as exc:  # noqa: BLE001 - the LLM call has already succeeded
         detail = f"{type(exc).__name__}: {exc}"

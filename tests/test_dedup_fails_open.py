@@ -226,6 +226,13 @@ def test_state_claim_expires_until_settled(
     assert no_settle is None
 
     _freeze_now(monkeypatch, now + timedelta(minutes=5))
+    clear_claimed, reason, no_settle = _dedup.claim_state_marker(
+        BUCKET, KEY, dedup_key="k", state=False,
+    )
+    assert clear_claimed is False
+    assert reason == "episode state unchanged"
+    assert no_settle is None
+
     retried, _, retry_settle = _dedup.claim_state_marker(
         BUCKET, KEY, dedup_key="k", state=True,
     )

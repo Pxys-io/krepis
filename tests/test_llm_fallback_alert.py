@@ -6,6 +6,7 @@ import json
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from botocore.exceptions import ClientError
@@ -111,6 +112,27 @@ def test_failed_clear_alert_retries_after_five_minutes(
     _freeze_now(monkeypatch, now + timedelta(days=30))
     assert _check(False) is None
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failed_state", [True, False])
+def test_reversal_after_failed_delivery_needs_no_announcement(
+    fallback_marker, monkeypatch: pytest.MonkeyPatch, failed_state: bool,
+) -> None:
+    now = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
+    _freeze_now(monkeypatch, now)
+    if not failed_state:
+        assert _check(True) is None
+
+    failed = Mock(return_value=SimpleNamespace(any_ok=False))
+    reverse = Mock(return_value=SimpleNamespace(any_ok=True))
+    monkeypatch.setattr(alerts, "publish", failed if failed_state else reverse)
+    monkeypatch.setattr(alerts, "publish_clear", reverse if failed_state else failed)
+
+    assert "no delivery surface" in (_check(failed_state) or "")
+    _freeze_now(monkeypatch, now + timedelta(minutes=5))
+    assert _check(not failed_state) is None
+    reverse.assert_not_called()
+    failed.assert_called_once()
 
 
 def test_keyboard_interrupt_leaves_a_claim_the_next_call_takes_over(

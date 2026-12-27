@@ -264,6 +264,10 @@ def _held(
             if state is not None:
                 return "another sender holds the transition claim"
             return "another sender holds the chat claim"
+        # A lease records the attempted transition. For a boolean state,
+        # the opposite value is still the last announced state.
+        if state is not None and payload.get("state") is not state:
+            return "episode state unchanged"
         return None
     if state is not None:
         if payload.get("state") is state:
