@@ -24,7 +24,7 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from datetime import datetime, timezone
 from typing import Callable, Optional, Protocol, TypedDict, TypeVar, cast
 
@@ -87,7 +87,8 @@ class JSONFormatter(logging.Formatter):
             "msg": record.getMessage(),
         }
         if record.exc_info and record.exc_info[0] is not None:
-            entry["exc"] = self.formatException(record.exc_info)
+            # SecretsRedactingFilter leaves the cleaned traceback here.
+            entry["exc"] = record.exc_text or self.formatException(record.exc_info)
         if hasattr(record, "ctx"):
             entry["ctx"] = getattr(record, "ctx")
         return json.dumps(entry, default=str)
@@ -124,6 +125,11 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # GitHub tokens, classic and fine-grained.
     (re.compile(r"\b(?:ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{30,}"), "<GITHUB_TOKEN_REDACTED>"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "<GITHUB_TOKEN_REDACTED>"),
+    # Telegram bot tokens, alone or in the address of a request (`/bot<token>/sendMessage`).
+    (
+        re.compile(r"(?<![A-Za-z0-9:])(bot)?[0-9]{8,10}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
+        r"\1<TELEGRAM_TOKEN_REDACTED>",
+    ),
 )
 
 
@@ -143,31 +149,59 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def _redact_value(value: object) -> object:
+    """*value* as JSON shows it, with every string in it cleaned."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {redact_secrets(key) if isinstance(key, str) else key: _redact_value(item)
+                for key, item in cast("dict[object, object]", value).items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item) for item in cast("Sequence[object]", value)]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return redact_secrets(str(value))
+
+
 class SecretsRedactingFilter(logging.Filter):
-    """Redact secret-shaped substrings in every record.
+    """Redact secret-shaped substrings in every record: its message, traceback, stack and ``ctx``.
 
     :func:`setup_logging` attaches it, unless
     ``ALPHA_ENGINE_DISABLE_LOG_REDACTION=1`` is set. A record with
-    ``record.no_redact = True`` passes unchanged. Never raises: on an error the
-    record passes unchanged.
+    ``record.no_redact = True`` passes unchanged. Never raises: a part that
+    cannot be read passes unchanged. ``record.exc_info`` stays as it is.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
         if getattr(record, "no_redact", False):
             return True
-        try:
-            # Render first: a secret is usually in the args, not in the format string.
-            rendered = record.getMessage()
-            redacted = rendered
-            for pattern, replacement in _SECRET_REDACTION_PATTERNS:
-                redacted = pattern.sub(replacement, redacted)
-            if redacted != rendered:
-                # Clear the args, so that formatters do not interpolate again.
-                record.msg = redacted
-                record.args = ()
-        except Exception:  # noqa: BLE001 - filter MUST NOT crash logging
-            pass
+        for clean in (self._message, self._traceback, self._ctx):
+            with contextlib.suppress(Exception):  # the filter must not stop the log line
+                clean(record)
         return True
+
+    @staticmethod
+    def _message(record: logging.LogRecord) -> None:
+        # Render first: a secret is usually in the args, not in the format string.
+        rendered = record.getMessage()
+        redacted = redact_secrets(rendered)
+        if redacted != rendered:
+            # Clear the args, so that formatters do not interpolate again.
+            record.msg = redacted
+            record.args = ()
+
+    @staticmethod
+    def _traceback(record: logging.LogRecord) -> None:
+        # A formatter adds these after the filters have run. It takes `exc_text` when that is set.
+        if record.exc_info and record.exc_info[0] is not None:
+            record.exc_text = redact_secrets(record.exc_text or logging.Formatter().formatException(record.exc_info))
+        if record.stack_info:
+            record.stack_info = redact_secrets(record.stack_info)
+
+    @staticmethod
+    def _ctx(record: logging.LogRecord) -> None:
+        if hasattr(record, "ctx"):
+            setattr(record, "ctx", _redact_value(getattr(record, "ctx")))
 
 
 _TRACEBACK_CHARS = 2000

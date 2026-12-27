@@ -250,6 +250,17 @@ class TestFailureSwallowing:
         mock_post.side_effect = requests.RequestException("anything")
         assert tg.send_message("hello") is False
 
+    @pytest.mark.parametrize("kind", [requests.ConnectionError, requests.Timeout])
+    def test_a_failed_request_does_not_log_the_token(self, configured_env, mock_post, caplog, kind):
+        def refuse(url, **_):
+            raise kind(f"Max retries exceeded with url: {url}") from OSError(url)
+        mock_post.side_effect = refuse
+        with caplog.at_level("DEBUG"):
+            assert tg.send_message("hello") is False
+        token = mock_post.call_args.args[0].split("/bot")[1].split("/")[0]
+        assert token and token not in caplog.text
+        assert f"Telegram send failed: {kind.__name__} from OSError" in caplog.text
+
     def test_response_with_no_text_attr_does_not_crash(self, configured_env, mock_post):
         # Some response shapes have empty text; truncation logic must not blow up.
         mock_post.return_value = MagicMock(status_code=400, text="")
