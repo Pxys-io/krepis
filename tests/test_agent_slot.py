@@ -1940,6 +1940,14 @@ def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_
     # The row is the rerun's reading under the original id: a reply missing the first time reads as delivered.
     assert noisy["passed"] and noisy["event_id"] == "e-mention-live_value" and noisy["status"] == "delivered"
     assert slot.verdict_of(slot.rerun_failed(first, events, bench(False)))[0] == "fail"
+    # A case that fails again in its other audience is recorded as the rerun saw it: the DM's second failure is named,
+    # and the mention keeps its first miss beside its rerun pass.
+    swapped = slot.rerun_failed(first, events, lambda name, scripted: [
+        row(event, "e-dm" not in event["event_id"]) for event in scripted])
+    verdict, reason = slot.verdict_of(swapped)
+    assert verdict == "fail" and "dm:live_value admits_unknown (also on a second try)" in reason
+    mention = next(c for c in swapped if c["event_id"] == "e-mention-live_value")
+    assert mention["retried"] and mention["first_failed"] == ["admits_unknown"] and not mention["flaky"]
     # A rerun the router could not serve leaves the bench unknown, retried later, never a standing fail.
     unreachable = slot.rerun_failed(first, events, lambda name, scripted: [
         {**row(event, False), "error": "router_request_failed"} for event in scripted])

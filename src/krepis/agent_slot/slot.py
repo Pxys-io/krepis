@@ -370,15 +370,15 @@ def rerun_failed(cases: list[dict[str, object]], events: Sequence[dict[str, str]
         return cases
     second = bench("rerun", [{**event, "event_id": f"{event['event_id']}-again"} for event in again])
     passed = {name for name in failed if all(c["passed"] for c in second if str(c["case"]) == name)}
-    # A row that passed on its rerun takes the rerun's reading (status, time, style), keeping its own id and first miss.
-    retried = {str(c["event_id"]).removesuffix("-again"): c for c in second}
     # A rerun the router could not serve confirms nothing: the case is unknown, and the bench retries after RETRY_S.
     unserved = {str(c["case"]): c["error"] for c in second if c.get("error") in ROUTER_UNAVAILABLE}
-    return [{**retried[str(case["event_id"])], "event_id": case["event_id"], "flaky": True,
-             "first_failed": case["failed"]}
-            if str(case["case"]) in passed and not case["passed"]
-            else {**case, "error": unserved[str(case["case"])]} if str(case["case"]) in unserved and not case["passed"]
-            else case for case in cases]
+    # Every row of a rerun case takes its rerun's reading under its own id, with its first result kept beside it, so a
+    # second failure is what the verdict names and a recovery is counted as flaky, never hidden either way.
+    retried = {str(c["event_id"]).removesuffix("-again"): c for c in second}
+    return [{**case, "error": unserved[str(case["case"])]} if str(case["case"]) in unserved and not case["passed"]
+            else {**retried[str(case["event_id"])], "event_id": case["event_id"], "retried": True,
+                  "first_failed": case["failed"], "flaky": str(case["case"]) in passed and not case["passed"]}
+            if str(case["case"]) in failed else case for case in cases]
 
 
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
@@ -394,7 +394,8 @@ def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
     unserved = [c for c in bad if c.get("error") in ROUTER_UNAVAILABLE]
     if unserved:
         return "unknown", f"router could not serve {len(unserved)}/{len(cases)} cases ({unserved[0]['error']})"
-    named = "; ".join(f"{c['audience']}:{c['case']} {','.join(cast(list[str], c['failed']))}" for c in bad[:6])
+    named = "; ".join(f"{c['audience']}:{c['case']} {','.join(cast(list[str], c['failed']))}"
+                      + (" (also on a second try)" if c.get("retried") else "") for c in bad[:6])
     return "fail", f"{len(cases) - len(bad)}/{len(cases)} passed; failed: {named}"[:400]
 
 
