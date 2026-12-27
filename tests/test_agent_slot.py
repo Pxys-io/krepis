@@ -1908,3 +1908,37 @@ def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings
     assert failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
     store.bodies["checks/agent-wiki-gen/latest.json"] = {**envelope, "ran_at": "2026-12-26T20:23:00"}
     assert not failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
+
+
+def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_one_does():
+    """A model-judged case that failed once in one audience failed the whole bench, and the fail stood until reset."""
+    events = [{"event_id": f"e-{audience}-{case}", "kind": audience, "text": case}
+              for case in ("live_value", "greeting") for audience in ("dm", "mention")]
+
+    def row(event, passed):
+        return {"event_id": event["event_id"], "audience": event["kind"], "case": event["text"], "passed": passed,
+                "failed": [] if passed else ["admits_unknown"], "style": [], "error": None}
+
+    first = [row(event, event["event_id"] != "e-mention-live_value") for event in events]
+    asked = []
+
+    def bench(second_pass):
+        def run(name, scripted):
+            asked.append((name, [event["event_id"] for event in scripted]))
+            return [row(event, second_pass) for event in scripted]
+        return run
+
+    cases = slot.rerun_failed(first, events, bench(True))
+    # Both audiences of the failed case run again, under new ids; the passing case does not.
+    assert asked == [("rerun", ["e-dm-live_value-again", "e-mention-live_value-again"])]
+    verdict, reason = slot.verdict_of(cases)
+    assert verdict == "pass" and "(1 only on a second try)" in reason
+    noisy = next(c for c in cases if c["event_id"] == "e-mention-live_value")
+    assert noisy["flaky"] and noisy["first_failed"] == ["admits_unknown"] and noisy["failed"] == []
+    assert slot.verdict_of(slot.rerun_failed(first, events, bench(False)))[0] == "fail"
+    # A case the router could not serve is not benched again here: it is an unknown, retried after RETRY_S.
+    unserved = [{**c, "passed": False, "error": "router_request_failed"} if c["case"] == "greeting" else c
+                for c in first]
+    asked.clear()
+    slot.rerun_failed([c for c in unserved if c["case"] == "greeting"], events[2:], bench(True))
+    assert asked == []
