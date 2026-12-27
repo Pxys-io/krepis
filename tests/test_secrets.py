@@ -380,8 +380,16 @@ class TestSsmUnavailable:
         # Second call to a different key should still try SSM and succeed.
         assert get_secret("POLYGON_API_KEY") == "poly-secret-from-ssm"
 
-    def test_access_denied_stops_calls_for_process(self, monkeypatch, fake_clock):
-        """Access denied cannot pass on its own; later lookups skip SSM."""
+    def test_access_denied_does_not_latch(self, monkeypatch):
+        """AccessDenied is a per-PARAMETER authorization answer, not a
+        statement that SSM is unusable, so it must not disable SSM for every
+        later read in the process.
+
+        On a least-privilege role, denied is the normal answer for anything
+        outside the grant. If one optional read latched it, a credential
+        requested later would resolve to nothing, and the caller would send an
+        empty token and see a 401.
+        """
         monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
         monkeypatch.setenv("DENIED_KEY", "from-env-after-denial")
 
@@ -391,16 +399,20 @@ class TestSsmUnavailable:
         )
 
         with patch("boto3.client") as mock_client:
-            get_parameter = mock_client.return_value.get_parameter
-            get_parameter.side_effect = denied
+            mock_client.return_value.get_parameter.side_effect = denied
             assert get_secret("DENIED_KEY") == "from-env-after-denial"
-            assert secrets_mod._ssm_unavailable is True
 
-            get_parameter.side_effect = None
-            get_parameter.return_value = {"Parameter": {"Value": "from-ssm"}}
-            fake_clock.advance(3600)
-            assert get_secret("GRANTED_KEY", required=False) is None
-            assert get_parameter.call_count == 1
+        assert secrets_mod._ssm_unavailable is False, (
+            "AccessDenied on one parameter latched SSM unavailable for the "
+            "whole process — every later secret silently falls through to env"
+        )
+
+        # And a granted parameter read afterwards still reaches SSM.
+        with patch("boto3.client") as mock_client:
+            mock_client.return_value.get_parameter.return_value = {
+                "Parameter": {"Value": "granted-value"}
+            }
+            assert get_secret("GRANTED_KEY") == "granted-value"
 
 
 # ── Region resolution ──────────────────────────────────────────────────────

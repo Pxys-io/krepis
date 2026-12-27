@@ -9,11 +9,11 @@ Order: the per-process cache, SSM under :data:`SSM_PREFIX`, ``os.environ``,
 ``default``. ``ALPHA_ENGINE_SECRETS_SOURCE`` changes it: ``env`` never asks SSM, and
 ``ssm`` never reads the environment.
 
-When SSM itself cannot be used (no boto3, no credentials, access denied), the process
-stops asking it. Transient failures (throttling, service errors, connection and timeout
-errors) pause SSM for :data:`SSM_RETRY_COOLDOWN_S` seconds instead, so a later lookup
-can try again. A missing parameter does not stop either: the other secrets can still
-resolve.
+When SSM itself cannot be used (no boto3, no credentials), the process stops asking
+it. Transient failures (throttling, service errors, connection and timeout errors)
+pause SSM for :data:`SSM_RETRY_COOLDOWN_S` seconds instead, so a later lookup can try
+again. A missing or denied parameter does not stop either: a role with few permissions
+is denied most parameters, and the others must still resolve.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ SSM_PREFIX: Final[str] = "/alpha-engine/"
 
 #: Error codes that say something about one parameter and not about SSM.
 _PER_PARAMETER_MISS_CODES: Final[frozenset[str]] = frozenset(
-    {"ParameterNotFound", "ParameterVersionNotFound"}
+    {"ParameterNotFound", "AccessDeniedException", "ParameterVersionNotFound"}
 )
 #: Error codes from SSM that can pass on their own.
 _TRANSIENT_ERROR_CODES: Final[frozenset[str]] = frozenset(
