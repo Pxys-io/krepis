@@ -1529,7 +1529,7 @@ def publish(
         exists, the options and a recommendation. Rendered as the
         ``Resolution:`` line directly under ``Auto-fix:`` on every channel.
         ``None`` falls back to
-        :data:`krepis.telegram.RESOLUTION_NOT_NEEDED` for a recovery or an
+        :data:`krepis.telegram.AUTO_FIX_NOT_NEEDED` for a recovery or an
         info/debug message, and to :data:`krepis.telegram.DEFAULT_RESOLUTION`
         otherwise. A body that already carries a ``Resolution:`` line keeps it.
     :param impact: Why the operator should care — what breaks, for whom, by

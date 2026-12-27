@@ -108,19 +108,6 @@ REGISTRY_PATH_ENV: Final[str] = "KREPIS_ALERT_TIER_REGISTRY_PATH"
 #: costing at most four GETs an hour per process.
 CACHE_TTL_SEC: Final[int] = 900
 
-#: The SNS topic the fleet-default alerts publisher redirects non-`page`
-#: emissions to. The operator created it with no subscription, so it is a
-#: durable record with no delivery — which is precisely what "suppress the
-#: notification, keep the recording" means. The record is NOT dropped: the
-#: message still lands on a topic, and the bus event is emitted unchanged.
-#:
-#: DOCUMENTATION ONLY — the actual routing decision is
-#: :func:`muted_sibling_topic_name`, which reads the published `muted_topics`
-#: block rather than this name convention. A hand-kept `<topic>-muted` guess
-#: is the recorded fleet bug class above: a hand-written twin of something
-#: readable went stale and reddened `main` four times in three days.
-MUTED_SNS_TOPIC_NAME: Final[str] = "alpha-engine-alerts-muted"
-
 #: Streak markers for `page_after_consecutive`. Same bucket and shape as the
 #: dedup markers next door.
 STREAK_MARKER_PREFIX: Final[str] = "_alerts/_streak"

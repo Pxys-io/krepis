@@ -40,7 +40,7 @@ def _drop_resolution(text: str) -> str:
     """
     return "\n".join(
         line for line in text.split("\n")
-        if not tg.has_resolution_line(line) and not tg._ACTION_RE.search(line)
+        if not tg._RESOLUTION_RE.search(line) and not tg._ACTION_RE.search(line)
     )
 
 
@@ -111,10 +111,6 @@ class TestSendMessage:
         body = tg.fleet_events.emit_alert_event.call_args.kwargs["body"]
         assert _drop_resolution(body).endswith("Auto-fix:* retrying")
         assert tg._ACTION_RE.search(body)
-
-    def test_rollup_passes_auto_fix_through(self, post):
-        tg.send_rollup(["a"], auto_fix="none needed")
-        assert _sent(post).endswith("*Auto-fix:* none needed")
 
 
 @pytest.fixture

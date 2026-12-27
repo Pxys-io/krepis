@@ -72,15 +72,6 @@ def rehearsal_token(
     return _UNSAFE.sub("", name) or UNNAMED_TOKEN
 
 
-def is_rehearsal(
-    execution_name: Optional[str] = None,
-    *,
-    env: Optional[Mapping[str, str]] = None,
-) -> bool:
-    """True when :func:`rehearsal_token` names a rehearsal."""
-    return rehearsal_token(execution_name, env=env) is not None
-
-
 def namespaced_key(key: str, token: Optional[str]) -> str:
     """Return the key of a rehearsal's copy, or ``key`` when ``token`` is None.
 
@@ -101,7 +92,6 @@ __all__ = [
     "REHEARSAL_PREFIX",
     "RUN_TOKEN_ENV",
     "UNNAMED_TOKEN",
-    "is_rehearsal",
     "namespaced_key",
     "rehearsal_token",
 ]

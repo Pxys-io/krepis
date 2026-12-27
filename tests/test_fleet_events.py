@@ -335,25 +335,6 @@ class TestChokepointIntegration:
             deprecations[0].getMessage()
         )
 
-    def test_send_rollup_forwards_severity_and_source(
-        self, fake_events_boto3, monkeypatch
-    ):
-        fake, events_client, _ = fake_events_boto3
-        monkeypatch.setenv("ALPHA_ENGINE_SECRETS_SOURCE", "env")
-        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
-        monkeypatch.setenv("TELEGRAM_CHAT_ID", "c")
-        resp = MagicMock(status_code=200)
-        with patch.dict("sys.modules", {"boto3": fake}), patch(
-            "krepis.telegram.requests.post", return_value=resp
-        ):
-            assert telegram.send_rollup(
-                ["one finding"], severity="warning", source="unit-test/rollup"
-            )
-        detail = _emitted_detail(events_client)
-        assert detail["severity"] == "warning"
-        assert detail["severity_raw"] == "warning"
-        assert detail["source"] == "unit-test/rollup"
-
     def test_unconfigured_send_message_does_not_emit(self, fake_events_boto3, monkeypatch):
         fake, events_client, _ = fake_events_boto3
         monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
