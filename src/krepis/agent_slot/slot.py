@@ -370,8 +370,12 @@ def rerun_failed(cases: list[dict[str, object]], events: Sequence[dict[str, str]
         return cases
     second = bench("rerun", [{**event, "event_id": f"{event['event_id']}-again"} for event in again])
     passed = {name for name in failed if all(c["passed"] for c in second if str(c["case"]) == name)}
+    # A rerun the router could not serve confirms nothing: the case is unknown, and the bench retries after RETRY_S.
+    unserved = {str(c["case"]): c["error"] for c in second if c.get("error") in ROUTER_UNAVAILABLE}
     return [{**case, "passed": True, "flaky": True, "first_failed": case["failed"], "failed": []}
-            if str(case["case"]) in passed and not case["passed"] else case for case in cases]
+            if str(case["case"]) in passed and not case["passed"]
+            else {**case, "error": unserved[str(case["case"])]} if str(case["case"]) in unserved and not case["passed"]
+            else case for case in cases]
 
 
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:

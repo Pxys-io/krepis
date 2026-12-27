@@ -678,7 +678,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    table, index, runner_version, swap, style, insert, *_ = executions
+    table, index, runner_version, swap, style, flaky, insert, *_ = executions
     # The schema is the database's; a login that may not create schemas still writes its rows.
     assert not any(isinstance(e, tuple) and "CREATE SCHEMA" in e[0] for e in executions)
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
@@ -686,6 +686,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
     assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
     assert style[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS style_misses ")
+    assert flaky[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS flaky ")
     sql, params = insert
     assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
@@ -1936,6 +1937,13 @@ def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_
     noisy = next(c for c in cases if c["event_id"] == "e-mention-live_value")
     assert noisy["flaky"] and noisy["first_failed"] == ["admits_unknown"] and noisy["failed"] == []
     assert slot.verdict_of(slot.rerun_failed(first, events, bench(False)))[0] == "fail"
+    # A rerun the router could not serve leaves the bench unknown, retried later, never a standing fail.
+    unreachable = slot.rerun_failed(first, events, lambda name, scripted: [
+        {**row(event, False), "error": "router_request_failed"} for event in scripted])
+    assert slot.verdict_of(unreachable)[0] == "unknown"
+    from krepis.agent_slot import metrics
+    assert metrics.store_row({"run_id": "r", "agent": AGENT, "verdict": "pass", "reason": "", "ran_at": "t",
+                              "cases": cases})[-1] == 1
     # A case the router could not serve is not benched again here: it is an unknown, retried after RETRY_S.
     unserved = [{**c, "passed": False, "error": "router_request_failed"} if c["case"] == "greeting" else c
                 for c in first]
