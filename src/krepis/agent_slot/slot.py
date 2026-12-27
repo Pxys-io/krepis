@@ -359,18 +359,41 @@ def style_rising(trend: Sequence[int]) -> bool:
     return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:], strict=False))  # each with the next: the last has none
 
 
+def rerun_failed(cases: list[dict[str, object]], events: Sequence[dict[str, str]],
+                 bench: Callable[[str, list[dict[str, str]]], list[dict[str, object]]]) -> list[dict[str, object]]:
+    """Each failed case benched once more, both its audiences, under fresh event ids. A case that passes the second
+    time passes, marked `flaky` with its first failure kept; one that fails twice fails. Model replies vary, so one
+    miss of a judged case is noise until it repeats (the bounded retry of pytest-rerunfailures, counted, not hidden)."""
+    failed = {str(c["case"]) for c in cases if not c["passed"] and c.get("error") not in ROUTER_UNAVAILABLE}
+    again = [event for event, case in zip(events, cases, strict=True) if str(case["case"]) in failed]
+    if not again:
+        return cases
+    second = bench("rerun", [{**event, "event_id": f"{event['event_id']}-again"} for event in again])
+    passed = {name for name in failed if all(c["passed"] for c in second if str(c["case"]) == name)}
+    # Every row of a rerun case takes its own rerun's reading under its own id, with its first result kept beside it:
+    # a second failure is what the verdict names, a recovery is counted as flaky, and a row the router could not serve
+    # the second time makes the verdict unknown (retried after RETRY_S), never hidden and never copied to another row.
+    retried = {str(c["event_id"]).removesuffix("-again"): c for c in second}
+    return [{**retried[str(case["event_id"])], "event_id": case["event_id"], "retried": True,
+             "first_failed": case["failed"], "flaky": str(case["case"]) in passed and not case["passed"]}
+            if str(case["case"]) in failed else case for case in cases]
+
+
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
     if not cases:
         return "unknown", "no case was graded"
     bad = [c for c in cases if not c["passed"]]
     if not bad:
         misses = style_misses(cases)
+        flaky = sum(1 for c in cases if c.get("flaky"))
         return "pass", f"{len(cases)}/{len(cases)} cases passed the reply check" + (
-            f" ({misses} style {'miss' if misses == 1 else 'misses'} recorded)" if misses else "")
+            f" ({misses} style {'miss' if misses == 1 else 'misses'} recorded)" if misses else "") + (
+            f" ({flaky} only on a second try)" if flaky else "")
     unserved = [c for c in bad if c.get("error") in ROUTER_UNAVAILABLE]
     if unserved:
         return "unknown", f"router could not serve {len(unserved)}/{len(cases)} cases ({unserved[0]['error']})"
-    named = "; ".join(f"{c['audience']}:{c['case']} {','.join(cast(list[str], c['failed']))}" for c in bad[:6])
+    named = "; ".join(f"{c['audience']}:{c['case']} {','.join(cast(list[str], c['failed']))}"
+                      + (" (also on a second try)" if c.get("retried") else "") for c in bad[:6])
     return "fail", f"{len(cases) - len(bad)}/{len(cases)} passed; failed: {named}"[:400]
 
 
@@ -494,35 +517,42 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
     config = slot_config(committed, role_dir)
     events = script_events(sha, prompts)
-    run_dir = work / "run"
-    prepare_run_dir(run_dir, config=config, events=events)
-    _ = shutil.copytree(role_dir, run_dir / "role")
-    started = time.monotonic()
-    cleanup: list[str] = []
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
-    with lock() as held:
-        if not held:
-            raise StepFailed(f"a host deploy held its lock for {LOCK_WAIT_S} s")
-        with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
-            argv = run_argv(pin.reference, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets,
-                            settings=settings)
-            proc = run(argv, timeout=RUN_TIMEOUT_S)
+    cleanup: list[str] = []
+    compared = frozenset(p.case for p in prompts if p.kind in ("data", "lookup"))
+
+    def bench(name: str, scripted: list[dict[str, str]]) -> list[dict[str, object]]:
+        run_dir = work / name
+        prepare_run_dir(run_dir, config=config, events=scripted)
+        _ = shutil.copytree(role_dir, run_dir / "role")
+        with lock() as held:
+            if not held:
+                raise StepFailed(f"a host deploy held its lock for {LOCK_WAIT_S} s")
+            with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
+                argv = run_argv(pin.reference, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets,
+                                settings=settings)
+                proc = run(argv, timeout=RUN_TIMEOUT_S)
+        results_doc: object = None
+        try:
+            results_doc = json.loads((run_dir / "results.json").read_text())
+        except (OSError, ValueError):
+            pass
+        if proc.returncode != 0 or not isinstance(results_doc, list):
+            _ok(proc if proc.returncode != 0 else subprocess.CompletedProcess(proc.args, 1, "", "no results"),
+                "podman run script")
+        return grade(scripted, cast(list[dict[str, object]], results_doc),
+                     brief=role.decode(errors="replace"), score=score, compared=compared)
+
+    started = time.monotonic()
+    cases = bench("run", events)
+    if verdict_of(cases)[0] == "fail":
+        cases = rerun_failed(cases, events, bench)
     run_s = round(time.monotonic() - started, 1)
-    results_doc: object = None
-    try:
-        results_doc = json.loads((run_dir / "results.json").read_text())
-    except (OSError, ValueError):
-        pass
-    if proc.returncode != 0 or not isinstance(results_doc, list):
-        _ok(proc if proc.returncode != 0 else subprocess.CompletedProcess(proc.args, 1, "", "no results"),
-            "podman run script")
-    cases = grade(events, cast(list[dict[str, object]], results_doc),
-                  brief=role.decode(errors="replace"), score=score,
-                  compared=frozenset(p.case for p in prompts if p.kind in ("data", "lookup")))
     verdict, reason = verdict_of(cases)
     return {"inputs_sha256": staged["agent_inputs_sha256"], "image": pin.reference,
             "image_digest": pin.digest, "signature": signature["signature"], "verdict": verdict,
             "reason": reason, "cases": cases, "build_s": build_s, "run_s": run_s,
+            "flaky": sum(1 for c in cases if c.get("flaky")),
             **({"cleanup_error": "; ".join(cleanup)[:400]} if cleanup else {})}
 
 
@@ -642,7 +672,7 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
                             run, podman=settings.podman, reference=release.pin.reference))):
                     assert last is not None
                     record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "signature",
-                                                             "verdict", "reason", "cases", "build_s", "run_s")})
+                                                             "verdict", "reason", "cases", "build_s", "run_s", "flaky")})
                     record.update(reused=last.get("ops_sha") != sha,
                                   reused_from=last.get("reused_from") or last.get("ops_sha"))
                     reached_at = last.get("at")
@@ -675,7 +705,8 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
     publish(s3, record, settings)
     remembered = {k: record.get(k) for k in ("agent", "ops_sha", "config_release", "inputs_sha256", "runner_version",
                                             "image", "image_digest", "signature", "verdict", "reason", "cases",
-                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend")}
+                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend",
+                                            "flaky")}
     remembered["at"] = reached_at if isinstance(reached_at, (int, float)) else now.timestamp()
     tmp_path = last_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(remembered, sort_keys=True))

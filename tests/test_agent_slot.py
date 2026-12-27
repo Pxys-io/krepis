@@ -687,7 +687,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    table, index, runner_version, swap, style, insert, *_ = executions
+    table, index, runner_version, swap, style, flaky, insert, *_ = executions
     # The schema is the database's; a login that may not create schemas still writes its rows.
     assert not any(isinstance(e, tuple) and "CREATE SCHEMA" in e[0] for e in executions)
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
@@ -695,6 +695,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
     assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
     assert style[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS style_misses ")
+    assert flaky[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS flaky ")
     sql, params = insert
     assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
@@ -1927,6 +1928,65 @@ def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings
     assert failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
     store.bodies["checks/agent-wiki-gen/latest.json"] = {**envelope, "ran_at": "2026-12-26T20:23:00"}
     assert not failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
+
+
+def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_one_does():
+    """A model-judged case that failed once in one audience failed the whole bench, and the fail stood until reset."""
+    events = [{"event_id": f"e-{audience}-{case}", "kind": audience, "text": case}
+              for case in ("live_value", "greeting") for audience in ("dm", "mention")]
+
+    def row(event, passed):
+        return {"event_id": event["event_id"], "audience": event["kind"], "case": event["text"], "passed": passed,
+                "failed": [] if passed else ["admits_unknown"], "style": [], "error": None,
+                "status": "delivered" if passed else "missing"}
+
+    first = [row(event, event["event_id"] != "e-mention-live_value") for event in events]
+    asked = []
+
+    def bench(second_pass):
+        def run(name, scripted):
+            asked.append((name, [event["event_id"] for event in scripted]))
+            return [row(event, second_pass) for event in scripted]
+        return run
+
+    cases = slot.rerun_failed(first, events, bench(True))
+    # Both audiences of the failed case run again, under new ids; the passing case does not.
+    assert asked == [("rerun", ["e-dm-live_value-again", "e-mention-live_value-again"])]
+    verdict, reason = slot.verdict_of(cases)
+    assert verdict == "pass" and "(1 only on a second try)" in reason
+    noisy = next(c for c in cases if c["event_id"] == "e-mention-live_value")
+    assert noisy["flaky"] and noisy["first_failed"] == ["admits_unknown"] and noisy["failed"] == []
+    # The row is the rerun's reading under the original id: a reply missing the first time reads as delivered.
+    assert noisy["passed"] and noisy["event_id"] == "e-mention-live_value" and noisy["status"] == "delivered"
+    assert slot.verdict_of(slot.rerun_failed(first, events, bench(False)))[0] == "fail"
+    # A case that fails again in its other audience is recorded as the rerun saw it: the DM's second failure is named,
+    # and the mention keeps its first miss beside its rerun pass.
+    swapped = slot.rerun_failed(first, events, lambda name, scripted: [
+        row(event, "e-dm" not in event["event_id"]) for event in scripted])
+    verdict, reason = slot.verdict_of(swapped)
+    assert verdict == "fail" and "dm:live_value admits_unknown (also on a second try)" in reason
+    mention = next(c for c in swapped if c["event_id"] == "e-mention-live_value")
+    assert mention["retried"] and mention["first_failed"] == ["admits_unknown"] and not mention["flaky"]
+    # A rerun the router could not serve leaves the bench unknown, retried later, never a standing fail.
+    unreachable = slot.rerun_failed(first, events, lambda name, scripted: [
+        {**row(event, False), "error": "router_request_failed"} for event in scripted])
+    assert slot.verdict_of(unreachable)[0] == "unknown"
+    # The router failing one audience's rerun marks that row alone: the other audience keeps its own passing rerun.
+    partly = slot.rerun_failed(first, events, lambda name, scripted: [
+        {**row(event, False), "error": "router_request_failed"} if "e-dm" in event["event_id"] else row(event, True)
+        for event in scripted])
+    assert slot.verdict_of(partly) == ("unknown", "router could not serve 1/4 cases (router_request_failed)")
+    recovered = next(c for c in partly if c["event_id"] == "e-mention-live_value")
+    assert recovered["passed"] and recovered["retried"] and recovered["error"] is None
+    from krepis.agent_slot import metrics
+    assert metrics.store_row({"run_id": "r", "agent": AGENT, "verdict": "pass", "reason": "", "ran_at": "t",
+                              "cases": cases})[-1] == 1
+    # A case the router could not serve is not benched again here: it is an unknown, retried after RETRY_S.
+    unserved = [{**c, "passed": False, "error": "router_request_failed"} if c["case"] == "greeting" else c
+                for c in first]
+    asked.clear()
+    slot.rerun_failed([c for c in unserved if c["case"] == "greeting"], events[2:], bench(True))
+    assert asked == []
 
 
 def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_record():
