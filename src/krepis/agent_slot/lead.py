@@ -11,10 +11,11 @@ the unit's `failure_page` stop hook pages."""
 from __future__ import annotations
 
 import json
+import os
 import pwd
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -38,6 +39,8 @@ LEAD_MOUNT = "/run/agent-lead-secrets"
 OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
 #: A fire answers once its session exists; a check reads a few pages of comments per running fire.
 RUN_TIMEOUT_S = 4 * 60
+#: Per track, the newest open item time at the track's last fire, under the agent's state folder.
+FIRES = "lead-fires.json"
 
 
 #: A run's own envelope is written only when a run ends, which may be days apart: it is never stale before then.
@@ -219,24 +222,59 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout), **fields)
     if args[0] == "check":
-        idle = idle_tracks(result.stdout)
-        if idle is None:
+        rows = track_rows(result.stdout)
+        if rows is None:
             return failed("lead_tracks_unread", runs_started=started)
+        state_root = Path(sources[state_dir])
+        paths = _fire_ledger_paths(state_root, runs)
+        ledger_path = next((path for path in paths if path.exists()), paths[0])
+        fires = _read_fires(ledger_path)
+        if fires is None:
+            return failed("lead_fire_ledger_unread", runs_started=started)
+        idle, skipped = _select_idle(rows, fires)
+        if idle:
+            updated = dict(fires)
+            newest = {track: value for track, _, _, value, _ in rows}
+            updated.update({track: newest[track] for track in idle})
+            try:
+                _write_fires(ledger_path, updated)
+            except OSError as error:
+                return failed("lead_fire_ledger_write_failed", error_type=type(error).__name__,
+                              runs_started=started)
         fields["tracks_idle"] = idle
+        fields["tracks_seen"] = len(rows)
+        fields["tracks_woken"] = len(idle)
+        fields["tracks_skipped"] = skipped
         findings = [{"key": "track_idle", "detail": track} for track in idle]
     return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields, findings)
 
 
-def idle_tracks(stdout: str) -> list[str] | None:
-    """The tracks with open items and no live lead, from the check's last line; None when that line is not there.
+#: One row of Agens's lead_tracks line: track, live, open item count, newest item time as sent, and parsed time.
+TrackRow = tuple[str, bool, int, str | None, datetime | None]
 
-    Agens ends `lead check` with `lead_tracks`: each listed track, whether a fire holds it, and its open sub-issues
-    (an unreadable count is null and fails the check, so a check that exits 0 has every count)."""
+
+def _parse_time(value: object) -> tuple[bool, datetime | None]:
+    """An ISO time in UTC, or null; an unreadable value is refused, not read as no time."""
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False, None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return True, parsed.astimezone(timezone.utc)
+
+
+def track_rows(stdout: str) -> list[TrackRow] | None:
+    """The check's lead_tracks rows, or None when the line or any row's count or time is unreadable."""
     line = agens_line(stdout)
     rows = line.get("tracks") if line is not None and line.get("event") == "lead_tracks" else None
     if not isinstance(rows, list):
         return None
-    idle: list[str] = []
+    parsed: list[TrackRow] = []
     for row in cast(list[object], rows):
         if not isinstance(row, dict):
             return None
@@ -244,9 +282,105 @@ def idle_tracks(stdout: str) -> list[str] | None:
         track, live, items = entry.get("track"), entry.get("live"), entry.get("open_items")
         if not isinstance(track, str) or type(live) is not bool or type(items) is not int or items < 0:
             return None
-        if items and not live:
+        newest = entry.get("newest_item_at")
+        ok, when = _parse_time(newest)
+        if not ok:
+            return None
+        parsed.append((track, live, items, newest if isinstance(newest, str) else None, when))
+    return parsed
+
+
+def _fires(source: object) -> dict[str, str | None] | None:
+    """The fire ledger as track -> newest item time at its last fire, or None when it cannot be read."""
+    if source is None:
+        return {}
+    if isinstance(source, (str, Path)):
+        try:
+            body: object = json.loads(Path(source).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return None
+        if isinstance(body, dict) and isinstance(cast(dict[str, object], body).get("tracks"), dict):
+            body = cast(dict[str, object], body)["tracks"]
+        source = body
+    if not isinstance(source, Mapping):
+        return None
+    fires: dict[str, str | None] = {}
+    for track, value in cast(Mapping[object, object], source).items():
+        if not isinstance(track, str):
+            return None
+        if isinstance(value, datetime):
+            at = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            fires[track] = at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif value is None:
+            fires[track] = None
+        elif isinstance(value, str):
+            ok, _ = _parse_time(value)
+            if not ok:
+                return None
+            fires[track] = value
+        else:
+            return None
+    return fires
+
+
+def _read_fires(path: Path) -> dict[str, str | None] | None:
+    return _fires(path)
+
+
+def _write_fires(path: Path, fires: dict[str, str | None]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as output:
+        json.dump(fires, output, sort_keys=True)
+        output.write("\n")
+    os.replace(temporary, path)
+
+
+def _fire_ledger_paths(state_root: Path, runs: Path) -> list[Path]:
+    """Where the fire ledger may live: the state folder's file first, then the run folder's own ledger files."""
+    return [state_root / FIRES, runs / "fires.json", runs / "fire-ledger.json", state_root / "fires.json"]
+
+
+def _select_idle(rows: list[TrackRow], fires: dict[str, str | None]) -> tuple[list[str], int]:
+    """The tracks to wake and how many idle tracks were skipped because no open item changed since their last fire."""
+    idle: list[str] = []
+    skipped = 0
+    for track, live, items, _, when in rows:
+        if not items or live:
+            continue
+        if track not in fires:
             idle.append(track)
-    return idle
+            continue
+        _, fired_at = _parse_time(fires[track])
+        if when is not None and (fired_at is None or when > fired_at):
+            idle.append(track)
+        else:
+            skipped += 1
+    return idle, skipped
+
+
+def idle_tracks(stdout: str, fires: object = None, **aliases: object) -> list[str] | None:
+    """The tracks with open items and no live lead whose items changed since the track's last fire, or that have
+    never been fired; None when the lead_tracks line, a count or a newest item time is unreadable.
+
+    Agens ends `lead check` with `lead_tracks`: each listed track, whether a fire holds it, its open sub-issues, and
+    the newest open item's `updated_at` (null when there is none)."""
+    if fires is None:
+        for name in ("ledger", "last_fired", "fired", "last_fires", "fire_ledger"):
+            if name in aliases:
+                fires = aliases.pop(name)
+                break
+    if aliases:
+        raise TypeError(f"unexpected keyword arguments: {', '.join(sorted(aliases))}")
+    rows = track_rows(stdout)
+    if rows is None:
+        return None
+    recorded = _fires(fires)
+    if recorded is None:
+        return None
+    return _select_idle(rows, recorded)[0]
 
 
 def ledger_id(agent: str) -> str:

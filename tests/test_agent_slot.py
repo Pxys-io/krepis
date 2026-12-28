@@ -1557,17 +1557,26 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     (host_state / "lead-runs" / "start-not-a-fire.json").unlink()
 
     # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
-    tracks = {"event": "lead_tracks", "idle": 1, "tracks": [{"track": "acme/widgets#7", "live": True, "open_items": 2},
-                                                            {"track": "acme/widgets#8", "live": False, "open_items": 3},
-                                                            {"track": "acme/widgets#9", "live": False, "open_items": 0}]}
+    tracks = {"event": "lead_tracks", "idle": 1, "tracks": [
+        {"track": "acme/widgets#7", "live": True, "open_items": 2, "newest_item_at": "2026-12-24T00:00:00Z"},
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
+        {"track": "acme/widgets#9", "live": False, "open_items": 0, "newest_item_at": None}]}
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
     assert (status, line["tracks_idle"], published[-1]) == (0, ["acme/widgets#8"], {"status": "ok"})
+    assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (3, 1, 0)
     # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
     records = cast("list[dict[str, object]]", published)
     assert len(records) == 2
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
+    # An unchanged fired track is skipped and counted; a never-fired track is still woken.
+    unchanged = {"event": "lead_tracks", "tracks": [
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
+        {"track": "acme/widgets#10", "live": False, "open_items": 1, "newest_item_at": "2026-12-25T00:00:00Z"}]}
+    status, line = run(command_for(0, json.dumps(unchanged) + "\n")[2], op="check")
+    assert (status, line["tracks_idle"]) == (0, ["acme/widgets#10"])
+    assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (2, 1, 1)
     status, line = run(command_for(0)[2], op="check")
     assert (status, line["reason"]) == (1, "lead_tracks_unread")
 
@@ -1777,6 +1786,8 @@ def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candi
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": null}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": 0, "open_items": 1}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": -1}]}', None),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": 1, '
+     '"newest_item_at": "soon"}]}', None),
     ('{"event": "lead_ended"}', None),
     ("not json", None),
 ])
@@ -1785,6 +1796,19 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     from krepis.agent_slot import lead
 
     assert lead.idle_tracks(stdout + "\n") == idle
+
+
+def test_idle_tracks_wakes_only_a_track_whose_open_items_changed_since_its_last_fire() -> None:
+    """The newest open item time as of a track's last fire skips an unchanged track, but never a new track."""
+    from krepis.agent_slot import lead
+
+    stdout = json.dumps({"event": "lead_tracks", "tracks": [
+        {"track": "a/b#1", "live": False, "open_items": 2, "newest_item_at": "2026-12-27T10:00:00Z"},
+        {"track": "a/b#2", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T11:00:00Z"},
+        {"track": "a/b#3", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
+    ]})
+    fires = {"a/b#1": "2026-12-27T10:00:00Z", "a/b#2": "2026-12-27T10:00:00Z"}
+    assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
 
 
 def test_a_swap_deferred_for_a_running_lead_neither_pages_nor_reads_as_trouble(
