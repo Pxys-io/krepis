@@ -1061,7 +1061,11 @@ def test_a_callers_key_hash_does_not_put_scan_times_in_the_provider_request(
      (429, "Mon, 04 Jan 2027 07:00:00 GMT")),
     ({"status_code": 429, "headers": {"retry-after": "-1"}}, "/v1/messages", 429, (429, None)),
     ({"status_code": 429, "headers": {"retry-after": "soon\r\nx: y"}}, "/v1/messages", 429, (429, None)),
+    ({"status_code": 429, "headers": {"retry-after": "9" * 40}}, "/v1/messages", 429, (429, None)),
     ({"status_code": 400}, "/v1/messages", 400, (400, None)),
+    ({"status_code": 500}, "/v1/chat/completions", 400, (400, None)),  # litellm broke on a malformed request
+    ({"args": ("Your credit balance is too low to use the API",)}, "/v1/messages", 400, (402, None)),
+    ({"args": ("error code insufficient_quota",)}, "/v1/chat/completions", 429, (402, None)),
     ({"status_code": 500}, "/v1/chat/completions", 200, (200, None)),  # an answer that had begun, or a fallback's
     ({"status_code": 500}, "/anthropic/v1/messages", 500, (500, None)),  # Claude Code gets Anthropic's own answer
 ])
@@ -1075,7 +1079,7 @@ def test_an_error_has_the_status_of_its_kind_on_every_ordinary_route(
     seen: list[Any] = []
 
     async def app(_scope: object, _receive: object, send: Any) -> None:
-        raised = Exception()
+        raised = Exception(*error.pop("args", ()))
         vars(raised).update(error)
         await request_scan.scan.async_post_call_failure_hook({}, raised, cast("Any", None))
         await send({"type": "http.response.start", "status": begun, "headers": []})

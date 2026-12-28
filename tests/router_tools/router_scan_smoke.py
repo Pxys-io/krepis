@@ -202,6 +202,10 @@ with tempfile.TemporaryDirectory() as folder:
                       f"{route}: the provider's retry-after reaches the caller: {answer.headers.get('retry-after')}")
     provider_status = 200
     received.clear()
+    for content in "hello", None:  # a message that is no object breaks litellm itself
+        answer = requests.post(f"{address}/v1/chat/completions", headers=MASTER, json={"model": "one", "messages": [content]}, timeout=60)
+        check(answer.status_code == 400, f"a malformed request is not a model that is down: {answer.status_code}")
+    received.clear()
     for headers, model, expected in (({"Authorization": "Bearer invented-invalid-key"}, "one", 401),
                                      (MASTER, "not-listed", 400)):
         answer = requests.post(f"{address}/v1/chat/completions", headers=headers, json={**ask, "model": model}, timeout=60)

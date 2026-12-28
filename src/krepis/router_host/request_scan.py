@@ -28,6 +28,7 @@ from litellm.exceptions import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException
 
+from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
 
@@ -90,22 +91,26 @@ def _from_claude_code(headers: list[tuple[bytes, bytes]]) -> bool:
             and PLAN_SIGN_IN.fullmatch(sign_ins[0]) is not None and all(name != b"x-api-key" for name, _ in sent))
 
 
-#: Where the failure hook leaves the kind of the request's error, for the gate.
-FINAL: ContextVar[list[tuple[int, str | None]]] = ContextVar("final")
+#: Where the failure hook leaves the request's error, for the gate.
+FINAL: ContextVar[list[Exception]] = ContextVar("final")
 
 
 def _with_error_kind(send: Send) -> Send:
-    """Give an error the status of its kind. An answer that has begun, or that came from a fallback, stays as it is."""
-    final: list[tuple[int, str | None]] = []
+    """Give an error the status of its kind. The status that litellm answers with decides, for it can know better than the
+    error: a request that broke litellm itself is a 400. An answer that has begun, or a fallback's, is no error."""
+    final: list[Exception] = []
     FINAL.set(final)
 
     async def sent(message: MutableMapping[str, object]) -> None:
-        if final and message["type"] == "http.response.start" and cast(int, message["status"]) >= 400:
-            message["status"], retry = final[-1]
-            headers = cast("list[tuple[bytes, bytes]]", message.get("headers") or [])
-            if retry:
-                headers = [pair for pair in headers if pair[0].lower() != b"retry-after"] + [(b"retry-after", retry.encode())]
-            message["headers"] = headers
+        if message["type"] == "http.response.start" and final:
+            status, error = cast(int, message["status"]), final[-1]
+            if status == 408 or status >= 500:
+                message["status"] = 503
+            elif status >= 400 and _no_credit(status, error):
+                message["status"] = 402
+            elif status == 429 and (retry := _retry_after(error)):
+                headers = cast("list[tuple[bytes, bytes]]", message.get("headers") or [])
+                message["headers"] = [pair for pair in headers if pair[0].lower() != b"retry-after"] + [(b"retry-after", retry.encode())]
         await send(message)
 
     return sent
@@ -189,7 +194,7 @@ def _retry_after(error: Exception) -> str | None:
         retry = cast("Mapping[str, object]", headers).get("retry-after") if isinstance(headers, Mapping) else None
         if not isinstance(retry, str):
             continue
-        if retry.isascii() and retry.isdecimal():
+        if re.fullmatch("[0-9]{1,9}", retry):
             return retry
         try:
             return format_datetime(parsedate_to_datetime(retry), usegmt=True)
@@ -198,14 +203,10 @@ def _retry_after(error: Exception) -> str | None:
     return None
 
 
-def _error_kind(error: Exception) -> tuple[int, str | None] | None:
-    """The status, and the Retry-After, of one of the fixed kinds of error, where litellm would answer with another."""
-    if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
-        return 402, None
-    status = str(getattr(error, "code", None) if isinstance(error, ProxyException) else getattr(error, "status_code", None))
-    if status == "408" or re.fullmatch("5[0-9][0-9]", status):
-        return 503, None
-    return (429, _retry_after(error)) if status == "429" else None
+def _no_credit(status: int, error: Exception) -> bool:
+    """Our budget is spent, or the provider's account is empty: some providers say that with a 400 or a 429."""
+    return (isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded"
+            or out_of_credit(status, str(error)))
 
 
 class Scan(CustomLogger):
@@ -255,8 +256,8 @@ class Scan(CustomLogger):
                                            user_api_key_dict: UserAPIKeyAuth, traceback_str: str | None = None) -> None:
         """litellm calls this once it has no retry or fallback left. The gate sends the status: litellm takes a new
         error from here on some routes, and on /v1/messages it does not."""
-        if (kind := _error_kind(original_exception)) and (final := FINAL.get(None)) is not None:
-            final.append(kind)
+        if (final := FINAL.get(None)) is not None:
+            final.append(original_exception)
 
 
 scan = Scan()
