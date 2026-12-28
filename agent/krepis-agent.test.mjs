@@ -335,9 +335,19 @@ test('runs Codex on a ChatGPT plan with a fixed model, and only the tools of the
 
 test("Codex can't change a file in a session with only the product's tools", async (t) => {
   const tool = 'await tools.apply_patch("*** Begin Patch\\n*** Add File: made.txt\\n+x\\n*** End Patch\\n");';
-  const { prompt, asked, cwd } = await fixture(t, { plan: codex, tool });
-  assert.equal((await prompt()).error?.code, -32005);
-  assert.deepEqual(asked, []);
+  for (const mode of ['write', 'review']) {
+    const { prompt, asked, cwd } = await fixture(t, { plan: codex, mode, tool });
+    assert.equal((await prompt()).error?.code, -32005, mode);
+    assert.deepEqual(asked, [], mode);
+    assert.equal(existsSync(join(cwd, 'made.txt')), false, mode);
+    assert.equal((await prompt()).result?.stopReason, 'end_turn', mode); // The next prompt is judged by its own tools.
+  }
+});
+
+test("asks before Codex uses the product's own tools in a review", async (t) => {
+  const { prompt, asked, cwd } = await fixture(t, { plan: codex, mode: 'review', tool: 'await tools.mcp__own__make({});' });
+  assert.notEqual((await prompt()).error?.code, -32005);
+  assert.equal(asked.length, 1);
   assert.equal(existsSync(join(cwd, 'made.txt')), false);
 });
 

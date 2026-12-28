@@ -420,7 +420,6 @@ async function connect(router, version) {
           return;
         }
         if (method === 'session/prompt' && strayed) {
-          strayed = false;
           note('used a tool that is not the product\'s', {});
           fail(message.id, -32005);
           return;
@@ -444,13 +443,16 @@ async function connect(router, version) {
           }
         }
       }
-      if (message.method === 'session/request_permission' && plan.toolsMode && productTools.get(message.params.sessionId) === 'write') {
-        // Its tools need no question. Any other is refused, which ends the prompt.
+      const toolsFor = message.method === 'session/request_permission' && plan.toolsMode && productTools.get(message.params.sessionId);
+      if (toolsFor) {
+        // The product's tools need no question to write, and the client's answer in a review. Any other is refused, which ends the prompt.
         const own = message.params._meta?.is_mcp_tool_approval === true;
         if (!own) strayed = true;
-        const { optionId } = message.params.options.find(({ kind }) => kind === (own ? 'allow_once' : 'reject_once'));
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } } }) + '\n');
-        return;
+        if (!own || toolsFor === 'write') {
+          const { optionId } = message.params.options.find(({ kind }) => kind === (own ? 'allow_once' : 'reject_once'));
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } } }) + '\n');
+          return;
+        }
       }
       const update = message.method === 'session/update' && message.params?.update;
       if (update) {
@@ -511,6 +513,7 @@ async function connect(router, version) {
         if (id !== undefined) fail(id, -32602);
         continue;
       }
+      if (method === 'session/prompt') strayed = false; // One runs at a time, however the last one ended.
       if (method && id !== undefined) pending.set(id, method);
       child.stdin.write(JSON.stringify(message) + '\n');
     }
