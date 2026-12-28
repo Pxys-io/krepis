@@ -1,6 +1,7 @@
 name: Agent
 
-# The tests of the connector in agent/, on each change to it. publish.yml runs them again on the release's tag.
+# The tests of the connector in agent/, on each change to it and on each commit that is about to reach main.
+# publish.yml runs them again on the release's tag, before it attaches the package.
 
 permissions:
   contents: read
@@ -8,6 +9,7 @@ permissions:
 on:
   pull_request:
     paths: [agent/**, .github/workflows/agent.yml]
+  merge_group:  # takes no paths, so every merge pays about a minute
 
 jobs:
   test:
