@@ -117,7 +117,11 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
 
     def optional(relative: str) -> bytes | None:
         try:
-            return (checkout / relative).read_bytes()
+            path = local(relative)
+        except ValueError:
+            path = checkout / relative
+        try:
+            return path.read_bytes()
         except FileNotFoundError:
             return None
 

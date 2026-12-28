@@ -86,10 +86,11 @@ def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str)
     return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
-def agent_manifest(layout: Layout, agent: str, own: dict[str, object],
-                   read: Callable[[str], bytes | None]) -> dict[str, object]:
-    """File defaults, then deployment defaults, then the agent's own manifest."""
+def _agent_manifest(layout: Layout, agent: str, own: dict[str, object],
+                    read: Callable[[str], bytes | None]) -> tuple[dict[str, object], bool]:
+    """File defaults, then deployment defaults, then the agent's own manifest; whether a shared file applied."""
     shared = layout.manifest_defaults
+    applied = False
     for name in ("agent_defaults.yaml", "agent_defaults.yml", "agent_defaults"):
         path = layout.defaults_path(name)
         body = read(path)
@@ -102,18 +103,34 @@ def agent_manifest(layout: Layout, agent: str, own: dict[str, object],
                 block = defaults.get(section)
                 if isinstance(block, dict):
                     cast(dict[str, object], block).pop("secrets", None)
-            shared = cast(dict[str, object], _merged(defaults, shared))
+            if defaults:
+                shared = cast(dict[str, object], _merged(defaults, shared))
+                applied = True
         break
-    return with_defaults(shared, own, agent)
+    return with_defaults(shared, own, agent), applied
+
+
+def agent_manifest(layout: Layout, agent: str, own: dict[str, object],
+                   read: Callable[[str], bytes | None]) -> dict[str, object]:
+    """File defaults, then deployment defaults, then the agent's own manifest."""
+    return _agent_manifest(layout, agent, own, read)[0]
+
+
+def _agent_config(layout: Layout, agent: str, path: str, own: dict[str, object],
+                  read: Callable[[str], bytes | None]) -> tuple[dict[str, object], bool]:
+    shared = layout.defaults_path("agens-defaults.json")
+    body = read(shared) if shared != path else None
+    if not body or not body.strip():
+        return own, False
+    defaults = mapping(json_document(body.decode()), shared)
+    if not defaults:
+        return own, False
+    return with_defaults(defaults, own, agent), True
 
 
 def agent_config(layout: Layout, agent: str, path: str, own: dict[str, object],
                  read: Callable[[str], bytes | None]) -> dict[str, object]:
-    shared = layout.defaults_path("agens-defaults.json")
-    body = read(shared) if shared != path else None
-    if not body or not body.strip():
-        return own
-    return with_defaults(mapping(json_document(body.decode()), shared), own, agent)
+    return _agent_config(layout, agent, path, own, read)[0]
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -177,7 +194,8 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
     return hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
+def _manifest_parts(repo: Path, commit: str, agent: str,
+                    layout: Layout) -> tuple[bytes, dict[str, object], bool]:
     if not AGENT.fullmatch(agent):
         raise ValueError(f"agent name {agent!r} refused")
     path = layout.manifest(agent)
@@ -185,12 +203,25 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
-    return raw, agent_manifest(layout, agent, doc, partial(optional_show, repo, commit))
+    merged, applied = _agent_manifest(layout, agent, doc, partial(optional_show, repo, commit))
+    return raw, merged, applied
+
+
+def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
+    raw, doc, _ = _manifest_parts(repo, commit, agent, layout)
+    return raw, doc
+
+
+def _config_parts(repo: Path, commit: str, path: str, layout: Layout,
+                  agent: str) -> tuple[bytes, dict[str, object], bool]:
+    raw = show(repo, commit, path)
+    own = mapping(json_document(raw.decode()), path)
+    merged, applied = _agent_config(layout, agent, path, own, partial(optional_show, repo, commit))
+    return raw, merged, applied
 
 
 def config_document(repo: Path, commit: str, path: str, layout: Layout, agent: str) -> dict[str, object]:
-    own = mapping(json_document(show(repo, commit, path).decode()), path)
-    return agent_config(layout, agent, path, own, partial(optional_show, repo, commit))
+    return _config_parts(repo, commit, path, layout, agent)[1]
 
 
 def policies_paths(doc: dict[str, object]) -> list[str]:
@@ -271,14 +302,15 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    _, doc = manifest_document(repo, commit, agent, layout)
+    raw, doc, shared_manifest = _manifest_parts(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
     config_path = text(slot, "config", "slot")
-    config = config_document(repo, commit, config_path, layout, agent)
-    # The release id depends on effective settings, independent of how they were split or formatted.
+    config_raw, config, shared_config = _config_parts(repo, commit, config_path, layout, agent)
+    # Shared defaults change the effective inputs, so they are hashed in their merged form; without them
+    # the committed bytes stay the inputs, leaving every existing release id unchanged.
     own = {
-        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode(),
-        "config.json": json.dumps(config, sort_keys=True).encode(),
+        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode() if shared_manifest else raw,
+        "config.json": json.dumps(config, sort_keys=True).encode() if shared_config else config_raw,
     }
     if layout.manifest_defaults:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()

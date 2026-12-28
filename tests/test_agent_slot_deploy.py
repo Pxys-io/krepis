@@ -193,6 +193,27 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
     assert f"{drift} in its agent config differs from live.{agent}" in capsys.readouterr().err
 
 
+def test_config_check_reads_shared_defaults_from_the_release_product_folder(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    """A release keeps the product folder as `{release}/config`, not under a checkout's repository path."""
+    agent = test_agent_slot.AGENT
+    document = test_agent_slot.config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host/agents"}
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    product = tmp_path / "releases" / "candidate" / "config"
+    (product / "agents" / agent).mkdir(parents=True)
+    config = product / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    live = document["live"][agent]
+    (product / "agent_defaults.yaml").write_text("slot:\n  config: host/agents/{agent}/agens.json\n")
+    (product / "agens-defaults.json").write_text(
+        json.dumps({"state_path": live["state"], "health_path": live["health_path"]}))
+    (product / "agents" / agent / "agent.yaml").write_text(f"name: {agent}\n")
+    (product / "agents" / agent / "agens.json").write_text("{}")
+    assert main(["config", "check", "--config", str(config)]) == 0
+
+
 @pytest.mark.parametrize(("secrets", "runner"), [({"ROUTINE_TOKEN": "/x"}, "routine"),
                                                ({"ROUTINE_TOKEN": "/x", "APP_ID": "/a", "APP_KEY": "/k"}, "routine"),
                                                ({}, "api")])
@@ -289,12 +310,14 @@ def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copie
             manifest += f"  - {{case: own, kind: talk, text: Own {agent}}}\nlive:\n  secrets: {{LIVE: /{agent}/live}}\n"
             if not shared:
                 manifest += "image: {policies: [host/core.md]}\n"
-            (folder / "agent.yaml").write_text(manifest)
             own = {"state_path": f"/var/lib/{agent}/state.db", "bash": {"timeout_s": 9}}
             if not shared:
                 own.update(leads={"tracks": [{"number": 7}]}, health_path=f"/run/{agent}/health.json",
                            bash={"timeout_s": 9, "workdir": "/work"})
-            (folder / "agens-config.json").write_text(json.dumps(own, indent=2))
+                manifest = yaml.safe_dump(yaml.safe_load(manifest), sort_keys=True)
+            (folder / "agent.yaml").write_text(manifest)
+            (folder / "agens-config.json").write_text(
+                json.dumps(own, sort_keys=True) if not shared else json.dumps(own, indent=2))
         git(tmp_path, "add", ".")
         git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
         return git(tmp_path, "rev-parse", "HEAD")
@@ -319,6 +342,26 @@ def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copie
 
     for agent in agents:
         assert inputs(shared, agent) == inputs(full, agent)
+
+
+def test_no_shared_defaults_keep_the_committed_manifest_and_config_bytes(tmp_path: Path) -> None:
+    """Without shared files the committed bytes stay the inputs, so existing release ids do not change."""
+    git = test_agent_slot.git
+    git(tmp_path, "init", "-q")
+    manifest = b"name: assistant\nimage: {}\nslot:\n  config: images/assistant/settings.json\n"
+    config = b'{ "health_path": "/run/example/health.json" }'
+    folder = tmp_path / "images" / "assistant"
+    folder.mkdir(parents=True)
+    (folder / "agent.yaml").write_bytes(manifest)
+    (folder / "settings.json").write_bytes(config)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    out = tmp_path / "out"
+    context.stage(tmp_path, sha, "assistant", out, context.Layout(agents_dir="images"),
+                  role=test_agent_slot.ROLE, digest=test_agent_slot.DIGEST)
+    assert (out / "agent.yaml").read_bytes() == manifest
+    assert (out / "config.json").read_bytes() == config
 
 
 def test_an_agents_own_config_named_agens_defaults_is_read_once(tmp_path: Path) -> None:
