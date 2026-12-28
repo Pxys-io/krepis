@@ -384,9 +384,11 @@ WantedBy=timers.target
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory, snapshot: bool = False) -> list[tuple[str, str]]:
     """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
-    in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
+    in containers of its own, the deploy key only in the git steps. The snapshot step runs first and on its own, so a
+    failed consolidation or report never keeps a hand-merged page out of the console. Its stop hook removes every
+    step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
-    snapshot_step = f"ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent} --snapshot\n" if snapshot else ""
+    snapshot_step = f"ExecStart=-{python} -m krepis.agent_slot.wiki {config} --agent {agent} --snapshot\n" if snapshot else ""
     service = f"""[Unit]
 Description=Agent {agent}: wiki consolidation
 Wants=network-online.target
@@ -395,8 +397,8 @@ BindsTo={network.GUARD_UNIT}
 
 [Service]
 Type=oneshot
-ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent}
-{snapshot_step}Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+{snapshot_step}ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
 ExecStopPost=-{python} -m krepis.agent_slot.wiki {config} --agent {agent} --cleanup
 ExecStopPost=-{failure_page} wiki {config} --agent {agent}

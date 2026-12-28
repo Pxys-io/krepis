@@ -40,7 +40,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import re
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -68,7 +69,7 @@ STEPS = ("sync", "publish", "consolidate", "push", "snapshot")
 #: A git step talks to one remote; consolidation makes one model call per inbox.
 GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
-UNIT_LIMIT_S = 3 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
+UNIT_LIMIT_S = 4 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 
 # Each script takes its paths and remote as positional arguments, never spliced into the text. A repository that is
 # missing, or not one with a main branch (a clone that never finished), is made anew in a temporary folder renamed
@@ -208,23 +209,28 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
 
 
 class _FrontMatterLoader(yaml.SafeLoader):
-    """YAML front matter with timestamps kept as the strings the page wrote."""
+    """YAML front matter with timestamps and booleans kept as the strings the page wrote."""
 
 
 _FrontMatterLoader.yaml_implicit_resolvers = {
-    key: [(tag, regexp) for tag, regexp in value if tag != "tag:yaml.org,2002:timestamp"]
+    key: [(tag, regexp) for tag, regexp in value
+          if tag not in ("tag:yaml.org,2002:timestamp", "tag:yaml.org,2002:bool")]
     for key, value in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
+
+
+def _delimiter(line: str) -> bool:
+    return line.rstrip("\r\n").rstrip(" \t") == "---"
 
 
 def _front_matter(text: str) -> tuple[dict[str, object], str]:
     if text.startswith("\ufeff"):
         text = text[1:]
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    if not lines or not _delimiter(lines[0]):
         return {}, text
     for index in range(1, len(lines)):
-        if lines[index].strip() == "---":
+        if _delimiter(lines[index]):
             try:
                 loaded = cast(object, yaml.load("".join(lines[1:index]), Loader=_FrontMatterLoader))
             except yaml.YAMLError:
@@ -244,74 +250,172 @@ def _text(value: object) -> str:
 
 def _page_files(root: Path) -> list[tuple[str, Path]]:
     files: list[tuple[str, Path]] = []
-    candidates = list(root.glob("*.md"))
-    experts = root / "experts"
-    if experts.is_dir():
-        candidates += list(experts.rglob("*.md"))
-    for path in candidates:
-        relative = path.relative_to(root)
-        if any(part.startswith(".") for part in relative.parts) or not path.is_file():
+    try:
+        root_entries = list(os.scandir(root))
+    except OSError:
+        root_entries = []
+    for entry in root_entries:
+        if not entry.name.endswith(".md"):
             continue
-        files.append((relative.as_posix(), path))
+        try:
+            if entry.is_file(follow_symlinks=False):
+                files.append((entry.name, Path(entry.path)))
+        except OSError:
+            continue
+    experts = root / "experts"
+    try:
+        if not stat.S_ISDIR(experts.lstat().st_mode):
+            agents = []
+        else:
+            agents = list(os.scandir(experts))
+    except OSError:
+        agents = []
+    for agent_entry in agents:
+        try:
+            if not agent_entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        stack = [Path(agent_entry.path)]
+        while stack:
+            folder = stack.pop()
+            try:
+                children = list(os.scandir(folder))
+            except OSError:
+                continue
+            for child in children:
+                if child.name == ".git":
+                    continue
+                try:
+                    if child.is_dir(follow_symlinks=False):
+                        stack.append(Path(child.path))
+                    elif child.name.endswith(".md") and child.is_file(follow_symlinks=False):
+                        path = Path(child.path)
+                        files.append((path.relative_to(root).as_posix(), path))
+                except OSError:
+                    continue
     return sorted(files)
 
 
 def _wiki_files(folder: Path) -> tuple[Path, list[tuple[str, Path]]]:
-    files = _page_files(folder)
-    if files:
-        return folder, files
-    # A checkout placed one level below the mount (for example a named work folder) is read from its own root.
-    for child in sorted(path for path in folder.iterdir() if path.is_dir() and not path.name.startswith(".")):
-        nested = _page_files(child)
-        if nested:
-            return child, nested
-    return folder, files
+    return folder, _page_files(folder)
+
+
+def _read_page(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
+def _page(relative: str, text: str) -> dict[str, object]:
+    meta, body = _front_matter(text)
+    return {
+        "path": relative,
+        "name": _text(meta.get("name")),
+        "description": _text(meta.get("description")),
+        "updated": _text(meta.get("updated")),
+        "body": body,
+    }
 
 
 def pages(root: Path) -> list[dict[str, object]]:
     """Every wiki Markdown page, with its front matter lifted out and its body kept as Markdown."""
     _, files = _wiki_files(root)
-    result: list[dict[str, object]] = []
-    for relative, path in files:
-        meta, body = _front_matter(path.read_text(encoding="utf-8"))
-        result.append({
-            "path": relative,
-            "name": _text(meta.get("name")),
-            "description": _text(meta.get("description")),
-            "updated": _text(meta.get("updated")),
-            "body": body,
-        })
-    return result
+    return [_page(relative, _read_page(path).decode("utf-8")) for relative, path in files]
+
+
+_SCANNED_RE = re.compile(r"scanned ~(\d+) bytes")
 
 
 def scan(folder: Path, rules: Path | None) -> int:
     """Scan every page with the wiki's gitleaks rules; gitleaks exits 1 when it finds something."""
-    argv = ["gitleaks", "detect", "--no-git", "--source", str(folder), "--redact", "--no-banner",
-            "--exit-code", "1"]
-    if rules is not None:
-        argv += ["--config", str(rules)]
+    if rules is None:
+        return 2
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, check=False,
-                                cwd=str(rules.parent) if rules is not None else None)
+        if not stat.S_ISREG(rules.lstat().st_mode):
+            return 2
     except OSError:
         return 2
-    return result.returncode
+    total = 0
+    for base, dirs, names in os.walk(folder, followlinks=False):
+        dirs[:] = [name for name in dirs if not (Path(base) / name).is_symlink()]
+        for name in names:
+            try:
+                info = (Path(base) / name).lstat()
+            except OSError:
+                return 2
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    argv = ["gitleaks", "detect", "--no-git", "--source", str(folder), "--redact", "--no-banner",
+            "--exit-code", "1", "--config", str(rules)]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, cwd=str(rules.parent))
+    except (OSError, subprocess.SubprocessError):
+        return 2
+    if result.returncode == 1:
+        return 1
+    if result.returncode != 0:
+        return 2
+    read = _SCANNED_RE.search((result.stderr or "") + "\n" + (result.stdout or ""))
+    if read is None or int(read[1]) != total:
+        return 2
+    return 0
+
+
+def _missing_key(error: Exception) -> bool:
+    if isinstance(error, (KeyError, FileNotFoundError)):
+        return True
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        detail = response.get("Error")
+        code = detail.get("Code") if isinstance(detail, dict) else None
+        if code in {"NoSuchKey", "404", "NotFound"}:
+            return True
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") == 404:
+            return True
+    return False
 
 
 def _snapshot_body(s3: slot.ObjectStore, settings: Settings) -> dict[str, object] | None:
     try:
         response = s3.get_object(Bucket=settings.bucket, Key=settings.check_path("wiki/snapshot.json"))
-        body = cast(object, response.get("Body"))
-        if hasattr(body, "read"):
-            body = cast(BinaryIO, body).read()
-        if isinstance(body, bytes):
-            body = body.decode("utf-8")
-        if not isinstance(body, str):
+    except Exception as error:  # noqa: BLE001 - only a missing object is an absent snapshot
+        if _missing_key(error):
             return None
-        loaded = cast(object, json.loads(body))
-        return cast(dict[str, object], loaded) if isinstance(loaded, dict) else None
-    except Exception:  # noqa: BLE001 - no old snapshot is the same as a new one
+        raise
+    body = cast(object, response.get("Body"))
+    if hasattr(body, "read"):
+        body = cast(BinaryIO, body).read()
+    if isinstance(body, bytes):
+        body = body.decode("utf-8")
+    if not isinstance(body, str):
+        raise ValueError("snapshot body is not text")
+    loaded = cast(object, json.loads(body))
+    if not isinstance(loaded, dict):
+        raise ValueError("snapshot is not an object")
+    return cast(dict[str, object], loaded)
+
+
+#: A snapshot older than this turns its registry row's freshness check red.
+SNAPSHOT_STALE_S = 3 * 60 * 60
+
+
+def _age_seconds(value: object, now: datetime) -> float | None:
+    if not isinstance(value, str):
         return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return (now - at).total_seconds()
 
 
 def _git_value(folder: Path, *args: str) -> str:
@@ -326,9 +430,8 @@ def snapshot(*, settings: Settings, agent: str, deployment: LiveSettings, comman
              resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
              s3: slot.ObjectStore, now: datetime, mounts: str = "/proc/self/mounts",
              identity: Callable[[str], tuple[int, int]] | None = None,
-             build: object = None) -> tuple[int, dict[str, object]]:
+             build: BuildEnvelope | None = None) -> tuple[int, dict[str, object]]:
     """Read the wiki remote's main branch, scan every page and upload one JSON snapshot; never writes the wiki."""
-    _ = build
     from . import context as ctx
 
     wiki = deployment.wiki
@@ -358,8 +461,11 @@ def snapshot(*, settings: Settings, agent: str, deployment: LiveSettings, comman
     role_source = sources.get(slot.ROLE_DIR)
     if role_source is not None:
         candidate = Path(role_source) / ctx.WIKI_SCAN_RULES
-        if candidate.is_file():
-            rules = candidate
+        try:
+            if stat.S_ISREG(candidate.lstat().st_mode):
+                rules = candidate
+        except OSError:
+            pass
 
     key = {KEY: wiki.key}
     hosts = {KNOWN_HOSTS: "".join(f"{line}\n" for line in wiki.known_hosts)}
@@ -424,26 +530,35 @@ def snapshot(*, settings: Settings, agent: str, deployment: LiveSettings, comman
         committed_at = committed_at or now.strftime("%Y-%m-%dT%H:%M:%SZ")
         _, files = _wiki_files(folder)
         entries: list[dict[str, object]] = []
-        for relative, path in files:
-            meta, body = _front_matter(path.read_text(encoding="utf-8"))
-            entries.append({
-                "path": relative,
-                "name": _text(meta.get("name")),
-                "description": _text(meta.get("description")),
-                "updated": _text(meta.get("updated")),
-                "body": body,
-            })
+        page_data: list[tuple[str, bytes]] = []
+        try:
+            for relative, path in files:
+                data = _read_page(path)
+                page_data.append((relative, data))
+                entries.append(_page(relative, data.decode("utf-8")))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            return failed("wiki_snapshot_page_failed", error_type=type(error).__name__,
+                          commit=commit, pages=len(entries))
         key_name = settings.check_path("wiki/snapshot.json")
-        old = _snapshot_body(s3, settings)
+        try:
+            old = _snapshot_body(s3, settings)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            return failed("wiki_snapshot_read_failed", error_type=type(error).__name__,
+                          commit=commit, pages=len(entries))
         if old is not None and old.get("commit") == commit:
+            age = _age_seconds(old.get("generated_at"), now)
+            if age is not None and age > SNAPSHOT_STALE_S:
+                return failed("wiki_snapshot_stale", commit=commit, pages=len(entries))
             return 0, {**event, "commit": commit, "pages": len(entries), "outcome": "unchanged",
                        "reason": "wiki_snapshot_unchanged"}
+        if rules is None:
+            return failed("wiki_snapshot_scan_failed", commit=commit, pages=len(entries))
         with tempfile.TemporaryDirectory(prefix="wiki-scan-") as scanning:
             scan_root = Path(scanning)
-            for relative, path in files:
+            for relative, data in page_data:
                 target = scan_root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
+                target.write_bytes(b"wiki page\n" + data)
             scan_code = scan(scan_root, rules)
             if scan_code == 1:
                 return 1, {**event, "commit": commit, "pages": len(entries), "outcome": "refused",
@@ -463,6 +578,19 @@ def snapshot(*, settings: Settings, agent: str, deployment: LiveSettings, comman
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             return failed("wiki_snapshot_upload_failed", error_type=type(error).__name__,
                           commit=commit, pages=len(entries))
+        if build is not None:
+            from .publish_agens_health import publish_envelope
+
+            try:
+                envelope = build(check_id="wiki", label=f"Agent {agent}: wiki snapshot", status="ok",
+                                 summary=f"Wiki snapshot at {commit[:12]} ({len(entries)} pages)",
+                                 cadence_minutes=60, grace_minutes=120,
+                                 findings=[{"key": "commit", "detail": commit},
+                                           {"key": "pages", "detail": str(len(entries))}], now=now)
+                publish_envelope(s3, settings, "wiki", envelope)
+            except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+                return failed("publish_failed", error_type=type(error).__name__,
+                              commit=commit, pages=len(entries))
         return 0, {**event, "commit": commit, "pages": len(entries), "outcome": "uploaded"}
 
 
@@ -657,15 +785,15 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     mount = partial(secret_files.mount_ramfs, binary=settings.mount)
     release = partial(secret_files.unmount, binary=settings.umount)
     now = datetime.now(timezone.utc)
+    build = load_builder()
     if args.snapshot:
         status, line = snapshot(settings=settings, agent=args.agent, deployment=deployment, command=slot.run_command,
-                                resolve=resolve, mount=mount, release=release, s3=store, now=now)
+                                resolve=resolve, mount=mount, release=release, s3=store, now=now, build=build)
     else:
-        build = load_builder()
         status, line = run(settings=settings, agent=args.agent, deployment=deployment, command=slot.run_command,
                            resolve=resolve, mount=mount, release=release, s3=store, build=build, now=now)
-        failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
-                                         unit="wiki", s3=store, build=build)
+    failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
+                                     unit="wiki", s3=store, build=build)
     print(json.dumps(line, sort_keys=True))
     return status
 

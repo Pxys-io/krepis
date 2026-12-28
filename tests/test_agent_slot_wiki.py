@@ -311,7 +311,7 @@ def test_a_key_repository_reached_through_a_symlink_into_a_live_mount_is_refused
     assert (status, line["reason"], runs(calls)) == (1, "wiki_key_repo_refused", [])
 
 
-def _snapshot_store(old=None):
+def _snapshot_store(old=None, get_error=None):
     import io
 
     class Store:
@@ -320,6 +320,8 @@ def _snapshot_store(old=None):
             self.puts = []
 
         def get_object(self, *, Bucket, Key):
+            if get_error is not None:
+                raise get_error
             if self.old is None:
                 raise KeyError(Key)
             return {"Body": io.BytesIO(json.dumps(self.old).encode())}
@@ -330,7 +332,17 @@ def _snapshot_store(old=None):
     return Store()
 
 
-def _snapshot_runner(config, mounts, role, pages, *, commit, committed_at, code=0):
+def _role(tmp_path, *, rules=True):
+    role = tmp_path / "role"
+    role.mkdir()
+    if rules:
+        (role / context.WIKI_SCAN_RULES).write_text(
+            'title = "wiki test"\n[[rules]]\nid = "test-secret"\ndescription = "test"\n'
+            "regex = '''secret-token-[0-9]{4}'''\n", encoding="utf-8")
+    return role
+
+
+def _snapshot_runner(config, mounts, role, pages, *, commit, committed_at, code=0, links=None):
     from pathlib import Path
 
     binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
@@ -354,12 +366,70 @@ def _snapshot_runner(config, mounts, role, pages, *, commit, committed_at, code=
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
+        for relative, target in (links or {}).items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(target, path)
         return subprocess.CompletedProcess(argv, code, f"{commit}\n{committed_at}\n", "")
 
     return command
 
 
-def _go_snapshot(setup, tmp_path, command, store):
+def _git_remote(tmp_path, pages, *, links=None):
+    def git(*args):
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    who = ["-c", "user.name=a", "-c", "user.email=a@example.com"]
+    remote, seed = tmp_path / "remote.git", tmp_path / "seed"
+    git("init", "-q", "--bare", "-b", "main", str(remote))
+    git("clone", "-q", str(remote), str(seed))
+    for relative, text in pages.items():
+        path = seed / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    for relative, target in (links or {}).items():
+        path = seed / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, path)
+    git("-C", str(seed), "add", "-A")
+    git("-C", str(seed), *who, "commit", "-qm", "seed")
+    git("-C", str(seed), "push", "-q", "origin", "main")
+    commit = git("--git-dir", str(remote), "rev-parse", "main")
+    committed_at = git("--git-dir", str(remote), "show", "-s", "--format=%cI", "main")
+    return remote, commit, committed_at
+
+
+def _git_snapshot_runner(config, mounts, role, remote):
+    from pathlib import Path
+
+    binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
+                        {"Destination": "/etc/agent/config.json", "Source": str(config), "RW": False},
+                        {"Destination": "/etc/agent/role", "Source": str(role), "RW": False},
+                        {"Destination": secret_files.MOUNT, "Source": "/run/live-credentials", "RW": False}])
+
+    def command(argv, *, timeout):
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
+        if argv[1] == "rm":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if wiki.SNAPSHOT in argv:
+            root = None
+            for part in argv:
+                if part.startswith("--volume="):
+                    host, destination, _mode = part.removeprefix("--volume=").rsplit(":", 2)
+                    if destination == wiki.SNAPSHOT_MOUNT:
+                        root = Path(host)
+            assert root is not None
+            result = subprocess.run(["sh", "-c", wiki.SNAPSHOT, "snapshot", str(root), str(remote)],
+                                    capture_output=True, text=True, check=False,
+                                    env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+            return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    return command
+
+
+def _go_snapshot(setup, tmp_path, command, store, *, build=None):
     settings, deployment, _, mounts = setup
 
     def mount(directory):
@@ -372,29 +442,29 @@ def _go_snapshot(setup, tmp_path, command, store):
     return wiki.snapshot(settings=settings, agent=AGENT, deployment=deployment, command=command,
                          resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=store,
                          now=datetime(2026, 12, 27, 9, 23, tzinfo=timezone.utc), mounts=str(mounts),
-                         identity=lambda _: (os.getuid(), os.getgid()))
+                         identity=lambda _: (os.getuid(), os.getgid()), build=build)
 
 
 def test_snapshot_reads_hand_merged_page(setup, tmp_path):
+    """Real git: the snapshot reads the page another writer merged into the wiki's remote main."""
     _, _, config, mounts = setup
-    role = tmp_path / "role"
-    role.mkdir()
+    role = _role(tmp_path)
     pages = {
         "index.md": "---\nname: Index\ndescription: Shared page\nupdated: 2026-12-27T08:00:00Z\n---\n# Shared\n\nBody.\n",
         "experts/assistant/notes.md": "---\nname: Notes\ndescription: Assistant notes\nupdated: 2026-12-26\n---\nAssistant body.\n",
     }
+    remote, commit, committed_at = _git_remote(tmp_path, pages)
     store = _snapshot_store()
-    command = _snapshot_runner(config, mounts, role, pages, commit="a" * 40,
-                               committed_at="2026-12-27T08:00:00+00:00")
+    command = _git_snapshot_runner(config, mounts, role, remote)
     status, line = _go_snapshot(setup, tmp_path, command, store)
     assert (status, line["event"], line["outcome"]) == (0, "wiki_snapshot", "uploaded")
-    assert line["commit"] == "a" * 40 and line["pages"] == 2
+    assert line["commit"] == commit and line["pages"] == 2
     [(put, document)] = store.puts
     assert put["Key"] == "checks/wiki/snapshot.json"
     assert document == {
         "schema": 1,
-        "commit": "a" * 40,
-        "committed_at": "2026-12-27T08:00:00+00:00",
+        "commit": commit,
+        "committed_at": committed_at,
         "generated_at": "2026-12-27T09:23:00Z",
         "pages": [
             {"path": "experts/assistant/notes.md", "name": "Notes", "description": "Assistant notes",
@@ -408,18 +478,14 @@ def test_snapshot_reads_hand_merged_page(setup, tmp_path):
 @pytest.mark.skipif(__import__("shutil").which("gitleaks") is None, reason="gitleaks not on PATH")
 def test_snapshot_scan_refuses_secret(setup, tmp_path):
     _, _, config, mounts = setup
-    role = tmp_path / "role"
-    role.mkdir()
-    (role / context.WIKI_SCAN_RULES).write_text(
-        'title = "wiki test"\n[[rules]]\nid = "test-secret"\ndescription = "test"\n'
-        "regex = '''secret-token-[0-9]{4}'''\n", encoding="utf-8")
+    role = _role(tmp_path)
     secret = "secret-" + "token-1234"
     pages = {"index.md": f"---\nname: Index\n---\n{secret}\n"}
     old = {"schema": 1, "commit": "old", "committed_at": "2026-12-26T08:00:00+00:00",
            "generated_at": "2026-12-26T09:00:00Z", "pages": []}
     store = _snapshot_store(old)
-    command = _snapshot_runner(config, mounts, role, pages, commit="b" * 40,
-                               committed_at="2026-12-27T08:00:00+00:00")
+    remote, _, _ = _git_remote(tmp_path, pages)
+    command = _git_snapshot_runner(config, mounts, role, remote)
     status, line = _go_snapshot(setup, tmp_path, command, store)
     assert (status, line["outcome"], line["reason"], line["pages"]) == (
         1, "refused", "wiki_snapshot_refused", 1)
@@ -428,8 +494,7 @@ def test_snapshot_scan_refuses_secret(setup, tmp_path):
 
 def test_snapshot_unchanged_skips(setup, tmp_path):
     _, _, config, mounts = setup
-    role = tmp_path / "role"
-    role.mkdir()
+    role = _role(tmp_path)
     old = {"schema": 1, "commit": "c" * 40, "committed_at": "2026-12-27T08:00:00+00:00",
            "generated_at": "2026-12-27T09:00:00Z", "pages": []}
     store = _snapshot_store(old)
@@ -439,3 +504,165 @@ def test_snapshot_unchanged_skips(setup, tmp_path):
     assert (status, line["outcome"], line["reason"], line["pages"]) == (
         0, "unchanged", "wiki_snapshot_unchanged", 1)
     assert store.puts == []
+
+
+def test_snapshot_never_follows_a_page_symlink_out_of_the_checkout(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nname: Outside\n---\nnot a wiki page\n", encoding="utf-8")
+    remote, commit, _ = _git_remote(tmp_path, {}, links={"index.md": str(outside)})
+    store = _snapshot_store()
+    command = _git_snapshot_runner(config, mounts, role, remote)
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"]) == (0, "uploaded")
+    [(_, document)] = store.puts
+    assert document["commit"] == commit and document["pages"] == []
+
+
+def test_snapshot_requires_the_role_scan_rules(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path, rules=False)
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"], line["pages"]) == (
+        1, "error", "wiki_snapshot_scan_failed", 1)
+    assert store.puts == []
+
+
+@pytest.mark.skipif(__import__("shutil").which("gitleaks") is None, reason="gitleaks not on PATH")
+def test_snapshot_scans_a_page_that_starts_like_a_pdf(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    secret = "secret-" + "token-1234"
+    remote, _, _ = _git_remote(tmp_path, {"index.md": f"%PDF-1.4\n{secret}\n"})
+    store = _snapshot_store()
+    command = _git_snapshot_runner(config, mounts, role, remote)
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"]) == (1, "refused", "wiki_snapshot_refused")
+    assert store.puts == []
+
+
+def test_snapshot_fails_when_gitleaks_did_not_read_the_whole_page(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    rules = _role(tmp_path) / context.WIKI_SCAN_RULES
+    folder = tmp_path / "pages"
+    folder.mkdir()
+    (folder / "index.md").write_text("wiki page\nsecret\n", encoding="utf-8")
+    monkeypatch.setattr(wiki.subprocess, "run",
+                        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, "", "scanned ~0 bytes (0)"))
+    assert wiki.scan(Path(folder), rules) == 2
+
+
+def test_snapshot_old_snapshot_over_three_hours_old_fails_freshness(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    old = {"schema": 1, "commit": "c" * 40, "committed_at": "2026-12-27T04:00:00+00:00",
+           "generated_at": "2026-12-27T05:00:00Z", "pages": []}
+    store = _snapshot_store(old)
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="c" * 40, committed_at="2026-12-27T04:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"], line["pages"]) == (
+        1, "error", "wiki_snapshot_stale", 1)
+    assert store.puts == []
+
+
+def test_snapshot_publishes_a_freshness_check_that_goes_stale_after_three_hours(setup, tmp_path):
+    from krepis.agent_slot.publish_agens_health import load_builder
+
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store, build=load_builder())
+    assert (status, line["outcome"]) == (0, "uploaded")
+    assert [put["Key"] for put, _ in store.puts] == [
+        "checks/wiki/snapshot.json", "checks/wiki/latest.json"]
+    envelope = store.puts[1][1]
+    assert envelope["check_id"] == "wiki" and envelope["status"] == "ok"
+    assert envelope["valid_until"] == "2026-12-27T12:23:00+00:00"
+
+
+def test_snapshot_store_read_failure_is_not_treated_as_absent(setup, tmp_path):
+    class ClientError(Exception):
+        response = {"Error": {"Code": "AccessDenied"}}
+
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    store = _snapshot_store(get_error=ClientError())
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"], line["pages"]) == (
+        1, "error", "wiki_snapshot_read_failed", 1)
+    assert store.puts == []
+
+
+def test_snapshot_with_no_pages_does_not_publish_a_child_folder(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role,
+                               {"archive/index.md": "---\nname: Archived\n---\nArchive body.\n"},
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["pages"]) == (0, "uploaded", 0)
+    [(_, document)] = store.puts
+    assert document["pages"] == []
+
+
+def test_snapshot_includes_dot_prefixed_pages(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    pages = {
+        ".notes.md": "---\nname: Root notes\n---\nRoot.\n",
+        "experts/assistant/.notes.md": "---\nname: Assistant notes\n---\nAssistant.\n",
+    }
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, pages,
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["pages"]) == (0, "uploaded", 2)
+    [(_, document)] = store.puts
+    assert [page["path"] for page in document["pages"]] == [
+        ".notes.md", "experts/assistant/.notes.md"]
+
+
+def test_snapshot_front_matter_keeps_indented_delimiters_and_boolean_words(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    pages = {
+        "index.md": "---\nname: On\ndescription: |\n  First\n  ---\n  Second\n---\nBody.\n",
+        "experts/assistant/flag.md": "---\nname: No\ndescription: Off\nupdated: yes\n---\nFlag.\n",
+    }
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, pages,
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["pages"]) == (0, "uploaded", 2)
+    [(_, document)] = store.puts
+    flag, index = document["pages"]
+    assert index["name"] == "On"
+    assert index["description"] == "First\n---\nSecond\n"
+    assert index["body"] == "Body.\n"
+    assert (flag["name"], flag["description"], flag["updated"], flag["body"]) == (
+        "No", "Off", "yes", "Flag.\n")
+
+
+def test_the_snapshot_step_runs_before_the_wiki_run_and_cannot_block_it():
+    units = dict(render.wiki_units(53, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
+                                   path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
+                                   limits=Memory(high="96M", max="128M"), snapshot=True))
+    service = units[f"agent-wiki-{AGENT}.service"]
+    lines = service.splitlines()
+    snapshot_index = next(i for i, line in enumerate(lines) if "--snapshot" in line)
+    ordinary_index = next(i for i, line in enumerate(lines)
+                          if line == f"ExecStart=/usr/bin/python3 -m krepis.agent_slot.wiki --config /etc/x.yaml "
+                                     f"--agent {AGENT}")
+    assert lines[snapshot_index].startswith("ExecStart=-")
+    assert snapshot_index < ordinary_index
