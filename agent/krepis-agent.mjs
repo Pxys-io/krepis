@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
@@ -135,15 +135,19 @@ const plans = {
       if ((this.tools ??= tools) !== tools) throw -32602;
       this.folders.add(resolve(params.cwd));
       // The adapter trusts a project that no file speaks of, and then its .codex may run commands and allow tools.
-      const settings = tools ? ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false'] : [];
+      // Off is all that reads, runs or spends beside the product's tools. What stays can only talk, or ask for a yes.
+      const settings = tools ? ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false', 'view_image = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', '[skills]', 'include_instructions = false'] : [];
       for (const folder of this.folders) settings.push('[projects.' + JSON.stringify(folder) + ']', 'trust_level = "untrusted"');
-      await writeFile(join(home, 'config.toml'), settings.join('\n') + '\n');
+      // In one step: Codex may be reading it for another session.
+      const next = join(home, randomBytes(8).toString('hex'));
+      await writeFile(next, settings.join('\n') + '\n');
+      await rename(next, join(home, 'config.toml'));
       params._meta = { codex: { ephemeral: true } };
       if (systemPrompt) params.systemPrompt = { mode: 'append', content: [{ type: 'text', text: systemPrompt }] };
     },
   },
 };
-const codexSignIn = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
+const codexSignIn = () => resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
 let plan = plans['claude-plan']; // Until the router's list says which.
 let secrets = [key && 'sk-' + key, key, pass];
 const pending = new Map();
@@ -278,6 +282,8 @@ function relay(router, version, terminal) {
     outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
     const { signal } = hungUp;
     try {
+      // The program has renewed its sign-in: keep the new one from the client too.
+      if (!secrets.includes(incoming.headers.authorization?.slice('Bearer '.length))) secrets = [...await plan.signIn().catch(() => []), ...secrets];
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
       const body = Buffer.concat(chunks);

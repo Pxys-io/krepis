@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -141,7 +141,7 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
       KREPIS_ROUTER_KEY: key, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
-      CODEX_HOME: codexHome, OPENAI_API_KEY: 'unwanted-key', CODEX_ACCESS_TOKEN: 'unwanted-token',
+      CODEX_HOME: relative(process.cwd(), codexHome), OPENAI_API_KEY: 'unwanted-key', CODEX_ACCESS_TOKEN: 'unwanted-token',
       CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'http://127.0.0.1:' + server.address().port + '/renew',
       DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
       HTTP_PROXY: 'http://127.0.0.1:1', http_proxy: 'http://127.0.0.1:1',
@@ -327,9 +327,12 @@ test('runs Codex on a ChatGPT plan with a fixed model, and only the tools of the
     assert.equal(headers.authorization, 'Bearer ' + chatgpt('first').access_token);
     assert.equal(headers['x-litellm-api-key'], 'sk-' + key);
   }
-  const output = JSON.stringify(requests[1].body.input.find(({ type }) => type === 'custom_tool_call_output'));
-  assert.match(output, /mcp__own__make/);
-  assert.doesNotMatch(output, /exec_command|theirs/);
+  // All that Codex offers its model. A new release may add a tool: one that reads, runs or spends must be switched off.
+  const { output } = requests[1].body.input.find(({ type }) => type === 'custom_tool_call_output');
+  assert.deepEqual(JSON.parse(output.at(-1).text), ['apply_patch', 'clock__curr_time', 'list_mcp_resource_templates', 'list_mcp_resources',
+    'mcp__own__make', 'message_user__request_user_input', 'read_mcp_resource']);
+  assert.deepEqual(requests[0].body.input.flatMap(({ tools }) => tools ?? []).flatMap(({ tools }) => tools).map(({ name }) => name),
+    ['exec', 'wait', 'request_user_input_async', 'send_message_to_user_async']);
   assert.deepEqual(readdirSync(codexHome).sort(), ['auth.json', 'config.toml'], 'nothing else is kept beside the sign-in');
 });
 
@@ -378,9 +381,11 @@ for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], 
 
 test('keeps the sign-in that Codex renews, and says so when it cannot be renewed', async (t) => {
   const kept = ({ codexHome }) => JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token;
-  const expired = await fixture(t, { plan: codex, signedIn: 'expired' });
+  const tool = 'text(await tools.exec_command({ cmd: "cat $CODEX_HOME/auth.json" }));'; // The client may not see the new one either.
+  const expired = await fixture(t, { plan: codex, signedIn: 'expired', externalTools: false, tool });
   assert.equal((await expired.prompt()).result?.stopReason, 'end_turn');
-  assert.deepEqual(expired.requests.map(({ headers }) => headers.authorization), ['Bearer ' + chatgpt('second').access_token]);
+  assert.deepEqual(expired.requests.map(({ headers }) => headers.authorization), Array(2).fill('Bearer ' + chatgpt('second').access_token));
+  assert.match(expired.seen.join('\n'), /\[redacted\]/);
   assert.equal(kept(expired), 'invented-refresh-second');
   // Refused before its time: Codex looks if another process has renewed it, asks with what it finds, and then renews it.
   // Without chatgpt.com, as here, that prompt fails all the same. The next one has the new sign-in.
