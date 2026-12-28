@@ -12,6 +12,7 @@ from krepis.aws import (
     InvokeResult,
     LambdaEnvMergeError,
     LambdaInvokeError,
+    _LAMBDA_ENV_MAX_ATTEMPTS,
     invoke_lambda_with_retry,
     main,
     merge_lambda_environment,
@@ -219,6 +220,7 @@ class FakeLambda:
         self.calls = []
         self.aliases: "list[dict]" = []
         self.next_version = "518"
+        self.revision = "1"
 
     def get_waiter(self, name):
         return FakeWaiter(self.calls, name)
@@ -227,13 +229,21 @@ class FakeLambda:
         if self.read_error:
             raise self.read_error
         self.calls.append(("read", FunctionName))
-        return {"Environment": {"Variables": dict(self.variables)}}
+        return {
+            "Environment": {"Variables": dict(self.variables)},
+            "RevisionId": self.revision,
+        }
 
-    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+    def update_function_configuration(  # noqa: N803
+        self, FunctionName, Environment, RevisionId=None
+    ):
         if self.write_error:
             raise self.write_error
+        if RevisionId is not None and RevisionId != self.revision:
+            raise _client_error("PreconditionFailedException", "stale revision")
         self.calls.append(("write", FunctionName))
         self.variables = dict(Environment["Variables"])
+        self.revision = str(int(self.revision) + 1)
 
     # ── alias / version surface (remove_lambda_environment_keys) ──────────
     def list_aliases(self, FunctionName):  # noqa: N803
@@ -275,7 +285,7 @@ class TestMergeLambdaEnvironment:
     def test_absent_environment_block_is_not_a_crash(self):
         class Bare(FakeLambda):
             def get_function_configuration(self, FunctionName):  # noqa: N803
-                return {}
+                return {"RevisionId": self.revision}
 
         client = Bare()
         merge_lambda_environment("f", {"A": "1"}, client=client)
@@ -302,6 +312,59 @@ class TestMergeLambdaEnvironment:
         client = FakeLambda(write_error=RuntimeError("conflict"))
         with pytest.raises(LambdaEnvMergeError):
             merge_lambda_environment("f", {"A": "1"}, client=client)
+
+    def test_a_concurrent_write_between_read_and_update_is_kept(self):
+        class ConcurrentWriter(FakeLambda):
+            def __init__(self):
+                super().__init__({"EXISTING": "x"})
+                self.rejected = False
+
+            def update_function_configuration(  # noqa: N803
+                self, FunctionName, Environment, RevisionId=None
+            ):
+                if not self.rejected:
+                    self.rejected = True
+                    self.variables["OTHER_WRITER"] = "kept"
+                    self.revision = "2"
+                    raise _client_error(
+                        "PreconditionFailedException", "function changed"
+                    )
+                return super().update_function_configuration(
+                    FunctionName=FunctionName,
+                    Environment=Environment,
+                    RevisionId=RevisionId,
+                )
+
+        client = ConcurrentWriter()
+        total = merge_lambda_environment("fn", {"NEW": "1"}, client=client)
+        assert total == 3
+        assert client.variables == {
+            "EXISTING": "x",
+            "OTHER_WRITER": "kept",
+            "NEW": "1",
+        }
+
+    def test_a_function_that_keeps_changing_raises_after_the_last_attempt(self):
+        class AlwaysChanging(FakeLambda):
+            def __init__(self):
+                super().__init__({"EXISTING": "x"})
+                self.write_attempts = 0
+
+            def update_function_configuration(  # noqa: N803
+                self, FunctionName, Environment, RevisionId=None
+            ):
+                self.write_attempts += 1
+                self.revision = str(int(self.revision) + 1)
+                raise _client_error(
+                    "PreconditionFailedException", "function changed"
+                )
+
+        client = AlwaysChanging()
+        with pytest.raises(LambdaEnvMergeError) as ei:
+            merge_lambda_environment("fn", {"NEW": "1"}, client=client)
+        assert client.write_attempts == _LAMBDA_ENV_MAX_ATTEMPTS
+        assert "fn" in str(ei.value)
+        assert str(_LAMBDA_ENV_MAX_ATTEMPTS) in str(ei.value)
 
 
 class TestMergeLambdaEnvCli:
@@ -536,6 +599,39 @@ class TestRemoveLambdaEnvironmentKeys:
         client.write_error = RuntimeError("conflict")
         with pytest.raises(LambdaEnvMergeError):
             remove_lambda_environment_keys("f", ["GITHUB_TOKEN"], client=client)
+
+    def test_a_concurrent_write_during_removal_is_kept(self):
+        class ConcurrentWriter(FakeLambda):
+            def __init__(self):
+                super().__init__({"GITHUB_TOKEN": "dead", "FMP_API_KEY": "x"})
+                self.aliases = [{"Name": "live", "FunctionVersion": "$LATEST"}]
+                self.rejected = False
+
+            def update_function_configuration(  # noqa: N803
+                self, FunctionName, Environment, RevisionId=None
+            ):
+                if not self.rejected:
+                    self.rejected = True
+                    self.variables["OTHER_WRITER"] = "kept"
+                    self.revision = "2"
+                    raise _client_error(
+                        "PreconditionFailedException", "function changed"
+                    )
+                return super().update_function_configuration(
+                    FunctionName=FunctionName,
+                    Environment=Environment,
+                    RevisionId=RevisionId,
+                )
+
+        client = ConcurrentWriter()
+        remaining, published = remove_lambda_environment_keys(
+            "fn", ["GITHUB_TOKEN"], client=client
+        )
+        assert (remaining, published) == (2, None)
+        assert client.variables == {
+            "FMP_API_KEY": "x",
+            "OTHER_WRITER": "kept",
+        }
 
 
 class TestRemoveLambdaEnvCli:
