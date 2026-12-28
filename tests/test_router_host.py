@@ -1051,3 +1051,38 @@ def test_a_callers_key_hash_does_not_put_scan_times_in_the_provider_request(
         assert isinstance(own, dict)
         logs = own["spend_logs_metadata"]
         assert logs["scan_seconds"] >= 0 and logs["scan_failed"] is False
+
+
+@pytest.mark.parametrize(("error", "route", "begun", "sent"), [
+    ({"status_code": 500}, "/v1/messages", 500, (503, None)),
+    ({"status_code": 408}, "/v1/chat/completions", 408, (503, None)),
+    ({"status_code": 429, "headers": {"retry-after": "30"}}, "/v1/messages", 429, (429, "30")),
+    ({"status_code": 429, "headers": {"retry-after": "Mon, 04 Jan 2027 07:00:00 GMT"}}, "/v1/responses", 429,
+     (429, "Mon, 04 Jan 2027 07:00:00 GMT")),
+    ({"status_code": 429, "headers": {"retry-after": "-1"}}, "/v1/messages", 429, (429, None)),
+    ({"status_code": 429, "headers": {"retry-after": "soon\r\nx: y"}}, "/v1/messages", 429, (429, None)),
+    ({"status_code": 400}, "/v1/messages", 400, (400, None)),
+    ({"status_code": 500}, "/v1/chat/completions", 200, (200, None)),  # an answer that had begun, or a fallback's
+    ({"status_code": 500}, "/anthropic/v1/messages", 500, (500, None)),  # Claude Code gets Anthropic's own answer
+])
+def test_an_error_has_the_status_of_its_kind_on_every_ordinary_route(
+        error: dict[str, Any], route: str, begun: int, sent: tuple[int, str | None], monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("litellm")
+    from krepis.router_host import request_scan
+
+    monkeypatch.setattr(request_scan, "CALLERS", frozenset({"builder"}))
+    monkeypatch.setattr(request_scan, "_from_claude_code", lambda _: True)
+    seen: list[Any] = []
+
+    async def app(_scope: object, _receive: object, send: Any) -> None:
+        raised = Exception()
+        vars(raised).update(error)
+        await request_scan.scan.async_post_call_failure_hook({}, raised, cast("Any", None))
+        await send({"type": "http.response.start", "status": begun, "headers": []})
+
+    async def send(message: Any) -> None:
+        seen.append(message)
+
+    scope: Any = {"type": "http", "method": "POST", "path": route, "headers": []}
+    asyncio.run(request_scan._Gate(app)(scope, cast("Any", None), send))
+    assert (seen[0]["status"], dict(seen[0]["headers"]).get(b"retry-after")) == (sent[0], sent[1] and sent[1].encode())

@@ -192,17 +192,19 @@ with tempfile.TemporaryDirectory() as folder:
         check(received == [] or ("cache_control" in received[0]) == (model != "one" and model != "med"),
               f"{model}: only what goes to Claude is marked to be cached")
         time.sleep(1)  # litellm adds the cost up after it has answered
-    path = f"{address}/v1/chat/completions"
-    for provider_status, expected in ((429, 429), (402, 402), (500, 503)):
-        answer = requests.post(path, headers=MASTER, json={**ask, "model": "one"}, timeout=60)
-        check(answer.status_code == expected, f"provider HTTP {provider_status} becomes {expected}: {answer.status_code}")
-        if provider_status == 429:
-            check(answer.headers.get("retry-after") == "30", "the provider's retry-after reaches the caller")
+    for route, asked in (("/v1/chat/completions", ask), ("/v1/messages", ask), ("/v1/responses", {"input": "hello"})):
+        for provider_status, expected in ((429, 429), (402, 402), (500, 503), (502, 503), (400, 400)):
+            for stream in (False, True):
+                answer = requests.post(address + route, headers=MASTER, json={**asked, "model": "one", "stream": stream}, timeout=60)
+                check(answer.status_code == expected, f"{route} stream={stream}, provider HTTP {provider_status} becomes {expected}: "
+                      f"{answer.status_code}")
+                check(answer.headers.get("retry-after") == ("30" if provider_status == 429 else None),
+                      f"{route}: the provider's retry-after reaches the caller: {answer.headers.get('retry-after')}")
     provider_status = 200
     received.clear()
     for headers, model, expected in (({"Authorization": "Bearer invented-invalid-key"}, "one", 401),
                                      (MASTER, "not-listed", 400)):
-        answer = requests.post(path, headers=headers, json={**ask, "model": model}, timeout=60)
+        answer = requests.post(f"{address}/v1/chat/completions", headers=headers, json={**ask, "model": model}, timeout=60)
         check(answer.status_code == expected and not received, f"router HTTP {expected}: {answer.status_code}")
     known = requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
     for name in (row["model_info"]["id"] for row in known):  # one of them falls back to "one"

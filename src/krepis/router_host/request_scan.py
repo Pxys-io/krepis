@@ -17,14 +17,14 @@ import json
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
 
-from fastapi import HTTPException
-from litellm.exceptions import BudgetExceededError, RateLimitError
+from litellm.exceptions import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException
 
@@ -90,6 +90,27 @@ def _from_claude_code(headers: list[tuple[bytes, bytes]]) -> bool:
             and PLAN_SIGN_IN.fullmatch(sign_ins[0]) is not None and all(name != b"x-api-key" for name, _ in sent))
 
 
+#: Where the failure hook leaves the kind of the request's error, for the gate.
+FINAL: ContextVar[list[tuple[int, str | None]]] = ContextVar("final")
+
+
+def _with_error_kind(send: Send) -> Send:
+    """Give an error the status of its kind. An answer that has begun, or that came from a fallback, stays as it is."""
+    final: list[tuple[int, str | None]] = []
+    FINAL.set(final)
+
+    async def sent(message: MutableMapping[str, object]) -> None:
+        if final and message["type"] == "http.response.start" and cast(int, message["status"]) >= 400:
+            message["status"], retry = final[-1]
+            headers = cast("list[tuple[bytes, bytes]]", message.get("headers") or [])
+            if retry:
+                headers = [pair for pair in headers if pair[0].lower() != b"retry-after"] + [(b"retry-after", retry.encode())]
+            message["headers"] = headers
+        await send(message)
+
+    return sent
+
+
 class _Gate:
     """Serve reads, administration and the scanned routes only. A read that litellm would pass on to a
     provider still meets the hook, which refuses its route."""
@@ -115,7 +136,7 @@ class _Gate:
         elif len(kinds) > 1 or not all(JSON.fullmatch(kind) for kind in kinds):
             status, message = 415, NOT_JSON
         else:
-            return await self.app(scope, receive, send)
+            return await self.app(scope, receive, _with_error_kind(send) if path in ORDINARY else send)
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
         await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
 
@@ -160,17 +181,31 @@ def _redact(data: dict[str, object], block: str | None) -> DLPVerdict:
     return redact_request(data, ignore=added)
 
 
-def _retry_after(error: RateLimitError) -> str | None:
-    """Only relay a valid HTTP Retry-After, never arbitrary provider headers."""
-    retry = error.response.headers.get("retry-after")
-    if not retry:
-        return None
-    if retry.isascii() and retry.isdecimal():
-        return retry
-    try:
-        return format_datetime(parsedate_to_datetime(retry), usegmt=True)
-    except (TypeError, ValueError):
-        return None
+def _retry_after(error: Exception) -> str | None:
+    """The provider's Retry-After, if it is a valid one. Where litellm keeps it depends on the route."""
+    places: tuple[object, ...] = (getattr(error, "litellm_response_headers", None), getattr(error, "headers", None),
+                                  getattr(getattr(error, "response", None), "headers", None))
+    for headers in places:
+        retry = cast("Mapping[str, object]", headers).get("retry-after") if isinstance(headers, Mapping) else None
+        if not isinstance(retry, str):
+            continue
+        if retry.isascii() and retry.isdecimal():
+            return retry
+        try:
+            return format_datetime(parsedate_to_datetime(retry), usegmt=True)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _error_kind(error: Exception) -> tuple[int, str | None] | None:
+    """The status, and the Retry-After, of one of the fixed kinds of error, where litellm would answer with another."""
+    if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
+        return 402, None
+    status = str(getattr(error, "code", None) if isinstance(error, ProxyException) else getattr(error, "status_code", None))
+    if status == "408" or re.fullmatch("5[0-9][0-9]", status):
+        return 503, None
+    return (429, _retry_after(error)) if status == "429" else None
 
 
 class Scan(CustomLogger):
@@ -216,24 +251,13 @@ class Scan(CustomLogger):
             raise Refusal(400, "the request holds a secret that the router can't remove")
         raise Refusal(503, "the router could not scan the request for secrets")
 
-
     async def async_post_call_failure_hook(self, request_data: dict[str, object], original_exception: Exception,
-                                          user_api_key_dict: UserAPIKeyAuth,
-                                          traceback_str: str | None = None) -> HTTPException | None:
-        """Normalize the final API error after LiteLLM has tried its configured retry and fallback policy."""
-        if user_api_key_dict.request_route not in ORDINARY:
-            return None
-        error = original_exception
-        if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
-            return HTTPException(402, "the request has no credit left")
-        status: object = error.code if isinstance(error, ProxyException) else getattr(error, "status_code", None)
-        if isinstance(status, str) and status.isascii() and status.isdecimal() and len(status) == 3:
-            status = int(status)
-        if isinstance(status, int) and (status == 408 or 500 <= status < 600 and status != 503):
-            return HTTPException(503, "the model is unavailable")
-        if isinstance(error, RateLimitError) and (retry := _retry_after(error)):
-            return HTTPException(429, "the model reached its limit", headers={"retry-after": retry})
-        return None
+                                           user_api_key_dict: UserAPIKeyAuth, traceback_str: str | None = None) -> None:
+        """litellm calls this once it has no retry or fallback left. The gate sends the status: litellm takes a new
+        error from here on some routes, and on /v1/messages it does not."""
+        if (kind := _error_kind(original_exception)) and (final := FINAL.get(None)) is not None:
+            final.append(kind)
+
 
 scan = Scan()
 
