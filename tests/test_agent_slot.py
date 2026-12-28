@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 import json
 import subprocess
 from contextlib import contextmanager
@@ -296,6 +297,16 @@ def test_the_live_containers_output_reaches_the_units_journal_whatever_the_hosts
                         image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
                         role=tmp_path / "role")
     assert "\nLogDriver=passthrough\n" in unit
+
+
+def test_a_promotion_never_records_the_old_unit_as_failed_on_a_stop_timeout(tmp_path, settings, deployment):
+    """systemd's stop bound fell under podman's own grace, so each swap logged the old unit as timed out (12-27)."""
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
+                        role=tmp_path / "role")
+    container = int(re.search(r"^StopTimeout=(\d+)$", unit, re.M).group(1))
+    service = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
+    assert container >= 30 and service > container
 
 
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
