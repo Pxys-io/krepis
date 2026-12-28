@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
@@ -14,7 +15,10 @@ import { fileURLToPath } from 'node:url';
 const model = process.argv[2];
 const key = process.env.KREPIS_ROUTER_KEY;
 const signIn = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+// Claude Code's tools can read its variables, so it gets this in place of the router's key. Only the relay takes it.
+const pass = randomBytes(24).toString('hex');
 const workedBy = [{ model: model ?? '', family: 'claude' }];
+const INSTRUCTIONS = 'Before you start, read the instructions of the project in CLAUDE.md or AGENTS.md, if there are any.';
 const modes = { write: 'auto', review: 'plan' };
 const messages = {
   [-32000]: 'Model sign-in or setup failed',
@@ -24,6 +28,9 @@ const messages = {
   [-32602]: 'Invalid request',
 };
 const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 };
+// Claude Code may get over these by itself. If it doesn't, this is what its error means.
+const later = { 413: -32602, 422: -32602 };
+let refused;
 const pending = new Map();
 const wantedModes = new Map();
 
@@ -36,7 +43,7 @@ function send(message) {
   // Child diagnostics and upstream error bodies can contain credentials.
   const wire = JSON.stringify(message, (_name, value) => {
     if (typeof value !== 'string') return value;
-    for (const secret of [signIn, key && 'sk-' + key, key]) {
+    for (const secret of [signIn, key && 'sk-' + key, key, pass]) {
       if (secret) value = value.replaceAll(secret, '[redacted]');
     }
     return value;
@@ -64,13 +71,15 @@ function resetTime(headers) {
   return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined;
 }
 
+const isDown = (status) => status === 408 || status >= 500;
+
 /** Tries again when the other side can't be reached or is down: it may be restarting, or full for a moment. */
 async function patiently(call, signal) {
   for (const wait of [1000, 4000, 0]) {
     try {
       const answer = await call();
       const status = answer.status ?? answer.statusCode;
-      if (status < 500 || !wait) return answer;
+      if (!isDown(status) || !wait) return answer;
       note('trying again', { status });
       answer.destroy?.();
     } catch (error) {
@@ -88,7 +97,7 @@ async function discover(router) {
       headers, redirect: 'error', signal: AbortSignal.timeout(5000),
     }));
     // The table of codes is for a model's answers. A router without this list is a wrong address.
-    if (!response.ok) throw codes[response.status] ?? (response.status >= 500 ? -32005 : -32000);
+    if (!response.ok) throw codes[response.status] ?? (isDown(response.status) ? -32005 : -32000);
     return (await response.json()).data;
   }
   let listed;
@@ -122,21 +131,23 @@ function forward(target, headers, method, body, signal) {
 // Observe the router's status before Claude Code can wait or retry on its own.
 // Forward the original Claude Code request to the fixed router, including its native sign-in.
 function relay(router, version, terminal) {
+  let lost = 0;
   return createServer(async (incoming, outgoing) => {
     const path = incoming.url;
-    if (incoming.headers['x-litellm-api-key'] !== 'sk-' + key
+    if (incoming.headers['x-litellm-api-key'] !== pass
         || !/^\/anthropic\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?|$)/.test(path)) {
       outgoing.writeHead(403).end();
       return;
     }
     const target = new URL(router + path);
-    const headers = { ...incoming.headers, host: target.host };
+    const headers = { ...incoming.headers, host: target.host, 'x-litellm-api-key': 'sk-' + key };
     const prompt = [...pending].find(([, method]) => method === 'session/prompt')?.[0];
     const messagesRequest = incoming.method === 'POST' && /^\/anthropic\/v1\/messages(?:\?|$)/.test(path);
     // Claude Code hangs up when a prompt is cancelled. Then nothing has failed.
     const hungUp = new AbortController();
     outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
     const { signal } = hungUp;
+    let broken = false;
     try {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
@@ -146,15 +157,16 @@ function relay(router, version, terminal) {
         // Work is done by the one model that was asked for. A request without tools is a helper of Claude Code's own:
         // its auto mode has another Claude model judge each command.
         if (asked.tools?.length && asked.model !== version) {
-          outgoing.writeHead(400).end();
-          note('another model', { asked: asked.model });
-          if (prompt !== undefined) terminal(prompt, -32602);
+          note('another model', { asked: asked.model }); // A subagent. Only its own request fails.
+          const error = { type: 'invalid_request_error', message: 'Only the model ' + version + ' is served here' };
+          outgoing.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'error', error }));
           return;
         }
       }
       const once = () => forward(target, headers, incoming.method, body, signal);
       const answer = await (messagesRequest ? patiently(once, signal) : once());
-      const code = codes[answer.statusCode] ?? (answer.statusCode >= 500 ? -32005 : undefined);
+      const code = codes[answer.statusCode] ?? (isDown(answer.statusCode) ? -32005 : undefined);
+      if (messagesRequest) refused = later[answer.statusCode];
       if (messagesRequest && code && prompt !== undefined) {
         note('refused', { status: answer.statusCode });
         answer.destroy();
@@ -163,9 +175,15 @@ function relay(router, version, terminal) {
         return;
       }
       outgoing.writeHead(answer.statusCode, answer.headers);
+      answer.once('error', () => { broken = true; });
       await pipeline(answer, outgoing);
+      if (messagesRequest) lost = 0;
     } catch {
-      if (signal.aborted) return;
+      if (broken) {
+        // The answer stopped halfway, and Claude Code asks again. It would go on for minutes.
+        note('answer lost', { times: ++lost });
+        if (lost < 3) return;
+      } else if (signal.aborted) return;
       outgoing.destroy();
       if (messagesRequest && prompt !== undefined) terminal(prompt, -32005);
     }
@@ -199,6 +217,7 @@ async function connect(router, version) {
   let child;
   let stopping = false;
   let stopped;
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   function killGroup(signal) {
     if (!child?.pid) return;
     try {
@@ -208,8 +227,8 @@ async function connect(router, version) {
     }
   }
   const server = relay(router, version, (id, code, reset) => {
-    if (!stopping && pending.delete(id)) {
-      fail(id, code, reset);
+    if (!stopping && pending.has(id)) {
+      for (const open of pending.keys()) fail(open, code, reset);
       stop();
     }
   });
@@ -226,6 +245,7 @@ async function connect(router, version) {
       await delay(300);
       killGroup('SIGKILL');
       await rm(home, { recursive: true, force: true });
+      input.close(); // Ends the loop over it below.
       process.stdin.destroy();
     })();
   }
@@ -233,20 +253,23 @@ async function connect(router, version) {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const adapter = fileURLToPath(import.meta.resolve('@agentclientprotocol/claude-agent-acp/package.json'));
+    const noProxy = [process.env.NO_PROXY ?? process.env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
     child = spawn(process.execPath, [join(adapter, '..', 'dist', 'index.js')], {
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {
         // The product's own variables: its tools need them. None of those that steer Claude Code get through.
-        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|DISABLE_)/.test(name))),
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|DISABLE_TELEMETRY$)/.test(name))),
+        // A proxy of the product's is not for the way to the relay, which is on this machine.
+        NO_PROXY: noProxy, no_proxy: noProxy,
         CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_TMPDIR: tmpdir(),
         CLAUDE_CODE_OAUTH_TOKEN: signIn,
         ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/anthropic',
-        ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: sk-' + key,
+        ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: ' + pass,
         ANTHROPIC_MODEL: version, CLAUDE_CODE_SUBAGENT_MODEL: version,
         CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
-        // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: without those, auto mode has no judge and
-        // asks for each command. The relay lets none of that traffic out.
+        // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with either, auto mode has no judge and
+        // asks for each command.
         DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
       },
     });
@@ -273,15 +296,18 @@ async function connect(router, version) {
         if (message.error) {
           const code = message.error.code;
           const reset = Date.parse(message.error.data?.resetsAt);
-          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602 : -32000,
+          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602 : refused ?? -32000,
             Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
           return;
         }
         if (message.result) {
           const wanted = wantedModes.get(message.id);
           wantedModes.delete(message.id);
-          if (wanted === 'review' && message.result.modes?.currentModeId !== modes.review) {
-            fail(message.id, -32000); // The adapter leaves out a mode that it can't set. A reviewer must not write.
+          if (wanted && message.result.modes?.currentModeId !== modes[wanted]) {
+            // The adapter goes on in another mode when it can't set this one: one that writes, or one that asks for
+            // each command, as with a model that has no auto mode.
+            note('mode not set', { wanted });
+            fail(message.id, -32000);
             return;
           }
           publicModes(message.result);
@@ -300,7 +326,7 @@ async function connect(router, version) {
       send(message);
     });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
-    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    for await (const line of input) {
       if (stopping) break;
       let message;
       try {
@@ -319,14 +345,18 @@ async function connect(router, version) {
         }
         const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
         const mode = meta?.mode ?? 'write';
-        wantedModes.set(id, mode);
+        if (!tools || mode === 'review') wantedModes.set(id, mode);
         params.configOptions = [{ configId: 'mode', value: modes[mode] }];
         params._meta = {
           claudeCode: {
             options: {
-              // With its own tools Claude works in the project, so it reads the project's instructions.
-              model: version, settingSources: tools ? [] : ['project'], persistSession: false,
-              ...(meta?.systemPrompt ? { systemPrompt: meta.systemPrompt } : {}),
+              // None of the project's settings: they can send the sign-in elsewhere, run commands and allow tools.
+              // They would bring the project's instructions too, so Claude is told to read those.
+              model: version, settingSources: [], persistSession: false,
+              // A review asks for each command. Auto mode's judge would let some of them write.
+              settings: { useAutoModeDuringPlan: false },
+              ...(meta?.systemPrompt ? { systemPrompt: meta.systemPrompt }
+                : tools ? {} : { systemPrompt: { type: 'preset', preset: 'claude_code', append: INSTRUCTIONS } }),
               ...(Number.isInteger(meta?.maxTurns) ? { maxTurns: meta.maxTurns } : {}),
               ...(tools ? { tools: [], allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
             },
