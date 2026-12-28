@@ -30,6 +30,8 @@ FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.
 PLAN_CALLERS = "KREPIS_CLAUDE_PLAN_CALLERS"
 #: Ends the name of a model on the Claude plan, after the registry's keyword for that model: `claude-opus-plan`.
 PLAN_MODEL = "-plan"
+#: The `mode` of such a model. The scan and the products tell it by this and never by its name.
+PLAN_MODE = "claude-plan"
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",

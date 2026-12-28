@@ -29,9 +29,10 @@ from krepis.session_dlp import DLPVerdict, redact_request
 
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import PLAN_CALLERS, PLAN_MODEL
+from .settings import PLAN_CALLERS, PLAN_MODE
 
 if TYPE_CHECKING:
+    from litellm import Router as LiteLLMRouter
     from litellm.caching.dual_cache import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
 
@@ -85,6 +86,13 @@ def _from_claude_code(headers: list[tuple[bytes, bytes]]) -> bool:
     agents, sign_ins = ([value for name, value in sent if name == wanted] for wanted in (b"user-agent", b"authorization"))
     return (len(agents) == len(sign_ins) == 1 and agents[0].startswith(CLAUDE_CODE)
             and PLAN_SIGN_IN.fullmatch(sign_ins[0]) is not None and all(name != b"x-api-key" for name, _ in sent))
+
+
+def _on_the_plan(name: str) -> bool:
+    from litellm.proxy import proxy_server
+
+    router = cast("LiteLLMRouter | None", getattr(proxy_server, "llm_router"))
+    return router is not None and router.registry().group(name, field="mode") == PLAN_MODE
 
 
 class _Gate:
@@ -170,7 +178,7 @@ class Scan(CustomLogger):
         """Show the models of the Claude plan only to a caller that may use it."""
         if user_api_key_dict.key_alias in CALLERS:
             return model_names
-        return [name for name in model_names if not name.endswith(PLAN_MODEL)]
+        return [name for name in model_names if not _on_the_plan(name)]
 
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache,
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
@@ -180,7 +188,7 @@ class Scan(CustomLogger):
                 raise Refusal(403, NOT_THE_PLAN)
         elif route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
-        elif CALLERS and str(data.get("model")).endswith(PLAN_MODEL):
+        elif isinstance(model := data.get("model"), str) and _on_the_plan(model):
             raise Refusal(400, PLAN_BY_AGENT)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
         # A caller can put user_api_key_hash in the provider's metadata too.

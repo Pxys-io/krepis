@@ -53,7 +53,7 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, PLAN_MODEL, UPSTREAM_KEY, Router
+from .settings import PLAN_CALLERS, PLAN_MODE, PLAN_MODEL, UPSTREAM_KEY, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -225,7 +225,7 @@ def _plan_models(registry: Path) -> list[dict[str, object]]:
     document = model_registry.load_registry(registry)
     keywords = {name: model_registry.Keyword.model_validate(entry)
                 for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items()}
-    return [{"model_name": name + PLAN_MODEL, "model_info": {"mode": "claude-plan"},
+    return [{"model_name": name + PLAN_MODEL, "model_info": {"mode": PLAN_MODE},
              # Under a name of its own: litellm keeps one `mode` for all entries of the same model.
              "litellm_params": {"model": f"anthropic/claude-plan/{keyword.versions[0].model}",
                                 "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}}
@@ -251,7 +251,11 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
     if router.claude_plan_callers:
-        cast("list[dict[str, object]]", config["model_list"]).extend(_plan_models(folder / inputs.registry))
+        served, plan = cast("list[dict[str, object]]", config["model_list"]), _plan_models(folder / inputs.registry)
+        aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
+        if {row["model_name"] for row in plan} & ({row["model_name"] for row in served} | aliases.keys()):
+            raise Refused("a model of the Claude plan has the name of another model or group")
+        served.extend(plan)
     if router.scan_requests:
         cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)

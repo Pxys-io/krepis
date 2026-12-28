@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -441,6 +442,19 @@ def test_the_scan_learns_who_may_use_the_claude_plan_and_by_default_nobody_may(t
                for name, more in (("off", {}), ("on", {"claude_plan_callers": ["builder", "other"]})))
     assert PLAN_CALLERS not in host._litellm_environment(off)
     assert host._litellm_environment(on)[PLAN_CALLERS] == "builder,other"
+
+
+def test_a_plan_model_never_takes_the_name_of_another_model(tmp_path: Path) -> None:
+    def named(doc: Any, _: Path) -> None:
+        version = {"model": "v", "offered_as": "a/v", "since": date(2026, 1, 1)}
+        doc["models"] += [{"id": name, "model": "v", "provider": "anthropic", "route": "egress_proxy", "status": "active"}
+                          for name in ("claude", "claude-plan")]
+        doc["keywords"] = {"claude": {"offers": "a/v", "versions": [version]}}
+
+    config = release(tmp_path, _set("router", claude_plan_callers=["builder"]))
+    _registry(named)(config.parent)
+    with pytest.raises(host.Refused, match="the name of another"):
+        host.proxy_config(*loaded(config))
 
 
 PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-fake"),

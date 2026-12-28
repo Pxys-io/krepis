@@ -34,7 +34,7 @@ CLAUDE_CODE = {"Authorization": f"Bearer {PLAN}", "x-litellm-api-key": "sk-smoke
                "User-Agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "oauth-2025-04-20,smoke"}
 START = ("import os, sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
          " codex.CHATGPT_API_BASE = os.environ['ANTHROPIC_API_BASE'] = sys.argv.pop(1);"
-         " import krepis.router_host.request_scan as scan; scan.CALLERS = scan.CALLERS and {None}; from litellm.proxy.proxy_cli import run_server; run_server()")
+         " import krepis.router_host.request_scan as scan; scan.CALLERS = {None} if 'smoke' in scan.CALLERS else scan.CALLERS; from litellm.proxy.proxy_cli import run_server; run_server()")
 ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "created_at": 1, "status": "completed",
           "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
           "output": [], "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}], "tools": [],
@@ -133,11 +133,12 @@ provider = f"http://127.0.0.1:{server.server_port}"
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     os.environ["RUNTIME_DIRECTORY"] = folder
-    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three"], "keywords": {
+    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three", "own-plan"], "keywords": {
         "two": {"offers": "a/two", "versions": [{"model": "two", "offered_as": "a/two", "since": date(2026, 1, 1)}]}}, "models": [
         *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
+        {"id": "own-plan", "provider": "openai", "model": "own", "status": "active", "route": "egress_proxy", "api_base": provider},
         {"id": "one", "provider": "openai", "model": "m", "status": "active", "route": "egress_proxy", "api_base": provider,
          "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}]}))
     for name in ("rpm.json", "settings.json"):
@@ -222,6 +223,19 @@ with tempfile.TemporaryDirectory() as folder:
             answer = requests.post(address + path, json={**ask, **body}, headers=MASTER, timeout=60)
             check(answer.status_code == refused if refused else not answer.ok, f"{path} with {body}: {answer.status_code}")
     check(not received, "no program but Claude Code gets an answer from the plan")
+    answer = requests.post(f"{address}/v1/chat/completions", json={**ask, "model": "own-plan"}, headers=MASTER, timeout=60)
+    check(answer.ok, f"a model that only sounds like the plan is served: {answer.status_code}")
+    router.terminate()
+    router.wait()
+    router, address = start(root, {}, claude_plan_callers=["another"])  # our key works, but isn't the one that is named
+    received.clear()
+    for path in "/v1/models", "/v1/model/info":
+        names = {row.get("id") or row["model_name"] for row in requests.get(address + path, headers=MASTER, timeout=60).json()["data"]}
+        check({"two", "own-plan"} <= names and "two-plan" not in names, f"{path} hides the plan from another caller: {names}")
+    status = requests.get(f"{address}/v1/models/two-plan", headers=MASTER, timeout=60).status_code
+    check(status == 404, f"nor can that caller ask for it by name: {status}")
+    status = requests.post(f"{address}/anthropic/v1/messages", json=MESSAGES, headers=CLAUDE_CODE, timeout=60).status_code
+    check(status == 403 and not received, f"nor use it: {status}")
     router.terminate()
     router.wait()
     check(SECRET not in (root / "log").read_text(), "the secret is not in the router's log")
