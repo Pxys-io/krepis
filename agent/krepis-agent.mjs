@@ -28,9 +28,11 @@ const messages = {
   [-32602]: 'Invalid request',
 };
 const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 };
-// Claude Code may get over these by itself. If it doesn't, this is what its error means.
-const later = { 413: -32602, 422: -32602 };
-let refused;
+// What the adapter calls an error that Claude Code did not get over. The rest are the sign-in or the setup.
+const kinds = {
+  rate_limit: -32003, billing_error: -32004, overloaded: -32005, server_error: -32005, transport_lost: -32005,
+  invalid_request: -32602,
+};
 const pending = new Map();
 const wantedModes = new Map();
 
@@ -164,7 +166,6 @@ function relay(router, version, terminal) {
       const once = () => forward(target, headers, incoming.method, body, signal);
       const answer = await (messagesRequest ? patiently(once, signal) : once());
       const code = codes[answer.statusCode] ?? (isDown(answer.statusCode) ? -32005 : undefined);
-      if (messagesRequest) refused = later[answer.statusCode];
       if (messagesRequest && code && prompt !== undefined) {
         note('refused', { status: answer.statusCode });
         answer.destroy();
@@ -173,11 +174,7 @@ function relay(router, version, terminal) {
         return;
       }
       outgoing.writeHead(answer.statusCode, answer.headers);
-      answer.once('error', () => {
-        if (signal.aborted) return;
-        note('answer lost', {}); // Claude Code asks again.
-        if (messagesRequest) refused = -32005;
-      });
+      answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // Claude Code asks again.
       await pipeline(answer, outgoing);
     } catch {
       if (signal.aborted) return;
@@ -294,7 +291,8 @@ async function connect(router, version) {
         if (message.error) {
           const code = message.error.code;
           const reset = Date.parse(message.error.data?.resetsAt);
-          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602 : refused ?? -32000,
+          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602
+            : kinds[message.error.data?.errorKind] ?? -32000,
             Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
           return;
         }
@@ -337,7 +335,7 @@ async function connect(router, version) {
       if (method === 'session/new') {
         const params = message.params;
         const meta = params?._meta?.krepis;
-        if (!params || (meta?.mode !== undefined && !Object.hasOwn(modes, meta.mode))) {
+        if (!params || typeof (meta?.systemPrompt ?? '') !== 'string' || (meta?.mode !== undefined && !Object.hasOwn(modes, meta.mode))) {
           fail(id, -32602);
           continue;
         }
