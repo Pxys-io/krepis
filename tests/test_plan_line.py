@@ -86,6 +86,19 @@ def test_a_record_is_kept_for_minutes_and_a_failure_for_seconds(tmp_path: Path, 
     assert seen == [(None, 1), (None, 1), (True, 2), (True, 2), (True, 3)]
 
 
+@pytest.mark.parametrize(("written", "hours", "limits", "outcome"), [
+    (0, 7, LIMITS, "stale"), (168, 168, LIMITS, "another_week"), (2, 2, "", "failed")])
+def test_what_is_wrong_is_logged_once_for_each_read_and_not_for_each_request(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        written: int, hours: int, limits: str, outcome: str) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("krepis.router_host.plan_line.time.monotonic", lambda: clock[0])
+    line = _line(tmp_path, Store(_record(0, written=START + timedelta(hours=written))), START + timedelta(hours=hours), limits)
+    for clock[0] in (1000.0, 1001.0, 1029.0, 1301.0):
+        assert _said(line) == {"open": None}
+    assert [json.loads(row)["outcome"] for row in capsys.readouterr().err.splitlines()] == [outcome] * 2
+
+
 @pytest.mark.parametrize(("path", "status", "told"), [("/v1/models", 200, True), ("/v1/models", 401, False), ("/v1/model/info", 200, False)])
 def test_the_model_list_says_it_to_a_caller_that_was_let_in(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, status: int, told: bool) -> None:
