@@ -507,6 +507,51 @@ def test_going_back_to_a_release_from_a_host_with_another_account_number(tmp_pat
     assert [call[1] for call in systemd.calls] == ["stop", "daemon-reload", "is-failed", "start"]
 
 
+def test_an_interrupted_account_number_repair_finishes_the_remaining_files(tmp_path, settings, deployment,
+                                                                          monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=42))
+    systemd, release = Systemd(local=True), "rel:" + "b" * 64
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    runtime = box(tmp_path, settings, deployment, systemd)
+    staged = swap.release_dir(tmp_path, release)
+    staged.mkdir(parents=True)
+    unit = live.quadlet(PIN.reference, uid=41, gid=42, memory_max=1, tasks_max=1,
+                        config=tmp_path / "config.json", role=tmp_path / "role",
+                        deployment=deployment, umount=settings.umount, image_spec=tmp_path / "image.json")
+    (staged / Path(deployment.quadlet_path).name).write_text(unit)
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/secrets", "uid": 40, "gid": 40})
+    swap.atomic_json(staged / "image.json", {"account": {"name": AGENT, "uid": 40, "gid": 40}})
+    runtime.activate(release)
+    assert json.loads((staged / "secrets.json").read_text()) == {"dir": "/run/secrets", "uid": 41, "gid": 42}
+    assert json.loads((staged / "image.json").read_text()) == {
+        "account": {"name": AGENT, "uid": 41, "gid": 42}}
+
+
+def test_an_unreadable_secrets_file_is_not_overwritten_during_account_number_repair(
+        tmp_path, settings, deployment, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=42))
+    systemd, release = Systemd(local=True), "rel:" + "b" * 64
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    runtime = box(tmp_path, settings, deployment, systemd)
+    staged = swap.release_dir(tmp_path, release)
+    staged.mkdir(parents=True)
+    unit = live.quadlet(PIN.reference, uid=40, gid=40, memory_max=1, tasks_max=1,
+                        config=tmp_path / "config.json", role=tmp_path / "role",
+                        deployment=deployment, umount=settings.umount, image_spec=tmp_path / "image.json")
+    (staged / Path(deployment.quadlet_path).name).write_text(unit)
+    secrets = staged / "secrets.json"
+    secrets.write_text("not json")
+    with pytest.raises(swap.Refused, match="unreadable secrets.json"):
+        runtime.activate(release)
+    assert secrets.read_text() == "not json"
+    assert (staged / Path(deployment.quadlet_path).name).read_text() == unit
+    assert not any(call[1] == "stop" for call in systemd.calls)
+
+
 def test_a_moved_agent_is_repaired_with_the_numbers_of_its_new_host(tmp_path, settings, deployment, monkeypatch):
     from types import SimpleNamespace
 

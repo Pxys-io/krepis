@@ -38,6 +38,23 @@ def object_file(path: Path) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
+def _existing_object(path: Path) -> dict[str, object] | None:
+    """An existing JSON object, None when absent; unreadable or invalid is refused, never replaced."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise swap.Refused(f"unreadable {path.name}: {type(error).__name__}") from None
+    try:
+        value: object = json_document(text)
+    except ValueError as error:
+        raise swap.Refused(f"unreadable {path.name}: {type(error).__name__}") from None
+    if not isinstance(value, dict):
+        raise swap.Refused(f"unreadable {path.name}: not an object")
+    return cast(dict[str, object], value)
+
+
 def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Settings, ref: str) -> None:
     """Verify that the benched image is present locally at the recorded digest (`Pull=never`)."""
     if not present(run, podman=settings.podman, reference=ref):
@@ -359,8 +376,11 @@ class BoxRuntime:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
         folder = None if release is None else swap.release_dir(self.root, release)
         identity = None
-        changed = False
+        repair_unit = repair_secrets = repair_image = False
+        secrets: dict[str, object] | None = None
+        spec: dict[str, object] | None = None
         if release is not None:
+            assert folder is not None
             try:
                 identity = pwd.getpwnam(self.deployment.account)
             except KeyError:
@@ -369,7 +389,18 @@ class BoxRuntime:
             current = next((line for line in unit.splitlines() if line.startswith("UserNS=")), None)
             if current is not None and current != expected:
                 unit = re.sub(r"^UserNS=.*$", expected, unit, count=1, flags=re.M)
-                changed = True
+                repair_unit = True
+            # Read both files before any repair is committed, so an unreadable one is never overwritten.
+            secrets = _existing_object(folder / "secrets.json")
+            if secrets is not None and (secrets.get("uid") != identity.pw_uid or secrets.get("gid") != identity.pw_gid):
+                secrets["uid"], secrets["gid"] = identity.pw_uid, identity.pw_gid
+                repair_secrets = True
+            spec = _existing_object(folder / "image.json")
+            account = spec.get("account") if spec is not None else None
+            if isinstance(account, dict) and (account.get("uid") != identity.pw_uid
+                                              or account.get("gid") != identity.pw_gid):
+                account["uid"], account["gid"] = identity.pw_uid, identity.pw_gid
+                repair_image = True
         # The retained bundle has no jobs; a release's timers are those it staged.
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
@@ -385,20 +416,14 @@ class BoxRuntime:
             Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         else:
             assert folder is not None and identity is not None
-            if changed:
+            if repair_unit:
                 atomic_text(source, unit)
-                secrets_path = folder / "secrets.json"
-                if secrets_path.exists():
-                    secrets = object_file(secrets_path)
-                    secrets["uid"], secrets["gid"] = identity.pw_uid, identity.pw_gid
-                    swap.atomic_json(secrets_path, secrets)
-                image_path = folder / "image.json"
-                if image_path.exists():
-                    spec = object_file(image_path)
-                    account = spec.get("account")
-                    if isinstance(account, dict):
-                        account["uid"], account["gid"] = identity.pw_uid, identity.pw_gid
-                        swap.atomic_json(image_path, spec)
+            if repair_secrets:
+                assert secrets is not None
+                swap.atomic_json(folder / "secrets.json", secrets)
+            if repair_image:
+                assert spec is not None
+                swap.atomic_json(folder / "image.json", spec)
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
         for name, text in timers.items():
