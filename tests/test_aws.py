@@ -235,11 +235,11 @@ class FakeLambda:
         }
 
     def update_function_configuration(  # noqa: N803
-        self, FunctionName, Environment, RevisionId=None
+        self, FunctionName, Environment, RevisionId
     ):
         if self.write_error:
             raise self.write_error
-        if RevisionId is not None and RevisionId != self.revision:
+        if RevisionId != self.revision:
             raise _client_error("PreconditionFailedException", "stale revision")
         self.calls.append(("write", FunctionName))
         self.variables = dict(Environment["Variables"])
@@ -259,6 +259,19 @@ class FakeLambda:
         for a in self.aliases:
             if a["Name"] == Name:
                 a["FunctionVersion"] = FunctionVersion
+
+
+class ConcurrentWriter(FakeLambda):
+    def update_function_configuration(  # noqa: N803
+        self, FunctionName, Environment, RevisionId
+    ):
+        assert RevisionId == self.revision
+        if self.revision == "1":
+            self.variables["OTHER_WRITER"] = "kept"
+            self.revision = "2"
+        return super().update_function_configuration(
+            FunctionName=FunctionName, Environment=Environment, RevisionId=RevisionId
+        )
 
 
 class TestMergeLambdaEnvironment:
@@ -314,28 +327,7 @@ class TestMergeLambdaEnvironment:
             merge_lambda_environment("f", {"A": "1"}, client=client)
 
     def test_a_concurrent_write_between_read_and_update_is_kept(self):
-        class ConcurrentWriter(FakeLambda):
-            def __init__(self):
-                super().__init__({"EXISTING": "x"})
-                self.rejected = False
-
-            def update_function_configuration(  # noqa: N803
-                self, FunctionName, Environment, RevisionId=None
-            ):
-                if not self.rejected:
-                    self.rejected = True
-                    self.variables["OTHER_WRITER"] = "kept"
-                    self.revision = "2"
-                    raise _client_error(
-                        "PreconditionFailedException", "function changed"
-                    )
-                return super().update_function_configuration(
-                    FunctionName=FunctionName,
-                    Environment=Environment,
-                    RevisionId=RevisionId,
-                )
-
-        client = ConcurrentWriter()
+        client = ConcurrentWriter({"EXISTING": "x"})
         total = merge_lambda_environment("fn", {"NEW": "1"}, client=client)
         assert total == 3
         assert client.variables == {
@@ -351,8 +343,9 @@ class TestMergeLambdaEnvironment:
                 self.write_attempts = 0
 
             def update_function_configuration(  # noqa: N803
-                self, FunctionName, Environment, RevisionId=None
+                self, FunctionName, Environment, RevisionId
             ):
+                assert RevisionId == self.revision
                 self.write_attempts += 1
                 self.revision = str(int(self.revision) + 1)
                 raise _client_error(
@@ -601,29 +594,8 @@ class TestRemoveLambdaEnvironmentKeys:
             remove_lambda_environment_keys("f", ["GITHUB_TOKEN"], client=client)
 
     def test_a_concurrent_write_during_removal_is_kept(self):
-        class ConcurrentWriter(FakeLambda):
-            def __init__(self):
-                super().__init__({"GITHUB_TOKEN": "dead", "FMP_API_KEY": "x"})
-                self.aliases = [{"Name": "live", "FunctionVersion": "$LATEST"}]
-                self.rejected = False
-
-            def update_function_configuration(  # noqa: N803
-                self, FunctionName, Environment, RevisionId=None
-            ):
-                if not self.rejected:
-                    self.rejected = True
-                    self.variables["OTHER_WRITER"] = "kept"
-                    self.revision = "2"
-                    raise _client_error(
-                        "PreconditionFailedException", "function changed"
-                    )
-                return super().update_function_configuration(
-                    FunctionName=FunctionName,
-                    Environment=Environment,
-                    RevisionId=RevisionId,
-                )
-
-        client = ConcurrentWriter()
+        client = ConcurrentWriter({"GITHUB_TOKEN": "dead", "FMP_API_KEY": "x"})
+        client.aliases = [{"Name": "live", "FunctionVersion": "$LATEST"}]
         remaining, published = remove_lambda_environment_keys(
             "fn", ["GITHUB_TOKEN"], client=client
         )

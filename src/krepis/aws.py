@@ -47,7 +47,7 @@ import logging as _logging
 import random as _random
 import time as _time
 from importlib import import_module
-from typing import Callable, Iterable, Mapping, Protocol, TypedDict, cast
+from typing import Callable, Iterable, Mapping, Protocol, Required, TypedDict, cast
 
 _DEFAULT_LOGGER = _logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ class _Environment(TypedDict, total=False):
 
 class _FunctionConfiguration(TypedDict, total=False):
     Environment: _Environment
-    RevisionId: str
+    RevisionId: Required[str]
 
 
 class _PublishVersionResponse(TypedDict):
@@ -339,9 +339,11 @@ def _read_function_configuration(
 def _is_precondition_failed(exc: BaseException) -> bool:
     response = getattr(exc, "response", None)
     if isinstance(response, Mapping):
-        error = response.get("Error")
-        if isinstance(error, Mapping) and error.get("Code") == "PreconditionFailedException":
-            return True
+        error = cast("Mapping[str, object]", response).get("Error")
+        if isinstance(error, Mapping):
+            code = cast("Mapping[str, object]", error).get("Code")
+            if code == "PreconditionFailedException":
+                return True
     return type(exc).__name__ == "PreconditionFailedException"
 
 
