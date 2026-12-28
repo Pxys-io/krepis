@@ -296,14 +296,15 @@ def _fires(source: object) -> dict[str, str | None] | None:
         return {}
     if isinstance(source, (str, Path)):
         try:
-            body: object = json.loads(Path(source).read_text(encoding="utf-8"))
+            source = cast(object, json.loads(Path(source).read_text(encoding="utf-8")))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError):
             return None
-        if isinstance(body, dict) and isinstance(cast(dict[str, object], body).get("tracks"), dict):
-            body = cast(dict[str, object], body)["tracks"]
-        source = body
+        if isinstance(source, dict):
+            ledger = cast(dict[str, object], source)
+            if isinstance(ledger.get("tracks"), dict):
+                source = ledger["tracks"]
     if not isinstance(source, Mapping):
         return None
     fires: dict[str, str | None] = {}
