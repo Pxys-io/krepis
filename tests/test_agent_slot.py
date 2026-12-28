@@ -1435,6 +1435,8 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
                            s3=Store(), build=lambda **kwargs: {}, now=morning)
     assert (status, line["reason"]) == (1, "rows_unreadable")
+    job_entry = {"prompt": "p.md", "calendar": "*-*-* 07,09:35 America/Los_Angeles", "rows": "stuck.json"}
+    assert context.live_jobs({"live": {"jobs": {"sweep": job_entry}}})["sweep"].rows == "stuck.json"
     with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):
         context.live_jobs({"live": {"jobs": {"sweep": {"prompt": "p.md", "calendar": "daily", "rows": "../x.json"}}}})
 

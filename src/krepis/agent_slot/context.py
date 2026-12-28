@@ -21,7 +21,7 @@ MAX_SOURCE = 4 * 1024 * 1024
 JOB = AGENT
 #: systemd `OnCalendar=` text: letters, digits and the calendar syntax's punctuation, so it cannot
 #: end the unit line or add a directive (systemd.time(7)).
-CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+-]{1,80}")
+CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+_-]{1,80}")
 #: A file in the agent's inputs folder.
 ROWS = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\.json")
 
