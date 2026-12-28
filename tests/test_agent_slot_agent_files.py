@@ -66,3 +66,19 @@ def test_a_written_file_no_template_gives_any_more_is_removed_and_a_hand_file_is
     agent_files.main([str(config)])
     assert not (tmp_path / "observability.d" / "agent-lead-ada.yaml").exists()
     assert hand.is_file()
+
+
+def test_a_missing_template_tree_is_refused_and_no_written_file_is_removed(tmp_path: Path) -> None:
+    config = tree(tmp_path)
+    agent_files.main([str(config)])
+    (tmp_path / "templates").rename(tmp_path / "moved")
+    assert agent_files.main([str(config)]) == 2
+    assert (tmp_path / "observability.d" / "agent-slot-ada.yaml").is_file()
+
+
+def test_an_unreadable_deployment_file_names_only_the_error_class(tmp_path: Path,
+                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    config = tree(tmp_path)
+    config.write_text("live:\n  ada: [unclosed SENTINEL-VALUE\n", encoding="utf-8")
+    assert agent_files.main([str(config)]) == 2
+    assert "SENTINEL" not in capsys.readouterr().err
