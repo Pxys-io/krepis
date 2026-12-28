@@ -78,7 +78,7 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage, maxTurns } = {}) {
+async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage, maxTurns, refusal } = {}) {
   const requests = [];
   const asked = [];
   const router = { answers: true };
@@ -119,7 +119,7 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
         response.write('event: message_start\ndata: ' + JSON.stringify(events[0]) + '\n\n', () => status === 'lost' && response.destroy());
       } else if (status !== 200) {
         response.writeHead(status, { 'content-type': 'application/json', 'retry-after': '60' });
-        response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key, resets_at: 4102444800 } }));
+        response.end(refusal ?? JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key, resets_at: 4102444800 } }));
       } else if (plan) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         response.end(plan.answer(body, tool).map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
@@ -314,17 +314,19 @@ test('a prompt that is cancelled in the middle of an answer is cancelled, howeve
 });
 
 test('a prompt can be cancelled while the router has not said yet if another session may start', async (t) => {
-  const { child, prompt, requests, session, router, cwd } = await fixture(t, { statuses: ['open'] });
+  const { child, prompt, seen, requests, session, router, cwd } = await fixture(t, { statuses: ['open'] });
   const answer = prompt();
   while (!requests.length) await delay(25);
   router.answers = false;
   const send = (message) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  send({ id: 'second', method: 'session/prompt', params: { sessionId: session.result.sessionId, prompt: [] } });
   send({ id: 'another', method: 'session/new', params: { cwd, mcpServers: [] } });
   await delay(200);
   send({ method: 'session/cancel', params: { sessionId: session.result.sessionId } });
   const started = Date.now();
   assert.equal((await answer).result?.stopReason, 'cancelled');
   assert.ok(Date.now() - started < 4000, 'the router has five seconds to answer');
+  assert.equal(seen.map((line) => JSON.parse(line)).find(({ id }) => id === 'second')?.error?.code, -32602, 'one prompt at a time');
 });
 
 for (const [name, options] of [
@@ -406,6 +408,13 @@ for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], 
     assert.equal(requests.length, attempts);
   });
 }
+
+test('a limit stays a limit when its answer says nothing', async (t) => {
+  const { prompt } = await fixture(t, { plan: codex, statuses: [429], refusal: 'null' });
+  const { error } = await prompt();
+  assert.equal(error?.code, -32003);
+  assert.ok(Date.parse(error.data.resetsAt) > Date.now()); // From the header.
+});
 
 test('keeps the sign-in that Codex renews, and says so when it cannot be renewed', async (t) => {
   const kept = ({ codexHome }) => JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token;

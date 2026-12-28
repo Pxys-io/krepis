@@ -109,8 +109,8 @@ const plans = {
       const info = data?.codexErrorInfo;
       const status = Object.values(Object(info)).find((value) => value?.httpStatusCode)?.httpStatusCode;
       return {
-        rateLimitExceeded: -32003, serverOverloaded: -32005, internalServerError: -32005, badRequest: -32602,
-        contextWindowExceeded: -32602,
+        usageLimitExceeded: -32003, rateLimitExceeded: -32003, serverOverloaded: -32005, internalServerError: -32005, badRequest: -32602,
+        contextWindowExceeded: -32602, cyberPolicy: -32602,
         other: -32005, // One prompt that failed. A sign-in that ended is `unauthorized`.
       }[info] ?? (typeof info === 'object' && info ? codes[status] ?? -32005 : undefined);
     },
@@ -197,7 +197,7 @@ function fail(id, code, resetsAt) {
 /** When a limit ends. Anthropic says it in a header, and OpenAI in the answer. */
 async function resetTime(answer) {
   const { headers } = answer;
-  const said = await json(answer).then(({ error }) => error?.resets_at, () => undefined);
+  const said = await json(answer).then((body) => body?.error?.resets_at, () => undefined);
   const reset = headers['anthropic-ratelimit-unified-reset'] ?? headers['anthropic-ratelimit-requests-reset'] ?? said;
   const retry = headers['retry-after'];
   const time = reset
@@ -555,6 +555,11 @@ async function connect(router, version) {
         continue;
       }
       if (method === 'session/prompt') {
+        // What a prompt used and how it ended is kept for one, so another waits for its end.
+        if ([...pending.values()].includes(method)) {
+          fail(id, -32602);
+          continue;
+        }
         const { sessionId } = message.params ?? {};
         running = { sessionId, turns: 0, limit: turnLimits.get(sessionId) };
       }
