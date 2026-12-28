@@ -114,6 +114,23 @@ def registry(mixed_registry):
     return _mr.load_registry(mixed_registry)
 
 
+def _resolve(monkeypatch, registry_path, group, **kw):
+    _router._router = None
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_path))
+            m.setattr(_router, "_probe_egress_proxy", lambda *a, **k: True)
+            m.setattr(
+                _router, "_litellm_edge_admission",
+                lambda: (True, "https://router.example:8443", []),
+            )
+            return _router.resolve_group_structured(
+                group, exec_context="lambda", **kw
+            )
+    finally:
+        _router._router = None
+
+
 class TestTheDerivationFilters:
     def test_without_a_requirement_the_chain_is_unchanged(self, registry):
         assert registry.live_group_ids("low") == [
@@ -150,24 +167,10 @@ class TestTheDerivationFilters:
 
 
 class TestResolution:
-    def _resolve(self, monkeypatch, registry_path, **kw):
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_path))
-                m.setattr(_router, "_probe_egress_proxy", lambda *a, **k: True)
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                return _router.resolve_group_structured("low", exec_context="lambda", **kw)
-        finally:
-            _router._router = None
-
     def test_the_unqualified_call_still_gets_the_declared_primary(
         self, monkeypatch, mixed_registry
     ):
-        info = self._resolve(monkeypatch, mixed_registry, wire="openai")
+        info = _resolve(monkeypatch, mixed_registry, "low", wire="openai")
         assert info["primary_registry_id"] == "refuses-tools"
         # The wire name is the GROUP: a fallback chain is declared on a group,
         # and addressing the primary deployment opts out of it. Which entry the
@@ -178,8 +181,9 @@ class TestResolution:
     def test_a_forced_tool_call_resolves_to_a_member_that_accepts_one(
         self, monkeypatch, mixed_registry
     ):
-        info = self._resolve(
-            monkeypatch, mixed_registry, wire="openai", requires=("tool_choice",)
+        info = _resolve(
+            monkeypatch, mixed_registry, "low", wire="openai",
+            requires=("tool_choice",),
         )
         assert info["primary_registry_id"] == "accepts-tools"
         # Capability-scoped resolutions address a name derived from the
@@ -191,21 +195,11 @@ class TestResolution:
     def test_an_unservable_requirement_raises_at_resolve_time(
         self, monkeypatch, mixed_registry
     ):
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(mixed_registry))
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                with pytest.raises(_mr.CapabilityUnavailableError) as exc:
-                    _router.resolve_group_structured(
-                        "med", exec_context="lambda", wire="openai",
-                        requires=("tool_choice",),
-                    )
-        finally:
-            _router._router = None
+        with pytest.raises(_mr.CapabilityUnavailableError) as exc:
+            _resolve(
+                monkeypatch, mixed_registry, "med", wire="openai",
+                requires=("tool_choice",),
+            )
         assert "refuses-tools-too" in str(exc.value)
         assert "no retry and no fallback" in str(exc.value)
 
@@ -213,8 +207,8 @@ class TestResolution:
         """Narrowing a chain for a COST preference (`prompt_caching`) would
         silently reduce depth for something that never rejects a request."""
         with pytest.raises(ValueError, match="not a routable capability"):
-            self._resolve(
-                monkeypatch, mixed_registry, wire="openai",
+            _resolve(
+                monkeypatch, mixed_registry, "low", wire="openai",
                 requires=("prompt_caching",),
             )
 
@@ -312,21 +306,11 @@ class TestStreamingIsARoutableCapability:
     ):
         """Fail CLOSED at resolution, before any request is built — not a 400
         the caller re-reads as an availability problem."""
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(mixed_registry))
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                with pytest.raises(_mr.CapabilityUnavailableError):
-                    _router.resolve_group_structured(
-                        "med", exec_context="lambda", wire="openai",
-                        requires=("streaming",),
-                    )
-        finally:
-            _router._router = None
+        with pytest.raises(_mr.CapabilityUnavailableError):
+            _resolve(
+                monkeypatch, mixed_registry, "med", wire="openai",
+                requires=("streaming",),
+            )
 
 
 class TestBatchesIsARoutableCapability:
@@ -356,21 +340,11 @@ class TestBatchesIsARoutableCapability:
         :class:`CapabilityUnavailableError` naming the registry gap, never a
         ``ValueError`` saying the flag itself is unrouteable, and never a
         silent fall-through to a route that would take a 400."""
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(mixed_registry))
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                with pytest.raises(_mr.CapabilityUnavailableError):
-                    _router.resolve_group_structured(
-                        "med", exec_context="lambda", wire="openai",
-                        requires=("batches",),
-                    )
-        finally:
-            _router._router = None
+        with pytest.raises(_mr.CapabilityUnavailableError):
+            _resolve(
+                monkeypatch, mixed_registry, "med", wire="openai",
+                requires=("batches",),
+            )
 
 
 class TestTheDeclarationReachesTheClient:
@@ -378,34 +352,21 @@ class TestTheDeclarationReachesTheClient:
     whose primary cannot stream must still hand the client a spec that says so,
     or the refusal happens on the wire instead of in the library."""
 
-    def _resolve(self, monkeypatch, registry_path, group, **kw):
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_path))
-                m.setattr(_router, "_probe_egress_proxy", lambda *a, **k: True)
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                return _router.resolve_group_structured(
-                    group, exec_context="lambda", wire="openai", **kw
-                )
-        finally:
-            _router._router = None
-
     def test_the_group_route_declares_the_primarys_streaming_flag(
         self, monkeypatch, mixed_registry
     ):
         """The PRIMARY's fact, never an any() over the members: a group-level
         capability derived from its membership declares support the served
         model may not have."""
-        unqualified = self._resolve(monkeypatch, mixed_registry, "low")
+        unqualified = _resolve(
+            monkeypatch, mixed_registry, "low", wire="openai"
+        )
         assert unqualified["primary_registry_id"] == "refuses-tools"
         assert unqualified["capabilities"]["streaming"] is False
 
-        qualified = self._resolve(
-            monkeypatch, mixed_registry, "low", requires=("streaming",)
+        qualified = _resolve(
+            monkeypatch, mixed_registry, "low", wire="openai",
+            requires=("streaming",),
         )
         assert qualified["primary_registry_id"] == "accepts-tools"
         assert qualified["capabilities"]["streaming"] is True
@@ -466,27 +427,12 @@ class TestTheGroupRouteDescribesItsPrimaryTruthfully:
     forced tool calls.
     """
 
-    def _resolve(self, monkeypatch, registry_path, group, **kw):
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_path))
-                m.setattr(_router, "_probe_egress_proxy", lambda *a, **k: True)
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                return _router.resolve_group_structured(
-                    group, exec_context="lambda", wire="openai", **kw
-                )
-        finally:
-            _router._router = None
-
     def test_a_tool_scoped_resolution_no_longer_contradicts_itself(
         self, monkeypatch, mixed_registry
     ):
-        info = self._resolve(
-            monkeypatch, mixed_registry, "low", requires=("tool_choice",)
+        info = _resolve(
+            monkeypatch, mixed_registry, "low", wire="openai",
+            requires=("tool_choice",),
         )
         assert info["primary_registry_id"] == "accepts-tools"
         assert info["capabilities"]["tool_choice"] is True, (
@@ -500,14 +446,14 @@ class TestTheGroupRouteDescribesItsPrimaryTruthfully:
     ):
         """The PRIMARY's fact, not an any() over the group, and not a
         blanket False either — `low`'s declared primary genuinely refuses."""
-        info = self._resolve(monkeypatch, mixed_registry, "low")
+        info = _resolve(monkeypatch, mixed_registry, "low", wire="openai")
         assert info["primary_registry_id"] == "refuses-tools"
         assert info["capabilities"]["tool_choice"] is False
 
     def test_silence_is_still_not_capability(self, monkeypatch, mixed_registry):
         """An entry with no `capabilities` block at all reports False —
         derived, not assumed."""
-        info = self._resolve(monkeypatch, mixed_registry, "quiet")
+        info = _resolve(monkeypatch, mixed_registry, "quiet", wire="openai")
         assert info["primary_registry_id"] == "silent-about-tools"
         assert info["capabilities"]["tool_choice"] is False
         assert info["capabilities"]["streaming"] is False
@@ -527,8 +473,9 @@ class TestTheGroupRouteDescribesItsPrimaryTruthfully:
         Pinned so a later 'consistency' pass does not derive them by symmetry
         with `tool_choice` and turn a correct False into a false True.
         """
-        info = self._resolve(
-            monkeypatch, mixed_registry, "low", requires=("tool_choice",)
+        info = _resolve(
+            monkeypatch, mixed_registry, "low", wire="openai",
+            requires=("tool_choice",),
         )
         assert info["primary_registry_id"] == "accepts-tools"
         # `accepts-tools` declares web_search AND batches; the route must not.
@@ -595,21 +542,9 @@ class TestTheStreamingDeclarationIsUnaffected:
                 "  - id: accepts-tools", "  - id: accepts-tools"
             )
         )
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(reg))
-                m.setattr(_router, "_probe_egress_proxy", lambda *a, **k: True)
-                m.setattr(
-                    _router, "_litellm_edge_admission",
-                    lambda: (True, "https://router.example:8443", []),
-                )
-                info = _router.resolve_group_structured(
-                    "low", exec_context="lambda", wire="openai",
-                    requires=("streaming",),
-                )
-        finally:
-            _router._router = None
+        info = _resolve(
+            monkeypatch, reg, "low", wire="openai", requires=("streaming",),
+        )
         assert info["primary_registry_id"] == "accepts-tools"
         assert info["capabilities"]["streaming"] is True
         assert info["capabilities"]["tool_choice"] is True
