@@ -10,7 +10,8 @@ A job with `rows` runs only when there is something new to say, and may start ma
 file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
 start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
 called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows]}`,
-which its prompt tells it to read, and the run id comes from the date and the new rows.
+which its prompt tells it to read, and the run id comes from the date, the new rows and how many
+runs failed that day.
 
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
 prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
@@ -190,16 +191,22 @@ def listed(data: bytes, name: str, kind: type) -> tuple[dict[str, object], list[
 
 @dataclass(frozen=True)
 class Rows:
-    """What the file names now, split by what the job was given before on the same day."""
+    """What the file names now, split by what the job was given before on the same day.
+
+    `<job>.given.json` holds the keys of the rows that a finished run was given today, and those of a run that `started`
+    and whose end is unknown: it was killed, or its end could not be recorded. That run is started again with its own
+    rows and its own id, so Agens posts it at most once; rows that came since wait for the start after it. A run that
+    Agens said has failed is over: its rows are new again, and the count of `failures` gives them another id."""
 
     deployment: LiveSettings
     job: str
     day: str
     new: list[dict[str, object]]
     known: list[dict[str, object]]
-    #: The keys of every row given today, also of those the file no longer names.
-    before: list[str]
-    #: False when today's history could not be read: the container can change it, and it is started anew.
+    given: list[str]
+    started: list[str]
+    failures: int
+    #: False when today's history could not be read: the container can change it, and it is begun anew.
     history: bool
 
     @staticmethod
@@ -210,40 +217,59 @@ class Rows:
     def read(cls, deployment: LiveSettings, name: str, job: str, day: str) -> Rows:
         from .fetch_inputs import MAX_BYTES, opened
 
+        given: list[str] = []
+        started: list[str] = []
+        failures, history = 0, True
         with opened(deployment) as folder:
             rows = cast(list[dict[str, object]], listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)[1])
-            before: list[str] = []
-            history = True
             try:
-                last, keys = listed(agent_folder.read(folder, f"{job}.given.json", MAX_BYTES), "keys", str)
-                before = cast(list[str], keys) if last.get("day") == day else []
+                kept = agent_folder.read(folder, f"{job}.given.json", MAX_BYTES)
+                last, keys = listed(kept, "given", str)
+                failed = last.get("failures")
+                if not isinstance(failed, int):
+                    raise ValueError("needs a count of failures")
+                if last.get("day") == day:
+                    given, started = cast(list[str], keys), cast(list[str], listed(kept, "started", str)[1])
+                    failures = failed
             except FileNotFoundError:
                 pass
             except (OSError, ValueError):
                 history = False
-        given = set(before)
-        return cls(deployment, job, day, [row for row in rows if cls.key(row) not in given],
-                   [row for row in rows if cls.key(row) in given], before, history)
+        keyed = {cls.key(row): row for row in rows}
+        before, unfinished = set(given), set(started)
+        new = [key for key in keyed if key not in before]
+        if any(key in unfinished for key in new):
+            new = [key for key in new if key in unfinished]
+        else:
+            started = new
+        return cls(deployment, job, day, [keyed[key] for key in new], [keyed[key] for key in keyed if key in before],
+                   given, started, failures, history)
 
     @property
     def run_id(self) -> str:
-        keys = "\n".join(sorted(self.key(row) for row in self.new))
-        return f"{self.job}-{self.day}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
+        names = json.dumps([self.failures, *sorted(self.started)])
+        return f"{self.job}-{self.day}-{hashlib.sha256(names.encode()).hexdigest()[:16]}"
 
-    def _write(self, name: str, document: dict[str, object]) -> None:
+    def _write(self, name: str, data: bytes) -> None:
         from .fetch_inputs import opened
 
         with opened(self.deployment) as folder:
-            agent_folder.write(folder, name, json.dumps(document, indent=1).encode())
+            agent_folder.write(folder, name, data)
 
-    def give(self) -> None:
-        """Recorded before the job runs, so that no row is posted twice because the record failed after the post."""
-        self._write(f"{self.job}.new.json", {"new": self.new, "known": self.known})
-        self._write(f"{self.job}.given.json", {"day": self.day, "keys": [*self.before, *map(self.key, self.new)]})
+    def _record(self, given: list[str], started: list[str], failures: int) -> None:
+        from .fetch_inputs import MAX_BYTES
 
-    def take_back(self) -> None:
-        """After a job that failed: its rows are new again at the next start."""
-        self._write(f"{self.job}.given.json", {"day": self.day, "keys": self.before})
+        data = json.dumps({"day": self.day, "given": given, "started": started, "failures": failures}).encode()
+        if len(data) > MAX_BYTES:
+            raise ValueError("more rows in one day than the next start can read")
+        self._write(f"{self.job}.given.json", data)
+
+    def start(self) -> None:
+        self._write(f"{self.job}.new.json", json.dumps({"new": self.new, "known": self.known}, indent=1).encode())
+        self._record(self.given, self.started, self.failures)
+
+    def finish(self, *, done: bool) -> None:
+        self._record([*self.given, *(self.started if done else [])], [], self.failures + (not done))
 
 
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
@@ -297,30 +323,29 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if not argv or not all(isinstance(part, str) for part in argv):
         return failed("container_not_running")
 
-    def undone(reason: str, **detail: object) -> tuple[int, dict[str, object]]:
-        if rows is not None:
-            try:
-                rows.take_back()
-            except OSError as error:
-                detail["take_back_error"] = type(error).__name__
-        return failed(reason, **detail)
-
     try:
         if rows is not None:
-            rows.give()
-    except OSError as error:
-        return undone("rows_failed", error_type=type(error).__name__)
+            rows.start()
+    except (OSError, ValueError) as error:
+        return failed("rows_failed", error_type=type(error).__name__)
     try:
         result = command([settings.podman, "exec", deployment.container_name, *cast(list[str], argv),
                           "job", "--config", deployment.config_target, "--job", job, "--run-id", run_id],
                          timeout=EXEC_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        return undone("job_timeout")
+        return failed("job_timeout")
     except OSError as error:
-        return undone("job_not_started", error_type=type(error).__name__)
+        return failed("job_not_started", error_type=type(error).__name__)
+    try:
+        if rows is not None:
+            rows.finish(done=result.returncode == 0)
+    except (OSError, ValueError) as error:
+        event["record_error"] = type(error).__name__
     if result.returncode != 0:
-        return undone("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
+        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout))
+    if "record_error" in event:
+        return failed("rows_failed")
     return done(f"run {run_id} done" + (f", {len(rows.new)} new" if rows is not None else ""))
 
 
