@@ -131,7 +131,6 @@ function forward(target, headers, method, body, signal) {
 // Observe the router's status before Claude Code can wait or retry on its own.
 // Forward the original Claude Code request to the fixed router, including its native sign-in.
 function relay(router, version, terminal) {
-  let lost = 0;
   return createServer(async (incoming, outgoing) => {
     const path = incoming.url;
     if (incoming.headers['x-litellm-api-key'] !== pass
@@ -147,7 +146,6 @@ function relay(router, version, terminal) {
     const hungUp = new AbortController();
     outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
     const { signal } = hungUp;
-    let broken = false;
     try {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
@@ -175,15 +173,14 @@ function relay(router, version, terminal) {
         return;
       }
       outgoing.writeHead(answer.statusCode, answer.headers);
-      answer.once('error', () => { broken = true; });
+      answer.once('error', () => {
+        if (signal.aborted) return;
+        note('answer lost', {}); // Claude Code asks again.
+        if (messagesRequest) refused = -32005;
+      });
       await pipeline(answer, outgoing);
-      if (messagesRequest) lost = 0;
     } catch {
-      if (broken) {
-        // The answer stopped halfway, and Claude Code asks again. It would go on for minutes.
-        note('answer lost', { times: ++lost });
-        if (lost < 3) return;
-      } else if (signal.aborted) return;
+      if (signal.aborted) return;
       outgoing.destroy();
       if (messagesRequest && prompt !== undefined) terminal(prompt, -32005);
     }
@@ -253,7 +250,7 @@ async function connect(router, version) {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const adapter = fileURLToPath(import.meta.resolve('@agentclientprotocol/claude-agent-acp/package.json'));
-    const noProxy = [process.env.NO_PROXY ?? process.env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
+    const noProxy = [process.env.NO_PROXY || process.env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
     child = spawn(process.execPath, [join(adapter, '..', 'dist', 'index.js')], {
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
@@ -268,6 +265,7 @@ async function connect(router, version) {
         ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: ' + pass,
         ANTHROPIC_MODEL: version, CLAUDE_CODE_SUBAGENT_MODEL: version,
         CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
+        CLAUDE_CODE_MAX_RETRIES: '2', // For an answer that stops halfway. The relay tries again for the rest.
         // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with either, auto mode has no judge and
         // asks for each command.
         DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
@@ -355,7 +353,7 @@ async function connect(router, version) {
               model: version, settingSources: [], persistSession: false,
               // A review asks for each command. Auto mode's judge would let some of them write.
               settings: { useAutoModeDuringPlan: false },
-              ...(meta?.systemPrompt ? { systemPrompt: meta.systemPrompt }
+              ...(meta?.systemPrompt ? { systemPrompt: tools ? meta.systemPrompt : meta.systemPrompt + '\n\n' + INSTRUCTIONS }
                 : tools ? {} : { systemPrompt: { type: 'preset', preset: 'claude_code', append: INSTRUCTIONS } }),
               ...(Number.isInteger(meta?.maxTurns) ? { maxTurns: meta.maxTurns } : {}),
               ...(tools ? { tools: [], allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
