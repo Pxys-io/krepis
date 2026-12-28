@@ -372,12 +372,13 @@ def _missing_key(error: Exception) -> bool:
         return True
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        detail = response.get("Error")
-        code = detail.get("Code") if isinstance(detail, dict) else None
+        payload = cast(dict[str, object], response)
+        detail = payload.get("Error")
+        code = cast(dict[str, object], detail).get("Code") if isinstance(detail, dict) else None
         if code in {"NoSuchKey", "404", "NotFound"}:
             return True
-        metadata = response.get("ResponseMetadata")
-        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") == 404:
+        metadata = payload.get("ResponseMetadata")
+        if isinstance(metadata, dict) and cast(dict[str, object], metadata).get("HTTPStatusCode") == 404:
             return True
     return False
 
