@@ -6,13 +6,14 @@ import json
 import os
 import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import cast
 
+import yaml
 from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from krepis.strict_config import yaml_document
+from krepis.strict_config import json_document, yaml_document
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
@@ -30,9 +31,36 @@ class Layout:
     agents_dir: str
     #: What every agent.yaml shares (`with_defaults`), such as its test questions; an agent's own file adds the rest.
     manifest_defaults: dict[str, object] = Field(default_factory=dict)
+    #: The `agent_defaults` file beside the agents folder, loaded by `settings.deployment_document`.
+    agent_defaults: dict[str, object] = Field(default_factory=dict)
+    #: The `agens-defaults.json` file beside the agents folder, loaded by `settings.deployment_document`.
+    agens_defaults: dict[str, object] = Field(default_factory=dict)
 
     def manifest(self, agent: str) -> str:
         return "/".join(part for part in (self.agents_dir, agent, "agent.yaml") if part != ".")
+
+    def _defaults_paths(self, name: str) -> tuple[str, ...]:
+        """`name` beside the agents folder, and inside it when a deployment keeps it there."""
+        paths: list[str] = []
+        for path in (PurePosixPath(self.agents_dir).parent / name, PurePosixPath(self.agents_dir) / name):
+            value = path.as_posix()
+            if value != "." and value not in paths:
+                paths.append(value)
+        return tuple(paths)
+
+    def manifest_defaults_paths(self) -> tuple[str, ...]:
+        """The optional `agent_defaults` file(s) shared by every agent manifest."""
+        return tuple(path for name in ("agent_defaults.yaml", "agent_defaults.yml", "agent_defaults")
+                     for path in self._defaults_paths(name))
+
+    def config_defaults_paths(self, config_path: str | None = None) -> tuple[str, ...]:
+        """The optional `agens-defaults.json` shared by every agent config, and one beside this agent's config."""
+        paths = list(self._defaults_paths("agens-defaults.json"))
+        if config_path:
+            path = (PurePosixPath(config_path).parent / "agens-defaults.json").as_posix()
+            if path != "." and path not in paths:
+                paths.append(path)
+        return tuple(paths)
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
@@ -79,6 +107,24 @@ def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str)
     return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
+def manifest_defaults_with(layout: Layout, file_defaults: dict[str, object]) -> dict[str, object]:
+    """The manifest defaults from the shared file, under any the deployment file names itself."""
+    return cast(dict[str, object], _merged(file_defaults, layout.manifest_defaults)) if file_defaults \
+        else layout.manifest_defaults
+
+
+def manifest_defaults_document(body: bytes, where: str) -> dict[str, object]:
+    if not body.strip():
+        return {}
+    return mapping(yaml_document(body.decode()), where)
+
+
+def config_defaults_document(body: bytes, where: str) -> dict[str, object]:
+    if not body.strip():
+        return {}
+    return mapping(json_document(body.decode()), where)
+
+
 def git(repo: Path, *args: str) -> bytes:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
                           timeout=120, env={**os.environ, "LC_ALL": "C"}).stdout
@@ -118,6 +164,16 @@ def show(repo: Path, commit: str, path: str) -> bytes:
     return body
 
 
+def optional_show(repo: Path, commit: str, path: str) -> bytes | None:
+    """`show`, or None when the optional shared defaults file is not in the commit."""
+    try:
+        return show(repo, commit, path)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 128:
+            return None
+        raise
+
+
 #: The live unit's template (`live.quadlet`). It is part of every release id, so a krepis release that
 #: changes the unit's text is benched and promoted again on its own, with no input changed. Bump it
 #: with any change to that text: `test_live_unit_text_is_pinned_to_its_template_identity` fails until then.
@@ -130,7 +186,8 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
     return hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
+def _manifest_parts(repo: Path, commit: str, agent: str,
+                    layout: Layout) -> tuple[bytes, dict[str, object], bool]:
     if not AGENT.fullmatch(agent):
         raise ValueError(f"agent name {agent!r} refused")
     path = layout.manifest(agent)
@@ -138,7 +195,40 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
-    return raw, with_defaults(layout.manifest_defaults, doc, agent)
+    file_defaults = layout.agent_defaults
+    if not file_defaults:
+        for candidate in layout.manifest_defaults_paths():
+            body = optional_show(repo, commit, candidate)
+            if body is not None:
+                file_defaults = manifest_defaults_document(body, candidate)
+                break
+    shared = manifest_defaults_with(layout, file_defaults)
+    return raw, with_defaults(shared, doc, agent), bool(file_defaults)
+
+
+def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
+    raw, doc, _ = _manifest_parts(repo, commit, agent, layout)
+    return raw, doc
+
+
+def _config_parts(repo: Path, commit: str, path: str, layout: Layout,
+                  agent: str) -> tuple[bytes, dict[str, object], bool]:
+    raw = show(repo, commit, path)
+    own = mapping(json_document(raw.decode()), path)
+    file_defaults = layout.agens_defaults
+    if not file_defaults:
+        for candidate in layout.config_defaults_paths(path):
+            body = optional_show(repo, commit, candidate)
+            if body is not None:
+                file_defaults = config_defaults_document(body, candidate)
+                break
+    if not file_defaults:
+        return raw, own, False
+    return raw, with_defaults(file_defaults, own, agent), True
+
+
+def config_document(repo: Path, commit: str, path: str, layout: Layout, agent: str) -> dict[str, object]:
+    return _config_parts(repo, commit, path, layout, agent)[1]
 
 
 def policies_paths(doc: dict[str, object]) -> list[str]:
@@ -219,9 +309,14 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    raw, doc = manifest_document(repo, commit, agent, layout)
+    raw, doc, shared_manifest = _manifest_parts(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
-    own = {"agent.yaml": raw, "config.json": show(repo, commit, text(slot, "config", "slot"))}
+    config_path = text(slot, "config", "slot")
+    config_raw, config, shared_config = _config_parts(repo, commit, config_path, layout, agent)
+    own = {
+        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode() if shared_manifest else raw,
+        "config.json": json.dumps(config, sort_keys=True).encode() if shared_config else config_raw,
+    }
     if layout.manifest_defaults:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()
     if not role.strip():

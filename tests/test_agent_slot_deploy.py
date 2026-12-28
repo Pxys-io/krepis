@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ import yaml
 # The deployment file's deploy section is nousergon_lib.host_deploy's (agent-slot-host extra).
 pytest.importorskip("nousergon_lib.host_deploy")
 
+from krepis.agent_slot import context
 from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
@@ -245,3 +247,53 @@ def test_live_defaults_give_every_agent_the_settings_its_name_implies_and_its_ow
     config.write_text(yaml.safe_dump(document))
     with pytest.raises(ValueError, match="untrue"):
         Deployment.load(config)
+
+
+def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copies(tmp_path: Path) -> None:
+    """Two agents share their manifest and Agens config defaults; each agent's own files keep what differs."""
+    def repo_with(shared: bool) -> tuple[Path, str]:
+        repo = tmp_path / ("shared" if shared else "full")
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        common_manifest = {
+            "image": {"policies": "policies/core.md"},
+            "slot": {"prompts": [{"case": "hello", "kind": "talk", "text": "Hi {Agent}"}]},
+        }
+        common_config = {
+            "health_path": "/run/example/{agent}/health.json",
+            "bash": {"workdir": "/var/lib/agent/work", "timeout_s": 5},
+        }
+        (repo / "policies").mkdir()
+        (repo / "policies/core.md").write_text("core")
+        for agent in (test_agent_slot.AGENT, "worker"):
+            folder = repo / "host/agents" / agent
+            folder.mkdir(parents=True)
+            own_manifest = {
+                "name": agent,
+                "slot": {"config": f"host/agents/{agent}/agens-config.json",
+                         "prompts": [{"case": "own", "kind": "talk", "text": f"Own {agent}"}]},
+            }
+            own_config = {"state_path": f"/var/lib/{agent}/state.db",
+                          "health_path": f"/run/example/{agent}/health.json"}
+            if shared:
+                (repo / "host/agent_defaults.yaml").write_text(yaml.safe_dump(common_manifest))
+                (repo / "host/agens-defaults.json").write_text(json.dumps(common_config, sort_keys=True))
+                (folder / "agent.yaml").write_text(yaml.safe_dump(own_manifest))
+                (folder / "agens-config.json").write_text(json.dumps(own_config, sort_keys=True))
+            else:
+                (folder / "agent.yaml").write_text(yaml.safe_dump(
+                    context.with_defaults(common_manifest, own_manifest, agent)))
+                (folder / "agens-config.json").write_text(json.dumps(
+                    context.with_defaults(common_config, own_config, agent), sort_keys=True))
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qm", "candidate"], check=True)
+        sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        return repo, sha
+
+    shared_repo, shared_sha = repo_with(True)
+    full_repo, full_sha = repo_with(False)
+    layout = context.Layout(agents_dir="host/agents")
+    for agent in (test_agent_slot.AGENT, "worker"):
+        assert context.contexts(shared_repo, shared_sha, agent, layout, role=test_agent_slot.ROLE) == \
+            context.contexts(full_repo, full_sha, agent, layout, role=test_agent_slot.ROLE)

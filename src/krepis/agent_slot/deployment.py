@@ -18,7 +18,8 @@ from pydantic import (
 from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
-from .context import Layout, mapping, text, with_defaults
+from .context import (Layout, config_defaults_document, manifest_defaults_document, manifest_defaults_with,
+                      mapping, text, with_defaults)
 from .lead import check_timer as lead_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
@@ -111,13 +112,40 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     def local(relative: str) -> Path:
         return config.parent / PurePosixPath(relative).relative_to(folder)
 
+    def optional(relative: str) -> bytes | None:
+        try:
+            path = local(relative)
+        except ValueError:
+            return None
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
     refusals: list[str] = []
     for name, agent in sorted(deployment.live.items()):
         try:
-            manifest = with_defaults(deployment.layout.manifest_defaults, mapping(yaml_document(
-                local(deployment.layout.manifest(name)).read_text(encoding="utf-8")), "agent.yaml"), name)
-            own = mapping(json_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot"))
-                                        .read_text(encoding="utf-8")), "agent config")
+            file_defaults = deployment.layout.agent_defaults
+            if not file_defaults:
+                for candidate in deployment.layout.manifest_defaults_paths():
+                    body = optional(candidate)
+                    if body is not None:
+                        file_defaults = manifest_defaults_document(body, candidate)
+                        break
+            manifest = with_defaults(manifest_defaults_with(deployment.layout, file_defaults),
+                                     mapping(yaml_document(local(deployment.layout.manifest(name))
+                                                           .read_text(encoding="utf-8")), "agent.yaml"), name)
+            config_path = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
+            config_defaults = deployment.layout.agens_defaults
+            if not config_defaults:
+                for candidate in deployment.layout.config_defaults_paths(config_path):
+                    body = optional(candidate)
+                    if body is not None:
+                        config_defaults = config_defaults_document(body, candidate)
+                        break
+            own = mapping(json_document(local(config_path).read_text(encoding="utf-8")), "agent config")
+            if config_defaults:
+                own = with_defaults(config_defaults, own, name)
         except (OSError, ValueError, yaml.YAMLError) as error:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue

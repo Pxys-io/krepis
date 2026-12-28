@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
-from krepis.strict_config import json_document
 
 from . import context as ctx
 from . import lead_run
@@ -514,7 +513,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     build_s = round(time.monotonic() - started, 1)
     role_dir = work / "ctx" / "role"
     role = (role_dir / "CONTEXT.md").read_bytes()
-    committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
+    committed = ctx.config_document(repo, sha, slot.config, settings.layout, agent)
     config = slot_config(committed, role_dir)
     events = script_events(sha, prompts)
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
