@@ -33,6 +33,7 @@ const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 
  *
  * - `path`: what the program may ask the router for, and `work`: what of that is work, whose refusal ends the prompt.
  * - `modes`: the adapter's name for each of ours. Neither limits the program by itself: that is the product's sandbox.
+ *   The sandbox also keeps the sign-in from the tools: what a tool can read, the model and the client can see.
  * - `allows`: whether a request for work names a model that it may.
  * - `errors`: the code for an error that the program did not get over. The rest are the sign-in or the setup.
  */
@@ -131,8 +132,8 @@ const plans = {
         }),
       };
     },
-    async session(params, { home, tools, systemPrompt, maxTurns }) {
-      if (!tools || this.turnLimit !== undefined) throw -32602;
+    async session(params, { home, systemPrompt, maxTurns }) {
+      if (params._meta?.krepis?.externalTools !== true || this.turnLimit !== undefined) throw -32602;
       this.turnLimit = Number.isInteger(maxTurns) ? maxTurns : Infinity; // Codex has none of its own, so the relay counts.
       // The adapter trusts a project that no file speaks of, and then its .codex may run commands and allow tools.
       // Off is all that reads, runs or spends beside the product's tools. What stays can only talk, or ask for a yes.
@@ -157,23 +158,16 @@ function note(step, facts) {
   process.stderr.write(JSON.stringify({ program: 'krepis-agent', step, model, ...facts }) + '\n');
 }
 
-/** *text* without a key or sign-in. A tool can read one, and what it says goes to the client and, in the next request, to
- * the model. This program or another may have renewed the sign-in. */
-function withoutSecrets(text) {
-  try {
-    if (plan.renews) plan.signIn().forEach((secret) => secrets.add(secret));
-  } catch {
-    // Being written at this moment: nobody can read it whole now.
-  }
-  for (const secret of secrets) {
-    if (secret) text = text.replaceAll(secret, '[redacted]');
-  }
-  return text;
-}
-
-/** Child diagnostics and upstream error bodies can contain credentials. */
 function send(message) {
-  process.stdout.write(withoutSecrets(JSON.stringify(message)) + '\n');
+  // Child diagnostics and upstream error bodies can contain credentials.
+  const wire = JSON.stringify(message, (_name, value) => {
+    if (typeof value !== 'string') return value;
+    for (const secret of secrets) {
+      if (secret) value = value.replaceAll(secret, '[redacted]');
+    }
+    return value;
+  });
+  process.stdout.write(wire + '\n');
 }
 
 const workedBy = () => ({ workedBy: [{ model: model ?? '', family: plan.family }] });
@@ -296,7 +290,7 @@ function relay(router, version, terminal, cancel) {
     try {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
-      let body = Buffer.concat(chunks);
+      const body = Buffer.concat(chunks);
       if (work) {
         const asked = JSON.parse(body);
         // Work is done by the one model that was asked for.
@@ -312,9 +306,6 @@ function relay(router, version, terminal, cancel) {
           return;
         }
         counted.turns++; // Before the answer: the program may ask for several at once.
-        body = Buffer.from(withoutSecrets(body.toString()));
-        headers['content-length'] = body.length;
-        delete headers['transfer-encoding'];
       }
       const once = () => forward(target, headers, incoming.method, body, signal);
       const answer = await (work ? patiently(once, signal) : once());
@@ -543,9 +534,6 @@ async function connect(router, version) {
         const { modeId, sessionId } = message.params;
         message.params.modeId = plan.modes[modeId];
         wantedModes.set(id, { wanted: message.params.modeId, sessionId }); // The answer is empty: the adapter names the mode before it.
-      } else if (method === 'session/prompt' && [...pending.values()].includes(method)) {
-        fail(id, -32602);
-        continue;
       } else if (method && !['initialize', 'session/prompt', 'session/cancel'].includes(method)) {
         if (id !== undefined) fail(id, -32602);
         continue;
