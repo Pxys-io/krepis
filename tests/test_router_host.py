@@ -475,17 +475,23 @@ def test_only_a_live_model_that_anthropic_itself_serves_is_offered_on_the_plan(t
 def test_a_person_sees_only_names_without_a_version_each_with_the_version_it_runs(tmp_path: Path) -> None:
     def named(doc: Any, _: Path) -> None:
         doc["models"] += [{"id": name, "name": "Claude Sonnet (API)", "model": "claude-sonnet-9", "provider": "anthropic",
-                           "route": "egress_proxy", "status": "active"} for name in ("claude-sonnet", "claude-api-sonnet-9")]
+                           "route": "egress_proxy", "status": "active", "upstream_host": PROVIDER}
+                          for name in ("claude-sonnet", "claude-api-sonnet-9")]
         doc["keywords"] = {"claude-sonnet": {"offers": "anthropic/claude-sonnet-.*", "versions": [
             {"model": "claude-sonnet-9", "offered_as": "anthropic/claude-sonnet-9", "since": date(2026, 1, 1)}]}}
 
-    config = release(tmp_path, _set("router", claude_plan_callers=["builder"]))
+    config = release(tmp_path, _set("router", claude_plan_callers=["builder"], scan_requests=True, upstreams={
+        PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"}}))
     _registry(named)(config.parent)
-    rows = yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]
-    infos = {row["model_name"]: row["model_info"] for row in rows if "description" in row.get("model_info", {})}
-    assert {name: (info["display_name"], info["description"]) for name, info in infos.items()} == {
-        "claude-sonnet": ("Claude Sonnet (API)", "claude-sonnet-9"),
-        "claude-sonnet-plan": ("Claude Sonnet (subscription)", "claude-sonnet-9")}
+
+    def seen(**without: Any) -> dict[str, tuple[str, str]]:
+        rows = yaml.safe_load(host.proxy_config(*loaded(config), **without))["model_list"]
+        return {row["model_name"]: (info["display_name"], info["description"])
+                for row in rows if "description" in (info := row.get("model_info", {}))}
+
+    plan = {"claude-sonnet-plan": ("Claude Sonnet (subscription)", "claude-sonnet-9")}
+    assert seen() == {"claude-sonnet": ("Claude Sonnet (API)", "claude-sonnet-9"), **plan}
+    assert seen(without=[PROVIDER]) == plan  # a plan does not need the provider's key
 
 
 PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-fake"),

@@ -231,11 +231,12 @@ def _name_models(registry: Path, served: list[dict[str, object]]) -> list[dict[s
     live, plan = document.live_models, list[dict[str, object]]()
     entries = {row["model_name"]: row for row in served}
     for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items():
-        if name not in entries:  # not in service, or its provider has no key now
+        if name not in live:
             continue
         version, title = model_registry.Keyword.model_validate(entry).versions[0], str(live[name]["name"])
         info: dict[str, object] = {"display_name": title, "description": version.offered_as.rpartition("/")[2]}
-        entries[name]["model_info"] = {**cast("dict[str, object]", entries[name].get("model_info") or {}), **info}
+        if row := entries.get(name):  # none while its provider has no key, which a plan does not need
+            row["model_info"] = {**cast("dict[str, object]", row.get("model_info") or {}), **info}
         # A model that a reseller serves has the reseller's name for it, which Claude Code can't ask Anthropic for.
         if live[name].get("provider") == "anthropic" and "/" not in version.model:
             plan.append({"model_name": name + PLAN_MODEL,
