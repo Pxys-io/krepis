@@ -28,6 +28,10 @@ EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
 FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
 #: The variable that tells request_scan which router keys may use the Claude plan's route.
 PLAN_CALLERS = "KREPIS_CLAUDE_PLAN_CALLERS"
+#: Ends the name of a model on the Claude plan, after the registry's keyword for that model: `claude-opus-plan`.
+PLAN_MODEL = "-plan"
+#: The `mode` of such a model. The scan and the products tell it by this and never by its name.
+PLAN_MODE = "claude-plan"
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
@@ -122,7 +126,7 @@ class Router(StrictModel):
         default_factory=dict, description="By a row's upstream_host. A host not named here goes through the egress proxy.")
     claude_plan_callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
         default=(), description="Names of the router keys whose Claude Code may pass its own Claude plan sign-in"
-        " through /anthropic. Nobody may while this is empty.")
+        " through /anthropic. Only they see the models of the plan in the model list. Nobody may while this is empty.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
 
     @field_validator("environment")
