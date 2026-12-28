@@ -22,7 +22,7 @@ import yaml
 
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
-from krepis.router_host.settings import PLAN_CALLERS, Deployment, Router
+from krepis.router_host.settings import PLAN_CALLERS, PLAN_USAGE, Deployment, PlanUsage, Router
 
 
 @pytest.mark.parametrize("program, reason", [
@@ -425,13 +425,15 @@ def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
 
 @pytest.mark.parametrize(("settings", "problem"), [
     ({"scan_requests": False}, "claude_plan_needs_scan_requests"),
+    ({"claude_plan_callers": [], "scan_requests": False, "plan_usage": {
+        "limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}}, "plan_usage_needs_scan_requests"),
     # litellm would send its own key in place of the caller's sign-in, or that sign-in to another address.
     ({"environment": {"ANTHROPIC_API_KEY": "x"}}, "claude_plan_and_anthropic"),
     ({"environment": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}}, "claude_plan_and_anthropic")])
 def test_a_claude_plan_is_never_unscanned_or_replaced_by_a_key(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], settings: dict[str, object], problem: str,
 ) -> None:
-    doc = _set("router", claude_plan_callers=["builder"], **settings)
+    doc = _set("router", **{"claude_plan_callers": ["builder"], **settings})
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(release(tmp_path, doc))])
     assert f"router: {problem}" in capfd.readouterr().err
@@ -442,6 +444,13 @@ def test_the_scan_learns_who_may_use_the_claude_plan_and_by_default_nobody_may(t
                for name, more in (("off", {}), ("on", {"claude_plan_callers": ["builder", "other"]})))
     assert PLAN_CALLERS not in host._litellm_environment(off)
     assert host._litellm_environment(on)[PLAN_CALLERS] == "builder,other"
+
+
+def test_the_gate_learns_where_the_use_of_a_plan_is_written(tmp_path: Path) -> None:
+    usage = {"limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}
+    assert PLAN_USAGE not in host._litellm_environment(loaded(release(tmp_path / "off"))[0])
+    given = host._litellm_environment(loaded(release(tmp_path / "on", _set("router", plan_usage=usage)))[0])[PLAN_USAGE]
+    assert PlanUsage.model_validate_json(given).model_dump() == usage
 
 
 def test_a_plan_model_never_takes_the_name_of_another_model(tmp_path: Path) -> None:
