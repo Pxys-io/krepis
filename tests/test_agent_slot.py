@@ -1527,7 +1527,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     fired = {"event": "lead_fired", "track": "acme/widgets#42", "newest_item_at": "2026-12-23T00:00:00Z"}
     calls, seen, command = command_for(0, json.dumps(fired))
     status, line = run(command)
-    assert json.loads(ledger.read_text()) == {"acme/widgets#42": fired["newest_item_at"]}
+    assert json.loads(ledger.read_text()) == {"acme/widgets#42": {
+        "newest_item_at": fired["newest_item_at"], "fired_at": "2026-12-24T00:00:00Z"}}
     assert target.read_text() == "untouched"
     assert (status, line["outcome"], published[-1]["status"]) == (0, "ok", "ok")
     assert seen == ["value-of-/example/routine-token"] and not (credentials / AGENT / "fire-42").exists()
@@ -1599,8 +1600,9 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
     assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
     assert run(command_for(0, json.dumps(fired))[2], op="fire-8")[0] == 0
-    assert json.loads(ledger.read_text()) == {"acme/widgets#42": "2026-12-23T00:00:00Z",
-                                             "acme/widgets#8": "2026-12-24T00:00:00Z"}
+    assert json.loads(ledger.read_text()) == {
+        "acme/widgets#42": {"newest_item_at": "2026-12-23T00:00:00Z", "fired_at": "2026-12-24T00:00:00Z"},
+        "acme/widgets#8": {"newest_item_at": None, "fired_at": "2026-12-24T00:00:00Z"}}
     # An unchanged fired track is skipped and counted; a never-fired track is still woken.
     unchanged = {"event": "lead_tracks", "tracks": [
         {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
@@ -1841,6 +1843,37 @@ def test_idle_tracks_wakes_only_a_track_whose_open_items_changed_since_its_last_
         {"track": "a/b#3", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
     ]})
     fires = {"a/b#1": "2026-12-27T10:00:00Z", "a/b#2": "2026-12-27T10:00:00Z"}
+    assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
+
+
+def test_a_fire_without_newest_item_at_uses_its_own_fired_at() -> None:
+    """A manual fire records null newest_item_at; only an item updated after that fire wakes its track."""
+    from krepis.agent_slot import lead
+
+    stdout = json.dumps({"event": "lead_tracks", "tracks": [
+        {"track": "a/b#1", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
+        {"track": "a/b#2", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T11:00:00Z"},
+    ]})
+    fires = {
+        "a/b#1": {"newest_item_at": None, "fired_at": "2026-12-27T10:00:00Z"},
+        "a/b#2": {"newest_item_at": None, "fired_at": "2026-12-27T10:00:00Z"},
+    }
+    assert lead.idle_tracks(stdout, fires) == ["a/b#2"]
+
+
+def test_only_a_changed_fired_track_or_a_never_fired_track_is_idle() -> None:
+    """Of two idle tracks, only the one changed since its last fire wakes; a never-fired track wakes too."""
+    from krepis.agent_slot import lead
+
+    stdout = json.dumps({"event": "lead_tracks", "tracks": [
+        {"track": "a/b#1", "live": False, "open_items": 2, "newest_item_at": "2026-12-27T10:00:00Z"},
+        {"track": "a/b#2", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T11:00:00Z"},
+        {"track": "a/b#3", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
+    ]})
+    fires = {
+        "a/b#1": {"newest_item_at": "2026-12-27T10:00:00Z", "fired_at": "2026-12-27T10:05:00Z"},
+        "a/b#2": {"newest_item_at": "2026-12-27T10:00:00Z", "fired_at": "2026-12-27T10:05:00Z"},
+    }
     assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
 
 

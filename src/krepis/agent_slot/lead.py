@@ -41,10 +41,8 @@ LEAD_MOUNT = "/run/agent-lead-secrets"
 OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
 #: A fire answers once its session exists; a check reads a few pages of comments per running fire.
 RUN_TIMEOUT_S = 4 * 60
-#: Per track, the newest open item time at the track's last fire, under the agent's state folder.
+#: Per track, the newest open item time and fired_at at the track's last fire, under the agent's state folder.
 FIRES = "lead-fires.json"
-#: The last check's observations, for a fire that reports only the track it started.
-ITEMS = "lead-items.json"
 
 
 #: A run's own envelope is written only when a run ends, which may be days apart: it is never stale before then.
@@ -156,7 +154,6 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     sources = {destination: source for destination, (source, _) in mounts_seen.items()}
     state_root = Path(sources[state_dir])
     runs = state_root / lead_run.RUNS
-    observed = _fires(state_root / ITEMS) if args[0] == "fire" else None
     if args[0] == "run":
         # An API lead runs in the live container itself, whose sandbox holds no write credential.
         try:
@@ -235,10 +232,6 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         if fires is None:
             return failed("lead_fire_ledger_unread", runs_started=started)
         idle, skipped = _select_idle(rows, fires)
-        try:
-            _write_times(state_root / ITEMS, {track: newest for track, _, _, newest, _ in rows})
-        except OSError as error:
-            return failed("lead_items_write_failed", error_type=type(error).__name__, runs_started=started)
         fields["tracks_idle"] = idle
         fields["tracks_seen"] = len(rows)
         fields["tracks_woken"] = len(idle)
@@ -248,24 +241,19 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         line = agens_line(result.stdout)
         if line is None:
             return failed("lead_fire_unread")
-        if "outcome" in line:
-            if line["outcome"] not in ("ok", "started", "fired"):
+        event_name = line.get("event")
+        if event_name != "lead_fired":
+            if isinstance(event_name, str) and event_name:
                 return failed("lead_fire_failed", agens=line)
-        elif line.get("event") != "lead_fired":
             return failed("lead_fire_unread")
         track = line.get("track")
         if not isinstance(track, str) or not track.endswith(f"#{args[2]}"):
             return failed("lead_fire_unread")
-        if "newest_item_at" in line:
-            newest = line["newest_item_at"]
-        elif observed is not None and track in observed:
-            newest = observed[track]
-        else:
-            return failed("lead_fire_unread")
-        if not _parse_time(newest)[0]:
+        ok, newest = _time_value(line.get("newest_item_at"))
+        if not ok:
             return failed("lead_fire_unread")
         try:
-            if not _record_fire(state_root, track, newest if isinstance(newest, str) else None):
+            if not _record_fire(state_root, track, newest, _time_text(now)):
                 return failed("lead_fire_ledger_unread")
         except OSError as error:
             return failed("lead_fire_ledger_write_failed", error_type=type(error).__name__)
@@ -289,6 +277,23 @@ def _parse_time(value: object) -> tuple[bool, datetime | None]:
         return True, parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return False, None
+
+
+def _time_text(value: datetime) -> str:
+    at = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _time_value(value: object) -> tuple[bool, str | None]:
+    """A ledger time as ISO text or null; an unreadable value is refused."""
+    if value is None:
+        return True, None
+    if isinstance(value, datetime):
+        return True, _time_text(value)
+    if not isinstance(value, str):
+        return False, None
+    ok, _ = _parse_time(value)
+    return (True, value) if ok else (False, None)
 
 
 def track_rows(stdout: str) -> list[TrackRow] | None:
@@ -315,8 +320,27 @@ def track_rows(stdout: str) -> list[TrackRow] | None:
     return parsed
 
 
-def _fires(source: object) -> dict[str, str | None] | None:
-    """The fire ledger as track -> newest item time at its last fire, or None when it cannot be read."""
+#: A track's last fire: newest open item time as reported then (None when unknown), and when it fired.
+FireEntry = tuple[str | None, str | None]
+
+
+def _parse_fire(value: object) -> tuple[bool, FireEntry]:
+    """One fire ledger entry, old string-only entries included; False when any time is unreadable."""
+    if isinstance(value, Mapping):
+        entry = cast(Mapping[object, object], value)
+        ok_newest, newest = _time_value(entry.get("newest_item_at"))
+        ok_fired, fired = _time_value(entry.get("fired_at"))
+        if not ok_newest or not ok_fired:
+            return False, (None, None)
+        return True, (newest, fired)
+    ok, newest = _time_value(value)
+    if not ok:
+        return False, (None, None)
+    return True, (newest, None)
+
+
+def _fires(source: object) -> dict[str, FireEntry] | None:
+    """The fire ledger as track -> (newest item time, fired at) at its last fire, or None when unreadable."""
     if source is None:
         return {}
     if isinstance(source, (str, Path)):
@@ -334,26 +358,18 @@ def _fires(source: object) -> dict[str, str | None] | None:
                 source = ledger["tracks"]
     if not isinstance(source, Mapping):
         return None
-    fires: dict[str, str | None] = {}
+    fires: dict[str, FireEntry] = {}
     for track, value in cast(Mapping[object, object], source).items():
         if not isinstance(track, str):
             return None
-        if isinstance(value, datetime):
-            at = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-            fires[track] = at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        elif value is None:
-            fires[track] = None
-        elif isinstance(value, str):
-            ok, _ = _parse_time(value)
-            if not ok:
-                return None
-            fires[track] = value
-        else:
+        ok, entry = _parse_fire(value)
+        if not ok:
             return None
+        fires[track] = entry
     return fires
 
 
-def _write_times(path: Path, times: dict[str, str | None]) -> None:
+def _write_times(path: Path, times: dict[str, object]) -> None:
     # The container can plant links in its state folder. Create a fresh file exclusively and replace the name.
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
         try:
@@ -365,7 +381,7 @@ def _write_times(path: Path, times: dict[str, str | None]) -> None:
             Path(output.name).unlink(missing_ok=True)
 
 
-def _record_fire(folder: Path, track: str, newest: str | None) -> bool:
+def _record_fire(folder: Path, track: str, newest: str | None, fired_at: str) -> bool:
     """Different fire units may finish together. Lock the directory across the ledger's read and replace."""
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -373,14 +389,16 @@ def _record_fire(folder: Path, track: str, newest: str | None) -> bool:
         fires = _fires(folder / FIRES)
         if fires is None:
             return False
-        fires[track] = newest
-        _write_times(folder / FIRES, fires)
+        fires[track] = (newest, fired_at)
+        _write_times(folder / FIRES, {
+            name: {"newest_item_at": entry[0], "fired_at": entry[1]} for name, entry in fires.items()
+        })
         return True
     finally:
         os.close(fd)
 
 
-def _select_idle(rows: list[TrackRow], fires: dict[str, str | None]) -> tuple[list[str], int]:
+def _select_idle(rows: list[TrackRow], fires: dict[str, FireEntry]) -> tuple[list[str], int]:
     """The tracks to wake and how many idle tracks were skipped because no open item changed since their last fire."""
     idle: list[str] = []
     skipped = 0
@@ -390,8 +408,9 @@ def _select_idle(rows: list[TrackRow], fires: dict[str, str | None]) -> tuple[li
         if track not in fires:
             idle.append(track)
             continue
-        _, fired_at = _parse_time(fires[track])
-        if when is not None and (fired_at is None or when > fired_at):
+        newest, fired = fires[track]
+        _, threshold = _parse_time(newest if newest is not None else fired)
+        if when is not None and (threshold is None or when > threshold):
             idle.append(track)
         else:
             skipped += 1
