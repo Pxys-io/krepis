@@ -1498,3 +1498,94 @@ def test_a_plain_https_refused_url_and_no_refused_url_are_accepted(edge):
     accepted = "https://edge.invalid/admin"
     assert edge_secrets.Config.model_validate({**edge.document, "refused_url": accepted}).refused_url == accepted
     assert edge_secrets.Config.model_validate(edge.document).refused_url is None
+
+
+def test_agents_in_the_live_mapping_are_consumers(edge, store):
+    """A new agent needing its own hand-written consumer line in the edge's config."""
+    gen = edge.root / "gen.yaml"
+    gen.write_text(yaml.safe_dump({"live": {"gen": {"setting": "private-value"}, "neo": {}, "kit": []}}))
+    store.update({f"/alpha-engine/ROUTER_CONSUMER_{name.upper()}": f"{name}-token" for name in ("gen", "neo", "kit")})
+    assert edge(agents={"file": str(gen), "parameter": "/alpha-engine/ROUTER_CONSUMER_{AGENT}"}) == 0
+    config = edge_secrets._load(edge.path)
+    assert dict((consumer.name, consumer.parameter) for consumer in config.consumers) == {
+        "alpha": "/example/alpha", "beta": "/example/beta",
+        "gen": "/alpha-engine/ROUTER_CONSUMER_GEN", "neo": "/alpha-engine/ROUTER_CONSUMER_NEO",
+        "kit": "/alpha-engine/ROUTER_CONSUMER_KIT"}
+    content = edge.settled()
+    assert all(f'"{name}";'.encode() in content for name in ("gen", "neo", "kit"))
+    assert b"private-value" not in content
+
+
+def test_an_agent_also_listed_as_a_consumer_is_refused_without_a_change(edge, store, capfd):
+    """The same consumer twice, from the file and from the listed consumers."""
+    gen = edge.root / "gen.yaml"
+    gen.write_text("live: {kit: {}}\n")
+    assert edge() == 0
+    before = edge.settled()
+    capfd.readouterr()
+    assert edge(agents={"file": str(gen), "parameter": "/alpha-engine/ROUTER_CONSUMER_{AGENT}"},
+                consumers=[*edge.document["consumers"], {"name": "kit", "parameter": "/example/kit"}]) == 2
+    assert refusal(capfd, store)["code"] == "config_unusable"
+    assert edge.settled() == before and edge.calls == []
+
+
+def test_empty_live_adds_nothing_and_a_missing_file_changes_nothing(edge, store, capfd):
+    """An empty live mapping, then a missing agents file."""
+    gen = edge.root / "gen.yaml"
+    gen.write_text("live: {}\n")
+    agents = {"file": str(gen), "parameter": "/alpha-engine/ROUTER_CONSUMER_{AGENT}"}
+    assert edge(agents=agents) == 0
+    before = edge.settled()
+    assert [consumer.name for consumer in edge_secrets._load(edge.path).consumers] == ["alpha", "beta"]
+    gen.unlink()
+    capfd.readouterr()
+    assert edge(agents=agents) == 2
+    assert refusal(capfd, store)["code"] == "config_unusable"
+    assert edge.settled() == before and edge.calls == []
+
+
+@pytest.mark.parametrize("document", [
+    "live:\n  bad name: {}\n",
+    "live:\n  bad/name: {}\n",
+    "live:\n  Gen: {}\n",
+    "live: [gen]\n",
+    "- live\n",
+    "other: {}\n",
+    "live: [unclosed\n",
+], ids=["space", "slash", "mixed-case", "live-list", "not-mapping", "no-live", "not-yaml"])
+def test_an_unusable_agents_file_changes_nothing(edge, store, capfd, document):
+    """An odd key, a live that is not a mapping, or a file that is not YAML."""
+    gen = edge.root / "gen.yaml"
+    gen.write_text(document)
+    assert edge() == 0
+    before = edge.settled()
+    capfd.readouterr()
+    assert edge(agents={"file": str(gen), "parameter": "/alpha-engine/ROUTER_CONSUMER_{AGENT}"}) == 2
+    assert refusal(capfd, store)["code"] == "config_unusable"
+    assert edge.settled() == before and edge.calls == []
+
+
+def test_an_agent_that_leaves_the_live_mapping_is_dropped(edge, store):
+    """A removed agent left as a consumer after its key left the live mapping."""
+    gen = edge.root / "gen.yaml"
+    gen.write_text("live: {gamma: {}}\n")
+    store["/alpha-engine/ROUTER_CONSUMER_GAMMA"] = "gamma-token_of_own"
+    agents = {"file": str(gen), "parameter": "/alpha-engine/ROUTER_CONSUMER_{AGENT}"}
+    edge.document["agents"] = agents
+    assert edge() == 0
+    assert "gamma" in {consumer.name for consumer in edge_secrets._load(edge.path).consumers}
+    gen.write_text("live: {}\n")
+    assert edge() == 0
+    assert "gamma" not in {consumer.name for consumer in edge_secrets._load(edge.path).consumers}
+    assert b'"gamma";' not in edge.settled()
+
+
+def test_an_agents_file_value_never_reaches_a_log_line(edge, store, capfd):
+    """A value in the agents file printed by the check run."""
+    gen = edge.root / "gen.yaml"
+    gen.write_text("live:\n  gen:\n    setting: agent-private-value\n")
+    store["/alpha-engine/ROUTER_CONSUMER_GEN"] = "gen-token"
+    edge.configure(agents={"file": str(gen), "parameter": "/alpha-engine/ROUTER_CONSUMER_{AGENT}"})
+    assert edge_secrets.main(["--config", str(edge.path), "--check"]) == 0
+    output = capfd.readouterr()
+    assert "agent-private-value" not in output.out + output.err

@@ -98,7 +98,7 @@ from secrets import token_hex
 from typing import Annotated, TypeVar, cast
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
@@ -107,6 +107,7 @@ from krepis.host_cli import section
 from krepis.router_host.settings import Filled
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
+from krepis.strict_config import yaml_document
 
 #: RFC 6750 ``b64token``. No character in it can end or interpolate an nginx quoted
 #: string, and the length keeps an escaped token far below nginx's parameter limit.
@@ -148,11 +149,41 @@ class Consumer(StrictModel):
     key: Annotated[Limits | None, Filled] = None
 
 
+class Agents(StrictModel):
+    """Agents whose keys are the ``live`` mapping of another config file, one consumer each."""
+
+    file: UnitPath
+    parameter: Annotated[str, StringConstraints(
+        pattern=r"^/[A-Za-z0-9_.\-/]*\{AGENT\}[A-Za-z0-9_.\-/]*$")]
+
+
+def _agents(agents: Agents) -> tuple[Consumer, ...]:
+    try:
+        document = yaml_document(Path(agents.file).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - a missing or unreadable file has no message to keep
+        raise ValueError("the agents file could not be read") from None
+    if not isinstance(document, dict):
+        raise ValueError("the agents file is not a mapping")
+    live = cast("dict[object, object]", document).get("live")
+    if not isinstance(live, dict):
+        raise ValueError("the agents file has no live mapping")
+    consumers: list[Consumer] = []
+    for name in cast("dict[object, object]", live):
+        if not isinstance(name, str):
+            raise ValueError("an agent name is invalid")
+        try:
+            consumers.append(Consumer(name=name, parameter=agents.parameter.replace("{AGENT}", name.upper())))
+        except ValidationError:
+            raise ValueError("an agent name is invalid") from None
+    return tuple(consumers)
+
+
 class Config(StrictModel):
     """Names of secrets, never values."""
 
     region: str
     consumers: tuple[Consumer, ...] = Field(min_length=1)
+    agents: Agents | None = Field(default=None, description="Consumers from another config file's live mapping.")
     upstream_parameter: ParameterName
     directory: UnitPath = Field(description="Used by nothing else; created 0700 in an existing directory.")
     status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$"),
@@ -185,6 +216,15 @@ class Config(StrictModel):
         if len({consumer.name for consumer in value}) != len(value):
             raise ValueError("a consumer name is listed twice")
         return value
+
+    @model_validator(mode="after")
+    def _with_agents(self) -> Config:
+        if self.agents is None:
+            return self
+        added = _agents(self.agents)
+        if not {consumer.name for consumer in self.consumers}.isdisjoint(consumer.name for consumer in added):
+            raise ValueError("a consumer name is listed twice")
+        return self.model_copy(update={"consumers": (*self.consumers, *added)})
 
     @model_validator(mode="after")
     def _a_limit_is_enforced(self) -> Config:
