@@ -357,11 +357,18 @@ class BoxRuntime:
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
         installed = Path(self.deployment.job_timer_dir)
-        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
-        if stale:
-            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
-        for path in stale:
-            path.unlink()
+        stale = {path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers}
+        legacy_names = {name for name in swap.legacy_units(self.agent)
+                        if (installed / name).exists() or (installed / name).is_symlink()
+                        or any(installed.glob(f"*.wants/{name}"))}
+        retire = sorted({path.name for path in stale} | legacy_names)
+        if retire:
+            _checked(self.run, ["systemctl", "disable", "--now", *retire])
+        remove = stale | {installed / name for name in legacy_names}
+        for path in list(remove):
+            remove |= set(installed.glob(f"*.wants/{path.name}"))
+        for path in sorted(remove):
+            path.unlink(missing_ok=True)
         self._stop()
         if release is None:
             atomic_text(Path(self.deployment.bundle_unit), unit)

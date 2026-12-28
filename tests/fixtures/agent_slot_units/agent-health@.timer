@@ -1,12 +1,12 @@
 [Unit]
 X-RouterWriteWindow=hourly-utc
-Description=Republish Sample agent health every 5 minutes
+Description=Republish agent %i health every 5 minutes
 X-DeadManStaleness=20m
 
 [Timer]
 OnCalendar=*-*-* *:02/5:00 UTC
 AccuracySec=30s
-Unit=assistant-health.service
+Unit=agent-health@%i.service
 
 [Install]
 WantedBy=timers.target

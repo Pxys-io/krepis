@@ -37,6 +37,13 @@ LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
 #: A cutover restarts the live container, and a lead run executes inside it, so a swap defers while one runs.
 LEAD_RUNNING = "lead_running"
 DEFERRED = "deferred.json"
+#: The per-agent unit kinds whose names were `<agent>-<kind>` before `agent-<kind>@<agent>`.
+LEGACY_KINDS = ("health", "inputs", "state-backup")
+
+
+def legacy_units(agent: str) -> tuple[str, ...]:
+    """The service and timer names an agent had before its per-agent units became `agent-<kind>@<agent>`."""
+    return tuple(f"{agent}-{kind}.{suffix}" for kind in LEGACY_KINDS for suffix in ("service", "timer"))
 
 
 class Transient(str):

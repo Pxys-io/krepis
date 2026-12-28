@@ -78,13 +78,24 @@ class Deployment(StrictModel):
     @field_validator("deploy")
     @classmethod
     def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
-        """Keep shared units and accept deployments that already list some or all of the timers."""
-        enabled = list(deploy.enable)
-        for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
-            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
+        """Keep shared units and accept deployments that already list some or all of the timers. Old per-agent
+        names in an existing file are renamed to their `agent-<kind>@<agent>` timers."""
+        live = cast(dict[str, LiveSettings], info.data.get("live", {}))
+        renamed = {
+            old: new
+            for name in live
+            for old, new in (
+                (f"{name}-health.timer", f"agent-health@{name}.timer"),
+                (f"{name}-state-backup.timer", f"agent-state-backup@{name}.timer"),
+                (f"{name}-inputs.timer", f"agent-inputs@{name}.timer"),
+            )
+        }
+        enabled = list(dict.fromkeys(renamed.get(unit, unit) for unit in deploy.enable))
+        for name, agent in sorted(live.items()):
+            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"agent-health@{name}.timer"]
             for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
-                                    (agent.state_backup, f"{name}-state-backup.timer"),
-                                    (agent.inputs, f"{name}-inputs.timer"),
+                                    (agent.state_backup, f"agent-state-backup@{name}.timer"),
+                                    (agent.inputs, f"agent-inputs@{name}.timer"),
                                     (agent.leads, lead_timer(name))):
                 if settings is not None:
                     timers.append(timer)
