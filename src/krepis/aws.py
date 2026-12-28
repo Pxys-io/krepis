@@ -306,6 +306,31 @@ class LambdaEnvMergeError(RuntimeError):
     """Raised when a Lambda environment merge could not be completed."""
 
 
+def _current_environment(
+    client: _LambdaEnvironmentClient, function_name: str
+) -> dict[str, str]:
+    try:
+        client.get_waiter("function_updated").wait(FunctionName=function_name)
+    except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
+        # DELIBERATE non-raising degradation, with rationale:
+        # (a) swallowed: the waiter failed (function has never been
+        #     deployed, or the waiter is unavailable on a stubbed client).
+        # (b) the primary deliverable survives because the update below is
+        #     the load-bearing call and raises on its own failure — this
+        #     wait only avoids a ResourceConflictException race.
+        # (c) recorded here, and by the update's own exception if the race
+        #     does bite.
+        _DEFAULT_LOGGER.debug("function_updated waiter skipped for %s: %s", function_name, exc)
+
+    try:
+        config = client.get_function_configuration(FunctionName=function_name)
+    except Exception as exc:  # noqa: BLE001
+        raise LambdaEnvMergeError(
+            f"could not read the current environment of {function_name}: {exc}"
+        ) from exc
+    return dict((config.get("Environment") or {}).get("Variables") or {})
+
+
 def merge_lambda_environment(
     function_name: str,
     updates: "dict[str, str]",
@@ -344,26 +369,7 @@ def merge_lambda_environment(
     else:
         client = cast("_LambdaEnvironmentClient", client)
 
-    try:
-        client.get_waiter("function_updated").wait(FunctionName=function_name)
-    except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
-        # DELIBERATE non-raising degradation, with rationale:
-        # (a) swallowed: the waiter failed (function has never been
-        #     deployed, or the waiter is unavailable on a stubbed client).
-        # (b) the primary deliverable survives because the update below is
-        #     the load-bearing call and raises on its own failure — this
-        #     wait only avoids a ResourceConflictException race.
-        # (c) recorded here, and by the update's own exception if the race
-        #     does bite.
-        _DEFAULT_LOGGER.debug("function_updated waiter skipped for %s: %s", function_name, exc)
-
-    try:
-        config = client.get_function_configuration(FunctionName=function_name)
-    except Exception as exc:  # noqa: BLE001
-        raise LambdaEnvMergeError(
-            f"could not read the current environment of {function_name}: {exc}"
-        ) from exc
-    variables = dict((config.get("Environment") or {}).get("Variables") or {})
+    variables = _current_environment(client, function_name)
     variables.update(updates)
 
     try:
@@ -459,27 +465,7 @@ def remove_lambda_environment_keys(
     else:
         client = cast("_LambdaEnvironmentClient", client)
 
-    try:
-        client.get_waiter("function_updated").wait(FunctionName=function_name)
-    except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
-        # DELIBERATE non-raising degradation, with rationale:
-        # (a) swallowed: the waiter failed (function never deployed, or the
-        #     waiter is unavailable on a stubbed client).
-        # (b) the primary deliverable survives because the update below is the
-        #     load-bearing call and raises on its own failure — this wait only
-        #     avoids a ResourceConflictException race.
-        # (c) recorded here, and by the update's own exception if the race bites.
-        _DEFAULT_LOGGER.debug(
-            "function_updated waiter skipped for %s: %s", function_name, exc
-        )
-
-    try:
-        config = client.get_function_configuration(FunctionName=function_name)
-    except Exception as exc:  # noqa: BLE001
-        raise LambdaEnvMergeError(
-            f"could not read the current environment of {function_name}: {exc}"
-        ) from exc
-    variables = dict((config.get("Environment") or {}).get("Variables") or {})
+    variables = _current_environment(client, function_name)
 
     absent = sorted(k for k in names if k not in variables)
     if absent and not missing_ok:
