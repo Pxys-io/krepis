@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -132,7 +133,8 @@ provider = f"http://127.0.0.1:{server.server_port}"
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     os.environ["RUNTIME_DIRECTORY"] = folder
-    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "models": [
+    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three"], "keywords": {
+        "two": {"offers": "a/two", "versions": [{"model": "two", "offered_as": "a/two", "since": date(2026, 1, 1)}]}}, "models": [
         *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
@@ -208,6 +210,18 @@ with tempfile.TemporaryDirectory() as folder:
     for name, value in ("Authorization", "Bearer sk-ant-api03-x"), ("User-Agent", "python-httpx"), ("x-api-key", "sk-ant-api03-x"):
         status = requests.post(route, json=MESSAGES, headers={**CLAUDE_CODE, name: value}, timeout=60).status_code
         check(status == 403 and len(received) == 1, f"the Claude plan with another {name}: {status}")
+    listed = {row["id"]: row.get("mode") for row in requests.get(f"{address}/v1/models", headers=MASTER, timeout=60).json()["data"]}
+    check([name for name, mode in listed.items() if mode == "claude-plan"] == ["two-plan"] and "two" in listed, f"the plan's model is in the list: {listed}")
+    [version] = [row["litellm_params"]["model"] for row in requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
+                 if row["model_name"] == "two-plan"]
+    check(version == "anthropic/claude-plan/two", f"it names its version: {version}")
+    received.clear()
+    arrived.clear()
+    for body, refused in ({"model": "two-plan"}, 400), ({"model": "missing", "fallbacks": ["two-plan"]}, None):
+        for path in "/v1/chat/completions", "/v1/messages":
+            answer = requests.post(address + path, json={**ask, **body}, headers=MASTER, timeout=60)
+            check(answer.status_code == refused if refused else not answer.ok, f"{path} with {body}: {answer.status_code}")
+    check(not received, "no program but Claude Code gets an answer from the plan")
     router.terminate()
     router.wait()
     check(SECRET not in (root / "log").read_text(), "the secret is not in the router's log")

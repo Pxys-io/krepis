@@ -17,7 +17,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
@@ -29,7 +29,7 @@ from krepis.session_dlp import DLPVerdict, redact_request
 
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import PLAN_CALLERS
+from .settings import PLAN_CALLERS, PLAN_MODEL
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
@@ -47,6 +47,7 @@ CALLERS = frozenset(os.environ.get(PLAN_CALLERS, "").split(",")) - {""}
 PLAN_SIGN_IN = re.compile(rb"Bearer sk-ant-oat[\w-]+")
 CLAUDE_CODE = b"claude-cli/"
 NOT_THE_PLAN = "this route takes only Claude Code with a Claude plan's sign-in, for the callers in the router's config"
+PLAN_BY_AGENT = "a model of the Claude plan works only in Claude Code: start it with krepis-agent"
 #: Read only: a Codex client asks for its models here.
 CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
@@ -165,6 +166,12 @@ class Scan(CustomLogger):
         app = cast(_Served, getattr(proxy_server, "app"))
         app.middleware_stack = _Gate(app.middleware_stack)
 
+    async def async_filter_listed_models(self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]) -> Sequence[str]:
+        """Show the models of the Claude plan only to a caller that may use it."""
+        if user_api_key_dict.key_alias in CALLERS:
+            return model_names
+        return [name for name in model_names if not name.endswith(PLAN_MODEL)]
+
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache,
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
         route = user_api_key_dict.request_route
@@ -173,6 +180,8 @@ class Scan(CustomLogger):
                 raise Refusal(403, NOT_THE_PLAN)
         elif route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
+        elif CALLERS and str(data.get("model")).endswith(PLAN_MODEL):
+            raise Refusal(400, PLAN_BY_AGENT)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
         # A caller can put user_api_key_hash in the provider's metadata too.
         block = None

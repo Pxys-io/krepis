@@ -53,7 +53,7 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, UPSTREAM_KEY, Router
+from .settings import PLAN_CALLERS, PLAN_MODEL, UPSTREAM_KEY, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -218,6 +218,20 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
         cast("dict[str, object]", config["litellm_settings"])["global_disable_no_log_param"] = True
 
 
+def _plan_models(registry: Path) -> list[dict[str, object]]:
+    """Each Claude model again, for Claude Code on a Claude plan. The entry puts it in the model list, where `mode`
+    tells the caller to start krepis-agent, and names the version that Claude Code then asks for. It has no
+    provider's key, so a call that comes to it past the scan's refusal gets no answer."""
+    document = model_registry.load_registry(registry)
+    keywords = {name: model_registry.Keyword.model_validate(entry)
+                for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items()}
+    return [{"model_name": name + PLAN_MODEL, "model_info": {"mode": "claude-plan"},
+             # Under a name of its own: litellm keeps one `mode` for all entries of the same model.
+             "litellm_params": {"model": f"anthropic/claude-plan/{keyword.versions[0].model}",
+                                "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}}
+            for name, keyword in keywords.items() if document.models[name].get("provider") == "anthropic"]
+
+
 def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:
     """The proxy config that the files in *folder* generate, *without* the models of these upstreams."""
     inputs = router.inputs
@@ -236,6 +250,8 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
+    if router.claude_plan_callers:
+        cast("list[dict[str, object]]", config["model_list"]).extend(_plan_models(folder / inputs.registry))
     if router.scan_requests:
         cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
