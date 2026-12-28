@@ -119,10 +119,10 @@ def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder
         "actions": [{**action, "outcome": "planned"} for action in plan()]}
 
 
-def test_a_long_recorded_comment_stays_readable_until_the_run_expires(folder, config):
+def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_line(folder, config):
     comment = {**plan()[0], "body": "é" * 60000}
     written = json.dumps(result(plan=[comment]), ensure_ascii=False)
-    finish(folder, config, setup_run(folder, written)[1], [])
+    assert len(json.dumps(finish(folder, config, setup_run(folder, written)[1], []))) < 1000
     path = folder / f"outcome-{FIRE}.json"
     assert json.loads(path.read_text())["actions"] == [{**comment, "outcome": "planned"}]
     ended = path.stat().st_mtime

@@ -350,9 +350,9 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
                                track=refused.detail["track"])
             _outcome(fd, fire, outcome)
             raise
+        # Only the run's file holds the actions: their texts would split the caller's one line in the journal.
         _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
-                            "actions": done.get("actions"), "item": done.get("item"),
-                            "track": done.get("track")})
+                            "actions": done.pop("actions"), "item": done["item"], "track": done["track"]})
         return done
     finally:
         os.close(fd)
