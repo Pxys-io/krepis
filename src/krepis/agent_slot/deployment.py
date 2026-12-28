@@ -12,6 +12,8 @@ import yaml
 from pydantic import (
     Field,
     PositiveInt,
+    ValidationInfo,
+    field_validator,
     model_validator,
 )
 
@@ -71,15 +73,33 @@ class Deployment(StrictModel):
                for agent in self.live.values()
                for path in [*_absolute_paths(agent.model_dump()), str(_normal(agent.state).parent)]):
             raise ValueError(f"no live agent path may overlap the lead credential root {LEAD_ROOT}")
-        # The host installs only units it is told to enable, so `live.<agent>.leads` and its check timer in
-        # `deploy.enable` come and go together: either without the other is refused here, not at install.
-        enabled = set(self.deploy.enable)
-        for name, agent in self.live.items():
-            if (agent.leads is not None) != (lead_timer(name) in enabled):
-                raise ValueError(f"live.{name}.leads and {lead_timer(name)} in deploy.enable must be set together")
-            if (agent.wiki is not None) != (f"{wiki_unit(name)}.timer" in enabled):
-                raise ValueError(f"live.{name}.wiki and {wiki_unit(name)}.timer in deploy.enable must be set together")
         return self
+
+    @field_validator("deploy")
+    @classmethod
+    def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
+        """Keep shared units and accept deployments that already list some or all of the timers."""
+        enabled = list(deploy.enable)
+        for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
+            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
+            for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
+                                    (agent.state_backup, f"{name}-state-backup.timer"),
+                                    (agent.inputs, f"{name}-inputs.timer"),
+                                    (agent.leads, lead_timer(name))):
+                if settings is not None:
+                    timers.append(timer)
+                elif timer in enabled:
+                    raise ValueError(f"{timer} in deploy.enable requires its live settings")
+            enabled.extend(timer for timer in timers if timer not in enabled)
+        return deploy.model_copy(update={"enable": tuple(enabled)})
+
+    def write_staged_enable(self, path: Path) -> None:
+        document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
+        deploy = mapping(document["deploy"], "deploy")
+        if deploy.get("enable") == list(self.deploy.enable):
+            return
+        deploy["enable"] = list(self.deploy.enable)
+        _ = path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path) -> Deployment:

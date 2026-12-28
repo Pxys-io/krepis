@@ -1,0 +1,10 @@
+[Unit]
+Description=Promote agent %i and recover failed health every 5 minutes
+
+[Timer]
+Unit=agent-swap@%i.service
+OnCalendar=*-*-* *:02/5:00 UTC
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

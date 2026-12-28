@@ -56,7 +56,7 @@ def check_id(agent: str, op: str = "check") -> str:
 
 
 def check_timer(agent: str) -> str:
-    """The unit that runs an agent's `lead check` on its schedule; `deploy.enable` must name it with `leads`."""
+    """The unit that runs an agent's `lead check` on its schedule."""
     return f"agent-lead-{agent}-check.timer"
 
 

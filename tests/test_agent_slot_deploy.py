@@ -65,6 +65,56 @@ def test_render_keeps_the_committed_systemd_directives(
     }
 
 
+def test_render_derives_two_agents_timers_accounts_and_state_folders(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    from nousergon_lib import host_deploy, host_release
+
+    document = test_agent_slot.config_document(settings, deployment)
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["deploy"]["enable"] = ["assistant-deploy.timer"]
+    for name in ("assistant", "second"):
+        block = test_agent_slot.config_document(settings, deployment, agent=name)["live"][name]
+        block.update(account=f"svc-{name}", root=f"/var/lib/swap/{name}", state=f"/var/lib/{name}/state.db",
+                     wiki={"remote": "git@github.com:example/wiki.git", "key_repo": f"/srv/{name}",
+                           "key": "/wiki", "known_hosts": ["github.com ssh-ed25519 AAAA"]},
+                     state_backup={"bucket": "example-backups", "key_prefix": "db", "check_id": "backup",
+                                   "label": "Daily backup", "stale_after_s": 129600},
+                     inputs={"bucket": "example-inputs", "files": {"record": "record"},
+                             "check_id": "inputs", "label": "Inputs"})
+        document["live"][name] = block
+    document["live"]["assistant"].update(uid=987, leads={"secrets": {}})
+    staged = tmp_path / "release.new"
+    config = staged / "config/agent.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(yaml.safe_dump(document))
+    output = staged / "systemd"
+    assert main(["deploy", "--render", str(output), "--config", str(config)]) == 0
+    deploy = host_deploy.load(config)
+    assert sorted(deploy.enable) == sorted([
+        "assistant-deploy.timer",
+        "agent-slot@assistant.timer", "agent-swap@assistant.timer", "agent-wiki-assistant.timer",
+        "assistant-state-backup.timer", "assistant-inputs.timer", "assistant-health.timer",
+        "agent-lead-assistant-check.timer",
+        "agent-slot@second.timer", "agent-swap@second.timer", "agent-wiki-second.timer",
+        "second-state-backup.timer", "second-inputs.timer", "second-health.timer",
+    ])
+    host_release.Units(deploy.workers, deploy.enable).check(output)
+    assert not (output / "agent-lead-second-check.timer").exists()
+    assert {p.name: p.read_text() for p in (staged / "sysusers.d").iterdir()} == {
+        "agent-assistant.conf": "u svc-assistant 987\n",
+        "agent-second.conf": "u svc-second -\n",
+    }
+    assert {p.name: p.read_text() for p in (staged / "tmpfiles.d").iterdir()} == {
+        "agent-assistant.conf": "d /var/lib/assistant 0700 svc-assistant svc-assistant -\n"
+                                "d /var/lib/swap/assistant 0700 root root -\n"
+                                "d /var/lib/example-slot/assistant 0700 root root -\n",
+        "agent-second.conf": "d /var/lib/second 0700 svc-second svc-second -\n"
+                             "d /var/lib/swap/second 0700 root root -\n"
+                             "d /var/lib/example-slot/second 0700 root root -\n",
+    }
+
+
 def test_every_agent_slot_service_declares_memory_high_and_max(
     tmp_path: Path, settings: Settings, deployment: LiveSettings,
 ) -> None:

@@ -280,12 +280,13 @@ class LiveSettings(StrictModel):
     bundle_unit: str
     quadlet_path: str
     generator: str
-    state: str
+    state: UnitPath
     root: UnitPath
     credential_dir: str
     python: UnitPath
     image_uid: int
-    account: str
+    account: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,30}$")]
+    uid: Annotated[int, Field(strict=True, gt=0, lt=4294967295)] | None = None
     container_name: str
     config_target: str
     description: str
