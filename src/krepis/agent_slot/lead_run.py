@@ -402,7 +402,6 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     records = [{**action, "outcome": "planned"} for action in actions]
     applied = refused = 0
     failure: Refused | None = None
-    run_id = result.get("run_id") if isinstance(result.get("run_id"), str) else None
     if apply == "apply":
         for action, record in zip(actions, records, strict=True):
             name = action["action"]
@@ -426,7 +425,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
                     failure = Refused(f"bot_{name}_refused")
     done = {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
             "planned": len(actions), "applied": applied, "refused": refused,
-            "run_id": run_id or fire, **proof}
+            "run_id": fire, **proof}
     if failure is not None:
         failure.detail.update(done)
         raise failure

@@ -483,7 +483,8 @@ def _published(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, a
                          findings=[{"key": "op", "detail": op}, *(findings or [])], now=now)
         publish_envelope(s3, settings, check_id(agent, op), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
-        return failed("publish_failed", error_type=type(error).__name__)
+        # What the run did stays on the line: the bot may already have changed issues.
+        return failed("publish_failed", error_type=type(error).__name__, **fields)
     return 0, {**event, "outcome": "ok", "published": True, **fields}
 
 
