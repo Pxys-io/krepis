@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, Protocol, cast
 from urllib.parse import urlencode, urlsplit
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
@@ -65,6 +65,31 @@ class RouterKeys(StrictModel):
 
 def key_of(token: str) -> str:
     return f"sk-{token}"
+
+
+class _SSM(Protocol):
+    def put_parameter(self, *, Name: str, Value: str, Type: str, Overwrite: bool) -> object: ...
+
+
+def create_parameter(parameter: str, value: str, *, region: str) -> bool:
+    """Create a SecureString parameter if it is absent. True if it was created, False if it already existed."""
+    import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+    client = cast(_SSM, boto3.client("ssm", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+    try:
+        client.put_parameter(Name=parameter, Value=value, Type="SecureString", Overwrite=False)
+    except Exception as error:  # noqa: BLE001 - the SDK's error text may carry the value
+        response: object = getattr(error, "response", None)
+        code: object = None
+        if isinstance(response, dict):
+            detail = cast(dict[str, object], response).get("Error")
+            if isinstance(detail, dict):
+                code = cast(dict[str, object], detail).get("Code")
+        if (code == "ParameterAlreadyExists" or type(error).__name__ == "ParameterAlreadyExists"
+                or "ParameterAlreadyExists" in str(error)):
+            return False
+        raise
+    return True
 
 
 def key_id(token: str) -> str:

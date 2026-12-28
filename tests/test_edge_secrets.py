@@ -18,8 +18,9 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from botocore.exceptions import ClientError
 
-from krepis import edge_secrets
+from krepis import edge_keys, edge_secrets
 
 NGINX = shutil.which("nginx", path=f"{os.environ.get('PATH', '')}:/usr/sbin")
 STORE = {"/example/alpha": "alpha.token+one/x==", "/example/beta": "beta-token_two~", "/example/up": "upstream-key"}
@@ -52,10 +53,18 @@ def root_logger():
     root.handlers[:], root.level = handlers, level
 
 
+class Store(dict):
+    """Secrets by parameter name, and every put attempted against them."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.puts = []
+
+
 @pytest.fixture
 def store(monkeypatch):
     """Secrets by parameter name; a missing one raises like the SDK, with the request in its text."""
-    values = dict(STORE)
+    values = Store(STORE)
 
     def fetch(parameter, *, region):
         if parameter not in values:
@@ -66,7 +75,15 @@ def store(monkeypatch):
                 raise
         return values[parameter]
 
+    def create(parameter, value, *, region):
+        values.puts.append((parameter, value))
+        if parameter in values:
+            return False
+        values[parameter] = value
+        return True
+
     monkeypatch.setattr(edge_secrets, "ssm_secret", fetch)
+    monkeypatch.setattr(edge_secrets, "create_parameter", create)
     return values
 
 
@@ -296,7 +313,7 @@ http {{
 
         # A first generation that nginx serves but no run committed, then a refused run.
         edge.journal.write_bytes(edge_secrets.ABSENT)
-        del store["/example/beta"]
+        store["/example/beta"] = ""
         assert edge(**settings) == 2
         subprocess.run([*base, "-t"], check=True, capture_output=True)
         store["/example/beta"] = STORE["/example/beta"]
@@ -354,7 +371,7 @@ http {{
 
 
 @pytest.mark.parametrize("parameter, value, code", [
-    ("/example/beta", None, "secret_unresolved"),
+    ("/example/up", None, "secret_unresolved"),
     ("/example/beta", "", "secret_not_a_token"),
     ("/example/beta", " \n", "secret_not_a_token"),
     ("/example/beta", "be\nta", "secret_not_a_token"),
@@ -456,12 +473,13 @@ def test_a_refused_argument_is_not_repeated(capfd):
     assert "pasted-secret" not in "".join(capfd.readouterr())
 
 
-@pytest.mark.parametrize("value", ["", None])
-def test_unusable_secret_leaves_no_trace_on_a_first_run(edge, store, value):
+@pytest.mark.parametrize("parameter, value", [("/example/alpha", ""), ("/example/up", None)])
+def test_unusable_secret_leaves_no_trace_on_a_first_run(edge, store, parameter, value):
     """A half-made directory that later looks like an installed edge."""
-    store["/example/alpha"] = value
     if value is None:
-        del store["/example/alpha"]
+        del store[parameter]
+    else:
+        store[parameter] = value
     assert edge() == 2
     assert os.listdir(edge.root) == ["config.yaml"]
 
@@ -474,7 +492,7 @@ def test_unreadable_config_exits_2(tmp_path):
 
 
 @pytest.mark.parametrize("changes, missing", [
-    ({}, "/example/alpha"), ({"test_command": ["false"]}, None), ({"reload_command": ["false"]}, None),
+    ({}, "/example/up"), ({"test_command": ["false"]}, None), ({"reload_command": ["false"]}, None),
 ])
 def test_refusal_chains_no_other_exception(store, edge, changes, missing):
     """A caller's traceback or error reporter reading the SDK's or a command's error behind a refusal."""
@@ -650,6 +668,7 @@ def test_a_library_log_line_never_reaches_the_journal_of_the_unit(tmp_path):
             "    logging.getLogger('sdk').error('request text')\n"
             "    raise LookupError('request text')\n"
             "edge_secrets.ssm_secret = fetch\n"
+            "edge_secrets.create_parameter = lambda *a, **k: False\n"
             "sys.exit(edge_secrets.main(['--config', sys.argv[1]]))")
     done = subprocess.run([sys.executable, "-c", code, str(edge.path)], capture_output=True, text=True, check=False)
     assert (done.returncode, "secret_unresolved" in done.stderr) == (2, True)
@@ -1089,6 +1108,78 @@ http {{
         subprocess.run([*base, "-s", "stop"], check=True, capture_output=True)
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_a_missing_consumer_key_is_created_once_and_registered(edge, store, router, capfd):
+    """A new agent's router key made by hand before edge-secrets can register it."""
+    del store["/example/alpha"]
+    assert edge() == 0
+    created = store["/example/alpha"]
+    assert re.fullmatch(r"[0-9a-f]{64}", created)
+    assert store.puts == [("/example/alpha", created)]
+    assert router.row(created)["key_alias"] == "alpha"
+    assert sent(edge.settled())["alpha"] == f"sk-{created}"
+    output = capfd.readouterr()
+    assert created not in output.out + output.err
+    created_lines = [json.loads(line) for line in output.err.splitlines()
+                     if json.loads(line).get("step") == "consumer_key_created"]
+    assert len(created_lines) == 1
+    assert {key: created_lines[0][key] for key in ("consumer", "parameter")} == {
+        "consumer": "alpha", "parameter": "/example/alpha"}
+    assert edge() == 0
+    assert store.puts == [("/example/alpha", created)]
+    assert "consumer_key_created" not in capfd.readouterr().err
+
+
+def test_an_existing_consumer_key_is_never_touched(edge, store, router, capfd):
+    """A parameter that already exists is left alone and not logged as created."""
+    assert edge() == 0
+    assert store.puts == []
+    assert "consumer_key_created" not in capfd.readouterr().err
+
+
+def test_a_created_race_is_read_back_not_overwritten(edge, store, router, monkeypatch, capfd):
+    """Another run creates the parameter between our read and our put."""
+    del store["/example/alpha"]
+    winner = "winner-token-of-alpha"
+
+    def racing(parameter, value, *, region):
+        store.puts.append((parameter, value))
+        store[parameter] = winner
+        return False
+
+    monkeypatch.setattr(edge_secrets, "create_parameter", racing)
+    assert edge() == 0
+    assert store["/example/alpha"] == winner
+    assert router.row(winner)["key_alias"] == "alpha"
+    assert sent(edge.settled())["alpha"] == f"sk-{winner}"
+    assert "consumer_key_created" not in capfd.readouterr().err
+
+
+def test_create_parameter_never_overwrites_on_a_race(monkeypatch):
+    """The SDK's ParameterAlreadyExists is a lost race, not a failed run."""
+    values, calls = {}, []
+
+    class Client:
+        def put_parameter(self, **kwargs):
+            calls.append(kwargs)
+            if kwargs["Name"] in values:
+                raise ClientError({"Error": {"Code": "ParameterAlreadyExists", "Message": "exists"}}, "PutParameter")
+            values[kwargs["Name"]] = kwargs["Value"]
+
+    monkeypatch.setattr("boto3.client", lambda *args, **kwargs: Client())
+    assert edge_keys.create_parameter("/example/alpha", "first", region="example-region-1") is True
+    assert edge_keys.create_parameter("/example/alpha", "second", region="example-region-1") is False
+    assert values == {"/example/alpha": "first"}
+    assert all(call["Type"] == "SecureString" and call["Overwrite"] is False for call in calls)
+
+
+def test_a_check_does_not_create_a_missing_consumer_key(edge, store, capfd):
+    """A release check changes nothing, not even a missing consumer's parameter."""
+    del store["/example/alpha"]
+    edge.configure()
+    assert edge_secrets.main(["--config", str(edge.path), "--check"]) == 2
+    assert store.puts == [] and "/example/alpha" not in store
 
 
 def test_keys_are_made_and_seen_before_the_edge_uses_them(edge, store, router):
