@@ -76,12 +76,14 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         arrived.append({name.lower(): value for name, value in self.headers.items()})
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
+        empty = json.loads(received[-1]).get("model") == "empty" if provider_status != 200 else False
         if provider_status != 200:
-            text = json.dumps({"error": {"message": "fixture failure", "type": "fixture", "code": "fixture"}}).encode()
-            self.send_response(provider_status)
+            code = "insufficient_quota" if empty else "fixture"  # OpenAI's message does not hold the code
+            text = json.dumps({"error": {"message": "fixture failure", "type": code, "code": code}}).encode()
+            self.send_response(429 if empty else provider_status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(text)))
-            if provider_status == 429:
+            if provider_status == 429 and not empty:
                 self.send_header("retry-after", "30")
             self.end_headers()
             self.wfile.write(text)
@@ -147,8 +149,8 @@ with tempfile.TemporaryDirectory() as folder:
         *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
-        {"id": "one", "provider": "openai", "model": "m", "status": "active", "route": "egress_proxy", "api_base": provider,
-         "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}]}))
+        *({"id": name, "provider": "openai", "model": model, "status": "active", "route": "egress_proxy", "api_base": provider,
+           "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0} for name, model in (("one", "m"), ("four", "empty")))]}))
     for name in ("rpm.json", "settings.json"):
         (root / name).write_text("{}")
     router, address = start(root, {})
@@ -200,6 +202,12 @@ with tempfile.TemporaryDirectory() as folder:
                       f"{answer.status_code}")
                 check(answer.headers.get("retry-after") == ("30" if provider_status == 429 else None),
                       f"{route}: the provider's retry-after reaches the caller: {answer.headers.get('retry-after')}")
+    provider_status = 429
+    for model, expected in ("four", 402), ("one", 429):
+        answer = requests.post(f"{address}/v1/chat/completions", headers=MASTER, timeout=60,
+                               json={**ask, "model": model, "fallbacks": ["four"] if model == "one" else []})
+        check(answer.status_code == expected and (model == "four" or "also failed" in answer.text),
+              f"an empty account is {expected} if it is {model}'s own error: {answer.status_code}")
     provider_status = 200
     received.clear()
     for content in "hello", None:  # a message that is no object breaks litellm itself

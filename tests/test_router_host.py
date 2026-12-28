@@ -1065,7 +1065,10 @@ def test_a_callers_key_hash_does_not_put_scan_times_in_the_provider_request(
     ({"status_code": 400}, "/v1/messages", 400, (400, None)),
     ({"status_code": 500}, "/v1/chat/completions", 400, (400, None)),  # litellm broke on a malformed request
     ({"args": ("Your credit balance is too low to use the API",)}, "/v1/messages", 400, (402, None)),
-    ({"args": ("error code insufficient_quota",)}, "/v1/chat/completions", 429, (402, None)),
+    ({"args": ("You exceeded your current quota",), "body": {"code": "insufficient_quota"}}, "/v1/chat/completions", 429,
+     (402, None)),
+    ({"args": ("Slow down\n\nLiteLLM: Fallback to b also failed: insufficient_quota",), "headers": {"retry-after": "7"}},
+     "/v1/chat/completions", 429, (429, "7")),
     ({"status_code": 500}, "/v1/chat/completions", 200, (200, None)),  # an answer that had begun, or a fallback's
     ({"status_code": 500}, "/anthropic/v1/messages", 500, (500, None)),  # Claude Code gets Anthropic's own answer
 ])

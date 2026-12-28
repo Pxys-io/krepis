@@ -28,6 +28,7 @@ from litellm.exceptions import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException
 
+from krepis.llm_errors import split_fallback_noise
 from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
@@ -102,13 +103,12 @@ def _with_error_kind(send: Send) -> Send:
     FINAL.set(final)
 
     async def sent(message: MutableMapping[str, object]) -> None:
-        if message["type"] == "http.response.start" and final:
-            status, error = cast(int, message["status"]), final[-1]
+        if message["type"] == "http.response.start" and (status := cast(int, message["status"])) >= 400:
             if status == 408 or status >= 500:
                 message["status"] = 503
-            elif status >= 400 and _no_credit(status, error):
+            elif final and _no_credit(status, final[-1]):
                 message["status"] = 402
-            elif status == 429 and (retry := _retry_after(error)):
+            elif status == 429 and final and (retry := _retry_after(final[-1])):
                 headers = cast("list[tuple[bytes, bytes]]", message.get("headers") or [])
                 message["headers"] = [pair for pair in headers if pair[0].lower() != b"retry-after"] + [(b"retry-after", retry.encode())]
         await send(message)
@@ -204,9 +204,13 @@ def _retry_after(error: Exception) -> str | None:
 
 
 def _no_credit(status: int, error: Exception) -> bool:
-    """Our budget is spent, or the provider's account is empty: some providers say that with a 400 or a 429."""
-    return (isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded"
-            or out_of_credit(status, str(error)))
+    """Our budget is spent, or the provider's account is empty: some providers say that with a 400 or a 429, and OpenAI
+    only in the code of its answer. litellm writes a fallback's error behind the first one's, which has the status."""
+    if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
+        return True
+    body = getattr(error, "body", None)
+    code = cast("Mapping[str, object]", body).get("code") if isinstance(body, Mapping) else None
+    return out_of_credit(status, f"{code} {split_fallback_noise(str(error))[0]}")
 
 
 class Scan(CustomLogger):
