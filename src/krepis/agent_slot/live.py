@@ -82,6 +82,10 @@ STOP_TIMEOUT_S = 30
 UNIT_STOP_TIMEOUT_S = STOP_TIMEOUT_S + 15
 
 
+def userns_line(deployment: LiveSettings, *, uid: int, gid: int) -> str:
+    return f"UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1"
+
+
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
             tasks_max: int, config: Path, role: Path, deployment: LiveSettings, umount: str,
             image_spec: Path, refs: Path | None = None, targets: list[str] | None = None,
@@ -123,7 +127,7 @@ StartLimitBurst=20
 Image={image}
 Pull=never
 ContainerName={deployment.container_name}
-UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1
+{userns_line(deployment, uid=uid, gid=gid)}
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
@@ -353,6 +357,19 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
+        folder = None if release is None else swap.release_dir(self.root, release)
+        identity = None
+        changed = False
+        if release is not None:
+            try:
+                identity = pwd.getpwnam(self.deployment.account)
+            except KeyError:
+                raise swap.Refused("the agent's account does not exist on this host") from None
+            expected = userns_line(self.deployment, uid=identity.pw_uid, gid=identity.pw_gid)
+            current = next((line for line in unit.splitlines() if line.startswith("UserNS=")), None)
+            if current is not None and current != expected:
+                unit = re.sub(r"^UserNS=.*$", expected, unit, count=1, flags=re.M)
+                changed = True
         # The retained bundle has no jobs; a release's timers are those it staged.
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
@@ -367,6 +384,21 @@ class BoxRuntime:
             atomic_text(Path(self.deployment.bundle_unit), unit)
             Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         else:
+            assert folder is not None and identity is not None
+            if changed:
+                atomic_text(source, unit)
+                secrets_path = folder / "secrets.json"
+                if secrets_path.exists():
+                    secrets = object_file(secrets_path)
+                    secrets["uid"], secrets["gid"] = identity.pw_uid, identity.pw_gid
+                    swap.atomic_json(secrets_path, secrets)
+                image_path = folder / "image.json"
+                if image_path.exists():
+                    spec = object_file(image_path)
+                    account = spec.get("account")
+                    if isinstance(account, dict):
+                        account["uid"], account["gid"] = identity.pw_uid, identity.pw_gid
+                        swap.atomic_json(image_path, spec)
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
         for name, text in timers.items():
@@ -435,8 +467,18 @@ class BoxRuntime:
             return swap.LIVE_IMAGE_RESTORED if restored else None
         # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
         release = cast("str | None", swap.read_pointer(self.root).get("current"))
-        lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
+        installed = Path(self.deployment.quadlet_path)
+        lost = release is not None and not installed.is_file()
         try:
+            if release is not None and not lost:
+                current = next((line for line in installed.read_text().splitlines()
+                                if line.startswith("UserNS=")), None)
+                if current is not None:
+                    try:
+                        identity = pwd.getpwnam(self.deployment.account)
+                    except KeyError:
+                        raise swap.Refused("the agent's account does not exist on this host") from None
+                    lost = current != userns_line(self.deployment, uid=identity.pw_uid, gid=identity.pw_gid)
             if lost:
                 self.activate(release)
             else:
