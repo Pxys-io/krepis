@@ -364,6 +364,8 @@ http {{
     ("/example/beta", "x" * 513, "secret_not_a_token"),
     ("/example/beta", STORE["/example/alpha"], "secret_shared"),
     ("/example/beta", STORE["/example/alpha"] + "\n", "secret_shared"),
+    ("/example/beta", "sk-" + STORE["/example/alpha"], "secret_shared"),
+    ("/example/alpha", "sk-" + STORE["/example/beta"], "secret_shared"),
     ("/example/up", "", "secret_not_a_token"),
     ("/example/up", STORE["/example/alpha"], "secret_shared"),
 ])
@@ -379,7 +381,7 @@ def test_unusable_secret_changes_nothing(edge, store, capfd, parameter, value, c
     assert edge() == 2
     record = refusal(capfd, store)
     assert (record["code"], record["rollback"]) == (code, "served")
-    assert record["consumer"] == ("beta" if parameter == "/example/beta" else "(upstream)")
+    assert record["consumer"] == ("(upstream)" if parameter == "/example/up" else "beta")
     assert edge.settled() == before
     assert edge.calls == []
 

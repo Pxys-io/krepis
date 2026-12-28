@@ -5,6 +5,7 @@ for the site to include in its ``http`` block. It sets three variables:
 
 - ``$router_consumer``: the consumer whose token was presented, else ``""``. A caller presents it in ``Authorization``,
   or in ``x-litellm-api-key`` where ``Authorization`` holds a sign-in of its own, as Claude Code's does on a Claude plan.
+  With both, ``x-litellm-api-key`` alone decides; an empty one is none.
 - ``$router_upstream_authorization``: the header that replaces the consumer's token,
   ``""`` for an unrecognised one.
 - ``$router_generation``: a random id of this rendering, unrelated to any secret.
@@ -216,8 +217,8 @@ def resolve(config: Config) -> dict[str, str]:
                 raise Refused("secret_not_a_token", owner)
             if config.router_keys and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
                 raise Refused("secret_too_short", owner)
-            # A consumer whose own key is the upstream key would have all its rights.
-            if value in owners or config.router_keys and owner == UPSTREAM and value in map(key_of, owners):
+            # Both forms of a token name its consumer, and one whose own key is the upstream key would have all its rights.
+            if not owners.keys().isdisjoint((value, key_of(value))) or value in map(key_of, owners):
                 raise Refused("secret_shared", owner)
             owners[value] = owner
         except Refused as refused:
