@@ -213,27 +213,34 @@ async function patiently(call, signal) {
   }
 }
 
-async function discover(router) {
+async function read(router, path) {
   const headers = { authorization: 'Bearer sk-' + key };
-  async function read(path) {
+  try {
     const response = await patiently(() => fetch(router + path, {
       headers, redirect: 'error', signal: AbortSignal.timeout(5000),
     }));
     // The table of codes is for a model's answers. A router without this list is a wrong address.
     if (!response.ok) throw codes[response.status] ?? (isDown(response.status) ? -32005 : -32000);
-    return (await response.json()).data;
-  }
-  let listed;
-  let info;
-  try {
-    listed = await read('/v1/models');
-    const { mode } = listed?.find((row) => row.id === model) ?? {};
-    if (!Object.hasOwn(plans, mode)) throw -32602;
-    plan = plans[mode];
-    info = await read('/v1/model/info');
+    return { rows: (await response.json()).data, usage: JSON.parse(response.headers.get('krepis-plan-usage')) };
   } catch (error) {
     throw typeof error === 'number' ? error : error instanceof SyntaxError ? -32000 : -32005;
   }
+}
+
+/** Whether new work may start on the plan now. A router without a line for its plans says nothing. */
+async function mayStart(router) {
+  const { usage } = await read(router, '/v1/models');
+  const { open, resets_at: resetsAt } = usage ? usage[plan.mode] ?? {} : { open: true };
+  if (!open) throw { code: open === false ? -32003 : -32005, resetsAt: resetsAt && new Date(resetsAt).toISOString() };
+}
+
+async function discover(router) {
+  const { rows: listed } = await read(router, '/v1/models');
+  const { mode } = listed?.find((row) => row.id === model) ?? {};
+  if (!Object.hasOwn(plans, mode)) throw -32602;
+  plan = plans[mode];
+  plan.mode = mode;
+  const { rows: info } = await read(router, '/v1/model/info');
   const versions = new Set(info?.filter((row) => row.model_name === model)
     .map((row) => row.litellm_params?.model));
   const [entry] = versions;
@@ -482,10 +489,11 @@ async function connect(router, version) {
         params.configOptions = [{ configId: 'mode', value: tools && plan.toolsMode || plan.modes[mode] }];
         const { systemPrompt, maxTurns } = meta ?? {};
         try {
+          await mayStart(router);
           await plan.session(params, { home, version, tools, mode, systemPrompt, maxTurns });
         } catch (error) {
           wantedModes.delete(id);
-          fail(id, typeof error === 'number' ? error : -32000);
+          fail(id, typeof error === 'number' ? error : error.code < 0 ? error.code : -32000, error.resetsAt);
           continue;
         }
       } else if (method === 'session/set_mode') {

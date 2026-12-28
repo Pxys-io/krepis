@@ -78,7 +78,7 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first' } = {}) {
+async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -100,6 +100,7 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
   }));
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    if (usage) response.setHeader('krepis-plan-usage', JSON.stringify(usage));
     if (request.url === '/v1/models') return json({ data: [{ id: model, mode: plan?.mode ?? 'claude-plan' }] });
     if (request.url === '/v1/model/info') {
       return json({ data: [{ model_name: model, litellm_params: { model: plan?.entry ?? 'anthropic/claude-plan/' + runs } }] });
@@ -188,7 +189,7 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
     cwd, _meta: { krepis: { mode, externalTools } },
     mcpServers: externalTools ? [{ name: 'own', command: process.execPath, args: ['-e', OWN_TOOL, join(cwd, 'made.txt')], env: [] }] : [],
   });
-  assert.ok(session.result?.sessionId, JSON.stringify(session));
+  if (session.error) return { session, requests };
   const sessionId = session.result.sessionId;
   const prompt = () => call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Say hello' }] });
   return { child, closed, call, prompt, seen, requests, session, asked, cwd, codexHome };
@@ -378,3 +379,17 @@ test('keeps the sign-in that Codex renews, and says so when it cannot be renewed
   const ended = await fixture(t, { plan: codex, statuses: [401], renewed: 401 });
   assert.equal((await ended.prompt()).error?.code, -32000);
 });
+
+for (const [says, usage, code] of [
+  ['the line is above the use', { 'claude-plan': { open: true } }],
+  ['the line is reached', { 'claude-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003],
+  ['the use is unknown', { 'claude-plan': { open: null } }, -32005],
+  ['it has a line, but not for this plan', { 'chatgpt-plan': { open: true } }, -32005],
+]) {
+  test('starts a session only as the router allows: ' + says, async (t) => {
+    const { session, requests } = await fixture(t, { usage });
+    assert.equal(session.error?.code, code);
+    assert.equal(session.error?.data.resetsAt, code === -32003 ? '2100-01-01T00:00:00.000Z' : undefined);
+    assert.deepEqual(requests, []);
+  });
+}
