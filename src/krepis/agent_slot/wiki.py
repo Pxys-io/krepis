@@ -430,11 +430,6 @@ def _parse_time(value: object) -> datetime | None:
     return at
 
 
-def _age_seconds(value: object, now: datetime) -> float | None:
-    at = _parse_time(value)
-    return None if at is None else (now - at).total_seconds()
-
-
 def _publish_snapshot_ok(*, s3: slot.ObjectStore, settings: Settings, deployment: LiveSettings, agent: str,
                          commit: str, pages: int, generated_at: datetime, build: BuildEnvelope) -> None:
     from .publish_agens_health import publish_envelope
