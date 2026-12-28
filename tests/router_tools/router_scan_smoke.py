@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -33,7 +34,7 @@ CLAUDE_CODE = {"Authorization": f"Bearer {PLAN}", "x-litellm-api-key": "sk-smoke
                "User-Agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "oauth-2025-04-20,smoke"}
 START = ("import os, sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
          " codex.CHATGPT_API_BASE = os.environ['ANTHROPIC_API_BASE'] = sys.argv.pop(1);"
-         " import krepis.router_host.request_scan as scan; scan.CALLERS = scan.CALLERS and {None}; from litellm.proxy.proxy_cli import run_server; run_server()")
+         " import krepis.router_host.request_scan as scan; scan.CALLERS = {None} if 'smoke' in scan.CALLERS else scan.CALLERS; from litellm.proxy.proxy_cli import run_server; run_server()")
 ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "created_at": 1, "status": "completed",
           "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
           "output": [], "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}], "tools": [],
@@ -69,6 +70,7 @@ FORMS = [(b"multipart/form-data; boundary=b", b"a"), (b"multipart/form-data; bou
          (b"application/json; a=multipart/form-data; boundary=b", b"a")]
 received = []
 arrived = []
+failing = None  # the model that the provider has trouble with
 provider_status = 200
 
 
@@ -76,6 +78,8 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         arrived.append({name.lower(): value for name, value in self.headers.items()})
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
+        if failing and json.loads(received[-1])["model"] == failing:
+            return self.send_error(500)
         empty = json.loads(received[-1]).get("model") == "empty" if provider_status != 200 else False
         if provider_status != 200:
             code = "insufficient_quota" if empty else "fixture"  # OpenAI's message does not hold the code
@@ -145,10 +149,12 @@ provider = f"http://127.0.0.1:{server.server_port}"
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     os.environ["RUNTIME_DIRECTORY"] = folder
-    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "models": [
+    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three", "own-plan"], "keywords": {
+        "two": {"offers": "a/two", "versions": [{"model": "two", "offered_as": "a/two", "since": date(2026, 1, 1)}]}}, "models": [
         *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
+        {"id": "own-plan", "provider": "openai", "model": "own", "status": "active", "route": "egress_proxy", "api_base": provider},
         *({"id": name, "provider": "openai", "model": model, "status": "active", "route": "egress_proxy", "api_base": provider,
            "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0} for name, model in (("one", "m"), ("four", "empty")))]}))
     for name in ("rpm.json", "settings.json"):
@@ -244,6 +250,36 @@ with tempfile.TemporaryDirectory() as folder:
     for name, value in ("Authorization", "Bearer sk-ant-api03-x"), ("User-Agent", "python-httpx"), ("x-api-key", "sk-ant-api03-x"):
         status = requests.post(route, json=MESSAGES, headers={**CLAUDE_CODE, name: value}, timeout=60).status_code
         check(status == 403 and len(received) == 1, f"the Claude plan with another {name}: {status}")
+    listed = {row["id"]: row.get("mode") for row in requests.get(f"{address}/v1/models", headers=MASTER, timeout=60).json()["data"]}
+    check([name for name, mode in listed.items() if mode == "claude-plan"] == ["two-plan"] and "two" in listed, f"the plan's model is in the list: {listed}")
+    [(version, deployment)] = [(row["litellm_params"]["model"], row["model_info"]["id"]) for row in requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
+                 if row["model_name"] == "two-plan"]
+    check(version == "anthropic/claude-plan/two", f"it names its version: {version}")
+    received.clear()
+    arrived.clear()
+    failing = "own"
+    for body, refused in (({"model": "two-plan"}, 400), ({"model": deployment}, None), ({"model": version}, None),
+                          ({"model": "own-plan", "fallbacks": ["two-plan"]}, None)):
+        for path in "/v1/chat/completions", "/v1/messages":
+            answer = requests.post(address + path, json={**ask, **body}, headers=MASTER, timeout=60)
+            check(answer.status_code == refused if refused else not answer.ok, f"{path} with {body}: {answer.status_code}")
+    check({json.loads(body)["model"] for body in received} == {"own"}, "no program but Claude Code gets an answer from the plan")
+    answer = requests.post(f"{address}/v1/chat/completions", json={**ask, "model": "own-plan", "fallbacks": ["three"]}, headers=MASTER, timeout=60)
+    failing = None
+    check(answer.ok, f"though a fallback to another model does: {answer.status_code}")
+    answer = requests.post(f"{address}/v1/chat/completions", json={**ask, "model": "own-plan"}, headers=MASTER, timeout=60)
+    check(answer.ok, f"a model that only sounds like the plan is served: {answer.status_code}")
+    router.terminate()
+    router.wait()
+    router, address = start(root, {}, claude_plan_callers=["another"])  # our key works, but isn't the one that is named
+    received.clear()
+    for path in "/v1/models", "/v1/model/info":
+        names = {row.get("id") or row["model_name"] for row in requests.get(address + path, headers=MASTER, timeout=60).json()["data"]}
+        check({"two", "own-plan"} <= names and "two-plan" not in names, f"{path} hides the plan from another caller: {names}")
+    status = requests.get(f"{address}/v1/models/two-plan", headers=MASTER, timeout=60).status_code
+    check(status == 404, f"nor can that caller ask for it by name: {status}")
+    status = requests.post(f"{address}/anthropic/v1/messages", json=MESSAGES, headers=CLAUDE_CODE, timeout=60).status_code
+    check(status == 403 and not received, f"nor use it: {status}")
     router.terminate()
     router.wait()
     check(SECRET not in (root / "log").read_text(), "the secret is not in the router's log")

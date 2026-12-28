@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
+from types import SimpleNamespace
 import json
 import subprocess
 from contextlib import contextmanager
@@ -296,6 +298,25 @@ def test_the_live_containers_output_reaches_the_units_journal_whatever_the_hosts
                         image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
                         role=tmp_path / "role")
     assert "\nLogDriver=passthrough\n" in unit
+
+
+def test_a_promotion_never_records_the_old_unit_as_failed_on_a_stop_timeout(tmp_path, settings, deployment):
+    """systemd's stop bound fell under podman's own grace, so each swap logged the old unit as timed out (12-27)."""
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
+                        role=tmp_path / "role")
+    container = int(re.search(r"^StopTimeout=(\d+)$", unit, re.M).group(1))
+    service = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
+    assert container >= 30 and service > container
+    # The host's own stop call waits longer than the unit may take, so a normal slow stop is never cut off.
+    waited: list[float] = []
+
+    def run(argv, *, timeout):
+        waited.append(timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    live.BoxRuntime._stop(SimpleNamespace(run=run, deployment=SimpleNamespace(unit="example.service")))
+    assert waited and waited[0] > service
 
 
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
@@ -1842,6 +1863,29 @@ class _Puts:
 def _envelope(*, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
               findings: list[dict[str, str]], now: datetime, grace_minutes: int | None = None) -> dict[str, object]:
     return {"check_id": check_id, "status": status, "summary": summary, "findings": findings, "cadence_minutes": cadence_minutes}
+
+
+def test_an_unnamed_agens_failure_publishes_its_system_code_and_error_class(settings: Settings) -> None:
+    """Gen's first wiki consolidation on a new server (2026-12-28) failed as unexpected_error and its record said
+    nothing more: the EACCES or ENOENT that Agens logged beside it stayed in the server's journal."""
+    store = _Puts()
+    line: dict[str, object] = {"outcome": "error", "reason": "wiki_consolidate_failed", "exit_code": 1,
+                               "agens": {"event": "command_failed", "error": "unexpected_error", "name": "Error",
+                                         "code": "ENOENT", "msg": "free text"}}
+    now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]",
+                                                     store.bodies["checks/agent-wiki-gen/latest.json"]["findings"])}
+    assert (findings["agens_code"], findings["agens_name"]) == ("ENOENT", "Error")
+    # Only the fixed shape is kept: a path or a sentence in either field never reaches the record.
+    store = _Puts()
+    line["agens"] = {"event": "command_failed", "error": "unexpected_error", "code": "/var/lib/x: no such file",
+                     "name": "has spaces"}
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    keys = [f["key"] for f in cast("list[dict[str, str]]", store.bodies["checks/agent-wiki-gen/latest.json"]["findings"])]
+    assert "agens_code" not in keys and "agens_name" not in keys
 
 
 def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Settings) -> None:

@@ -118,9 +118,9 @@ DDL = (
     elapsed_ms integer NOT NULL,
     detail text NOT NULL DEFAULT '',
     written_at timestamptz NOT NULL DEFAULT now(),
+    usage_unknown boolean,
     PRIMARY KEY (run_id, model)
 )""",
-    "ALTER TABLE praxis.router_model_probe ADD COLUMN IF NOT EXISTS usage_unknown boolean",
     "CREATE INDEX IF NOT EXISTS router_model_probe_model_ran_at ON praxis.router_model_probe (model, ran_at)",
 )
 NATIVE_REFUSALS = frozenset({"no_qualified_route", "capacity_unavailable", "native_socket_unavailable",
