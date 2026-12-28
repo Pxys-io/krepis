@@ -4,13 +4,11 @@ An API lead (a track whose `runner` is `api` in the agent's Agens config) works 
 inside the live container's sandbox, which holds no GitHub write credential. Its start leaves `start-<fire>.json`
 in the agent's state folder under RUNS; after each successful `lead check`, `dispatch` claims every start file once
 (an atomic rename) and starts `agent-lead-<agent>@run-<fire>`. That unit (`finish`) proves the live container
-isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and `<fire>.bundle`.
-It checks them against the agent's own listed tracks, so a run can name no other repository and no branch but
-`deepseek/lead-<track number>/<item>`, then has the operator's bot push the bundle and open the pull request.
-The bot's alias answers only push and open for lead branches, so nothing here can merge."""
+isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
+changes. It checks the plan against the agent's own listed tracks, so a run can name no other repository and no
+unknown action, then records each action or sends it through the operator's bot as one request, in order."""
 from __future__ import annotations
 
-import base64
 import contextlib
 import json
 import os
@@ -35,8 +33,8 @@ RUNS = "lead-runs"
 WORK = "lead-work"
 #: A fire id, as Agens writes it.
 FIRE = re.compile(r"[0-9a-f]{16}")
-#: The largest bundle the bot accepts.
-MAX_BUNDLE = 4 << 20
+#: The most issue actions one lead run may plan.
+MAX_ACTIONS = 20
 MAX_RESULT = 128 << 10
 #: Agens ends a run by `leads.run.timeout_s`, at most an hour; this is the backstop past it.
 RUN_LIMIT_S = 3600 + 5 * 60
@@ -50,8 +48,8 @@ SETUP_S = 60 + network.PROBE_BUDGET_S - network.EXEC_TIMEOUT_S + 2 * EXEC_TIMEOU
 #: One bot call: the bot client's answer timeout, plus its two STS calls, each under boto's default 60 s
 #: connect and read timeouts and its legacy retry mode's five attempts.
 BOT_CALL_S = 330 + 2 * 5 * (60 + 60)
-#: The longest a run unit can take, so its unit timeout never stops it between a push and its pull request.
-UNIT_LIMIT_S = SETUP_S + RUN_LIMIT_S + 2 * BOT_CALL_S
+#: The longest a run unit can take, so its unit timeout never stops it between two action calls.
+UNIT_LIMIT_S = SETUP_S + RUN_LIMIT_S + MAX_ACTIONS * BOT_CALL_S
 #: Run by `node` in the live container: the AWS variables and files it can see. Each must be absent.
 AWS_PROBE = (
     "const fs=require('fs'),os=require('os');"
@@ -61,6 +59,11 @@ AWS_PROBE = (
 )
 
 Ask = Callable[[dict[str, object]], dict[str, object]]
+#: The issue actions the bot accepts in a lead's plan.
+ACTIONS = frozenset({
+    "comment", "add_comment", "issue_comment", "label", "add_label", "add_labels", "set_labels", "issue_labels",
+    "unlabel", "remove_label", "remove_labels", "close", "issue_close", "reopen", "issue_reopen",
+})
 
 
 class Refused(Exception):
@@ -158,9 +161,10 @@ def _stamp(seconds: float) -> str:
 
 def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
     """One row per lead run, from the run folder's own files, in the shape of the issue ledger's rows: waiting (a start
-    file not yet claimed), working (claimed, no outcome), review (a pull request opened) or stopped (a host step
-    refused, or a claim older than the run unit's limit, which systemd stops). The run picks its item only at its end,
-    so `item` is null until then. Ended runs stay LEDGER_KEEP_S. Raises Refused when the folder cannot be read."""
+    file not yet claimed), working (claimed, no outcome), review (the run ended well: a pull request opened, or its
+    plan recorded or applied) or stopped (a host step refused, or a claim older than the run unit's limit, which
+    systemd stops). The run picks its item only at its end, so `item` is null until then. Ended runs stay
+    LEDGER_KEEP_S. Raises Refused when the folder cannot be read."""
     fd = opened(folder)
     if fd is None:
         return []
@@ -203,11 +207,11 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 continue
             body = outcome[1]
             item, url = body.get("item"), body.get("url")
-            opened_pull = body.get("outcome") == "opened"
+            ended_well = body.get("outcome") in ("opened", "planned", "applied")
             reason = body.get("reason")
-            row.update(step="review" if opened_pull else "stopped", since=_stamp(ended), ended=_stamp(ended),
-                       pull=url if opened_pull and isinstance(url, str) else None,
-                       reason=None if opened_pull else (reason if isinstance(reason, str) else "outcome_unknown"))
+            row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
+                       pull=url if ended_well and isinstance(url, str) else None,
+                       reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
             if type(item) is int and isinstance(row["track"], str):
                 row["item"] = f"{str(row['track']).partition('#')[0]}#{item}"
         elif claim is not None:
@@ -278,76 +282,73 @@ def isolated(command: Runner, *, podman: str, container: str, config: str) -> di
 
 
 def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks: list[dict[str, object]],
-            owner: str) -> tuple[str, str, int]:
-    """The repository name, branch and item a result may push, checked against the agent's listed API tracks."""
+            owner: str) -> tuple[str, int, list[dict[str, object]]]:
+    """The repository name, item and normalized issue actions a result may record or send, checked against the
+    agent's listed API tracks."""
     track = result.get("track")
     item = result.get("item")
+    plan = result.get("plan")
     if result.get("fire") != fire or track != claimed_track or type(item) is not int or item < 1 \
-            or not isinstance(result.get("title"), str) or not isinstance(result.get("body"), str):
+            or not isinstance(plan, list) or len(plan) > MAX_ACTIONS:
         raise Refused("lead_result_refused")
     listed = next((t for t in tracks if t.get("runner") == "api" and f"{t.get('repo')}#{t.get('number')}" == track),
                   None)
     if listed is None:
         raise Refused("track_not_listed")
-    full, number = str(listed["repo"]), cast(int, listed["number"])
+    full = str(listed["repo"])
     repo_owner, _, repo = full.partition("/")
     if repo_owner != owner or not repo:
         raise Refused("lead_repo_refused")
-    branch = f"deepseek/lead-{number}/{item}"
-    if result.get("branch") != branch:
-        raise Refused("lead_branch_refused")
-    return repo, branch, item
-
-
-def bundle_refs(data: bytes) -> list[str]:
-    """The refs in a bundle's header (git's bundle format v2 or v3), read from the exact bytes that are pushed, so
-    nothing can change the file between the check and the push. A header git would not read carries no refs."""
-    end = data.find(b"\n\n")
-    lines = data[:end].split(b"\n") if end > 0 else []
-    if not lines or lines[0] not in (b"# v2 git bundle", b"# v3 git bundle"):
-        raise Refused("lead_bundle_refused")
-    refs: list[str] = []
-    for line in lines[1:]:
-        if line.startswith(b"@") and lines[0] == b"# v3 git bundle" and not refs:
-            continue  # a v3 capability
-        if line.startswith(b"-"):
-            continue  # a prerequisite commit, which the receiving repository already has
-        oid, _, ref = line.partition(b" ")
-        if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid) is None or not ref:
-            raise Refused("lead_bundle_refused")
-        refs.append(ref.decode("utf-8", "replace"))
-    return refs
+    actions: list[dict[str, object]] = []
+    for raw in cast(list[object], plan):
+        if not isinstance(raw, dict):
+            raise Refused("lead_result_refused")
+        action = cast(dict[str, object], raw)
+        name = action.get("action")
+        if not isinstance(name, str) or name not in ACTIONS:
+            raise Refused("lead_result_refused")
+        named = action.get("repo")
+        if not isinstance(named, str):
+            raise Refused("lead_result_refused")
+        if named not in (full, repo):
+            raise Refused("lead_repo_refused")
+        actions.append({**action, "repo": repo})
+    return repo, item, actions
 
 
 def finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
            config_target: str, config_source: Path, folder: Path, runs_target: str, bot: LeadBot | None,
-           ask: Ask) -> dict[str, object]:
-    """One API lead run, from its claimed start to its opened pull request: the outcome's fields. Raises Refused.
-    `folder` is the run folder on the host and `runs_target` the same folder in the container."""
+           ask: Ask, apply: str = "record") -> dict[str, object]:
+    """One API lead run, from its claimed start to its recorded or applied plan of issue changes: the outcome's
+    fields. Raises Refused. `folder` is the run folder on the host and `runs_target` the same folder in the
+    container; `apply` is `record` or `apply`."""
     if bot is None:
         raise Refused("lead_bot_not_configured")
     fd = opened(folder)
     if fd is None:
         raise Refused("run_not_started")
     try:
+        if apply not in ("record", "apply"):
+            raise Refused("lead_apply_refused")
         try:
             done = _finish(agent=agent, fire=fire, command=command, podman=podman, container=container,
                            entrypoint=entrypoint, config_target=config_target, config_source=config_source, folder=fd,
-                           runs_target=runs_target, bot=bot, ask=ask)
+                           runs_target=runs_target, bot=bot, ask=ask, apply=apply)
         except Refused as refused:
             _outcome(fd, fire, {"outcome": "failed", "reason": refused.code})
             raise
-        _outcome(fd, fire, {"outcome": "opened", "pull": done.get("pull"), "url": done.get("url"),
-                            "item": done.get("item"), "track": done.get("track")})
+        _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
+                            "actions": done.get("actions"), "item": done.get("item"),
+                            "track": done.get("track")})
         return done
     finally:
         os.close(fd)
 
 
 def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
-    """Hands the run's end back to Agens: `outcome-<fire>.json`, which its `lead check` reads to settle the fire (a
-    pull request opened, or the host step that refused) and `agens act` posts on the track's card. Written whole
-    through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
+    """Hands the run's end back to Agens: `outcome-<fire>.json`, which its `lead check` reads to settle the fire (its
+    actions recorded or applied, or the host step that refused) and `agens act` posts on the track's card. Written
+    whole through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
     if FIRE.fullmatch(fire) is None:
         return
     temporary = f".outcome-{fire}.tmp"
@@ -361,7 +362,7 @@ def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
 
 def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
             config_target: str, config_source: Path, folder: int, runs_target: str, bot: LeadBot,
-            ask: Ask) -> dict[str, object]:
+            ask: Ask, apply: str) -> dict[str, object]:
     try:
         claimed = _object(folder, f"claimed-{fire}.json", "run_not_started")
         agens = cast(dict[str, object], json.loads(config_source.read_text(encoding="utf-8")))
@@ -380,34 +381,43 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     except subprocess.TimeoutExpired:
         raise Refused("lead_timeout", **proof) from None
     if ran.returncode != 0:
-        # Agens's last line carries its fixed code (lead_bundle_failed for a run that stopped without a change).
+        # Agens's last line carries its fixed code (a run that stopped without a change is still a failed run).
         raise Refused("lead_failed", exit_code=ran.returncode, agens=agens_line(ran.stdout),
                       agens_warnings=agens_warnings(ran.stdout), **proof)
     result = _object(folder, f"{fire}.json", "lead_result_refused")
-    repo, branch, item = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
-    data = _read(folder, f"{fire}.bundle", MAX_BUNDLE)
-    if bundle_refs(data) != [f"refs/heads/{branch}"]:
-        raise Refused("lead_bundle_refused")
-    _asked(ask, "push", {"repo": repo, "head": branch, "bundle": base64.b64encode(data).decode()}, proof)
-    body = f"{result['body']}\n\nCloses #{item}\n\nTrack lead run `{fire}` on {track}."
-    pull = _asked(ask, "open", {"repo": repo, "head": branch, "title": str(result["title"]), "body": body}, proof)
-    for name in (f"{fire}.bundle", f"{fire}.json"):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=folder)
+    repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
+    records: list[dict[str, object]] = []
+    applied = refused = 0
+    run_id = result.get("run_id") if isinstance(result.get("run_id"), str) else None
+    if apply == "record":
+        records = [{**action, "outcome": "planned"} for action in actions]
+    else:
+        for action in actions:
+            name = str(action["action"])
+            answer = _asked(ask, name, action, proof)
+            if answer.get("outcome") == "ok":
+                applied += 1
+                records.append({**action, "outcome": "applied"})
+            else:
+                refused += 1
+                record = {**action, "outcome": "refused"}
+                if isinstance(answer.get("reason"), str):
+                    record["reason"] = answer["reason"]
+                records.append(record)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(f"{fire}.json", dir_fd=folder)
     os.rename(f"claimed-{fire}.json", f"done-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
-    return {"track": track, "repo": repo, "branch": branch, "item": item, "pull": pull.get("pull"),
-            "url": pull.get("url"), **proof}
+    return {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
+            "planned": len(actions), "applied": applied, "refused": refused,
+            "run_id": run_id or fire, **proof}
 
 
 def _asked(ask: Ask, action: str, request: dict[str, object], proof: dict[str, object]) -> dict[str, object]:
-    """One bot call; a transport failure or a refusal is a fixed reason, never an uncaught exception."""
+    """One bot call; a transport failure is a fixed reason, never an uncaught exception."""
     try:
-        answer = ask({"action": action, **request})
+        return ask({"action": action, **request})
     except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
         raise Refused(f"bot_{action}_unanswered", error=type(error).__name__, **proof) from None
-    if answer.get("outcome") != "ok":
-        raise Refused(f"bot_{action}_failed", bot=answer.get("reason"), **proof)
-    return answer
 
 
 def bot_ask(bot: LeadBot, region: str, agent: str) -> Ask:

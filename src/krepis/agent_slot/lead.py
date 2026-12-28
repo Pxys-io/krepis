@@ -156,7 +156,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 container=deployment.container_name, entrypoint=command_line,
                 config_target=deployment.config_target, config_source=Path(sources[deployment.config_target]),
                 folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
-                ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot))
+                ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot),
+                apply=leads.apply)
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)
         return _published(s3, settings, build, agent, op, cadence(op, leads.check_minutes), now, event, failed, done)
