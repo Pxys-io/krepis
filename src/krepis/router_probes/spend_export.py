@@ -28,7 +28,10 @@ listed in ``low_traffic``, neither owed nor healthy. A call with a plan's sign-i
 such as Codex and Claude Code make, asks for no model of ours and has no bill: it is only counted, in
 ``chatgpt_calls`` or ``claude_plan_calls``. One that used tokens but has no model is a finding, and so is one
 that was billed all the same, as extra usage past the plan. A model
-is a finding when calls were priced $0 against a non-zero card. A day with at least
+is a finding when calls were priced $0 against a non-zero card. A consumer and model
+whose registry row declares ``prompt_caching`` is a finding when enough answered calls
+with input at least its ``cache_min_tokens`` got nothing from the cache, and the day's
+``cached_share`` records their share of the input tokens. A day with at least
 :data:`TRAFFIC_MIN_CALLS` calls that recorded a scan time owes ``scans:<day>``,
 a finding when more than one in 100 scans failed, and its ``scans`` record keeps
 their count, failures and p99 and maximum seconds.
@@ -84,20 +87,23 @@ logger = logging.getLogger("krepis.router_probes.spend_export")
 
 CHECK_ID = "router-spend-export"
 LABEL = "Router spend export"
+#: 8: ``cached_share`` records each consumer and model's cached share of its input tokens.
 #: 7: ``scan_seconds`` and ``scan_failed`` record the secret scan's time and whether it failed.
 #: 6: ``consumer_records``, the settings of each key, are gone: nothing read them.
 #: 5: nothing a caller can write. ``end_user`` and ``run_id`` are gone (``trace_id`` joins a call
 #: to its run), ``request_id`` is ``request_id_sha256``, ``callsite_id``, ``trace_id`` and ``span_id``
 #: are null unless well-formed, and a failed call names only a group, model or provider we know and
 #: has no ``call_type`` or ``cache_hit``.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 #: Of the findings, these kinds are alerted, though the check stays ``attention``.
 NOTICE = Notice(impact="callers in a traffic item got errors or another model than they asked for; "
                        "requests refused because the secret scan did not finish are not served; "
-                       "the spend of a zero_priced item is missing from every total",
+                       "the spend of a zero_priced item is missing from every total; "
+                       "an uncached item repeats its prompt with nothing from the cache",
                 auto_fix="the router falls back within each group; a missing price has none; "
-                         "a scan that ran out of time has none",
-                action="repair that group's first model, its price in the registry, or the secret scan's time limit")
+                         "a scan that ran out of time has none; prompt caching has no fallback",
+                action="repair that group's first model, its price in the registry, the secret scan's time limit, "
+                       "or the model's prompt caching")
 #: Column of the table -> field of the export.
 SPEND_FIELDS = {
     "request_id": "request_id_sha256", "call_type": "call_type", "spend_usd": "spend_usd",
@@ -209,10 +215,12 @@ class Call(BaseModel):
 
 
 class Card(NamedTuple):
-    """One LiteLLM string and its price; ``None`` when no row prices it or two rows disagree."""
+    """One LiteLLM string, its price and its prompt-caching minimum; ``None`` when no row prices it or two rows disagree."""
 
     model: str
     usd_per_1m: tuple[float, float] | None
+    prompt_caching: bool = False
+    cache_min_tokens: int = 0
 
 
 class ServedModels:
@@ -221,12 +229,25 @@ class ServedModels:
 
     def __init__(self, registry: Registry) -> None:
         prices: dict[str, set[tuple[float, float] | None]] = {}
+        caching: dict[str, list[tuple[bool, int]]] = {}
         for row in registry.models.values():
             if entry_transport(row) == "api":
+                model = litellm_model(row).lower()
                 price = row.get("cost_per_1m_input"), row.get("cost_per_1m_output")
-                prices.setdefault(litellm_model(row).lower(), set()).add(
+                prices.setdefault(model, set()).add(
                     None if None in price else cast("tuple[float, float]", price))
-        self._cards = {m: Card(m, next(iter(p)) if len(p) == 1 else None) for m, p in prices.items()}
+                caps = row.get("capabilities")
+                caps = caps if isinstance(caps, Mapping) else {}
+                minimum = caps.get("cache_min_tokens")
+                minimum = minimum if isinstance(minimum, int) and not isinstance(minimum, bool) and minimum > 0 else 0
+                caching.setdefault(model, []).append((caps.get("prompt_caching") is True, minimum))
+        self._cards = {}
+        for model, price in prices.items():
+            cap_rows = caching.get(model, [])
+            prompt_caching = bool(cap_rows) and all(flag for flag, _ in cap_rows)
+            minimum = max((value for flag, value in cap_rows if flag), default=0)
+            self._cards[model] = Card(model, next(iter(price)) if len(price) == 1 else None,
+                                      prompt_caching, minimum)
         self.providers = {model.partition("/")[0] for model in prices}
         self._bare: dict[str, list[Card]] = {}
         for model, card in self._cards.items():
@@ -268,9 +289,10 @@ def ungraded(call: Call, models: ServedModels) -> str | None:
 class Day:
     """One closed day's calls, counted as they are read."""
 
-    def __init__(self, day: date, probe_consumer: Optional[str] = None) -> None:
+    def __init__(self, day: date, probe_consumer: Optional[str] = None, uncached_calls: int = 20) -> None:
         self.day = day
         self.probe_consumer = probe_consumer
+        self.uncached_calls = uncached_calls
         self.read = self.graded = self.rejected = self.nameless = self.probe_calls = 0
         self.plans: Counter[str] = Counter()
         self.extra_usage: list[float] = []
@@ -282,6 +304,8 @@ class Day:
         self.probe_groups: set[str] = set()
         self.chaos: set[str] = set()
         self.zero: dict[str, Counter[str]] = {}
+        #: Consumer -> model -> calls, input tokens, reported cached tokens and calls that reported none.
+        self.cache: dict[str, dict[str, Counter[str]]] = {}
         self.scan_times: list[float] = []
         self.scan_failed = 0
 
@@ -296,6 +320,7 @@ class Day:
                 self.extra_usage.append(spend)
             self.nameless += r["status"] == "success" and r["model_served"] in {NO_MODEL, "", None} and bool(r["tokens_total"])
             return
+        self._cache(r, models)
         self.read += 1
         route = routes.get(str(r["model_group_requested"]))
         if route:
@@ -333,6 +358,31 @@ class Day:
         self.graded += self.removed
         if left := self.unrouted.total() - self.removed:
             self.reasons["requested a name the proxy config does not have"] += left
+
+    def _cache(self, r: Mapping[str, object], models: ServedModels) -> None:
+        """Count an answered call whose model declares prompt caching, if its input clears the row's minimum."""
+        consumer = r.get("consumer")
+        if not isinstance(consumer, str) or not consumer:
+            return
+        if self.probe_consumer is not None and consumer == self.probe_consumer:
+            return
+        if r.get("status") != "success":
+            return
+        card = models.match(str(r.get("model_served") or ""))
+        if card is None or not card.prompt_caching:
+            return
+        input_tokens = r.get("tokens_prompt")
+        if (not isinstance(input_tokens, int) or isinstance(input_tokens, bool)
+                or input_tokens < card.cache_min_tokens):
+            return
+        seen = self.cache.setdefault(consumer, {}).setdefault(card.model, Counter())
+        seen["calls"] += 1
+        seen["input"] += input_tokens
+        cached = r.get("tokens_cached")
+        if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+            seen["cached"] += cached
+        else:
+            seen["unreported"] += 1
 
     def _traffic(self, route: Route, r: Mapping[str, object]) -> None:
         """What its caller got, whether or not the call can be priced: a share of the priced ones alone is not true."""
@@ -398,12 +448,26 @@ def grade_day(account: Account, d: Day) -> Record:
         account.owe(f"zero_priced:{model}:{day}")
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
+    cached_share: dict[str, dict[str, float | None]] = {}
+    for consumer, by_model in sorted(d.cache.items()):
+        cached_share[consumer] = {}
+        for model, seen in sorted(by_model.items()):
+            unknown = seen["unreported"] > 0
+            share = None if unknown else (
+                min(1.0, seen["cached"] / seen["input"]) if seen["input"] else 0.0)
+            cached_share[consumer][model] = share
+            if not unknown and seen["calls"] >= d.uncached_calls and seen["cached"] == 0:
+                item = f"uncached:{consumer}:{model}:{day}"
+                account.owe(item)
+                account.find(item, f"{seen['calls']:,} calls, {seen['input']:,} input tokens, none from the cache",
+                             condition=f"uncached:{consumer}:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
             "calls_of_removed_names": d.removed, "rejected_requests": d.rejected, "chatgpt_calls": d.plans[CHATGPT],
             "claude_plan_calls": d.plans[CLAUDE_PLAN], "plan_calls_billed": len(d.extra_usage),
             "probe_calls": d.probe_calls, "scans": scans,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
-            "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
+            "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())},
+            "cached_share": cached_share}
 
 
 class Covered(State):
@@ -433,8 +497,8 @@ class Grades:
     """The closed days a run owes, counted as their calls are read."""
 
     def __init__(self, days: Sequence[date], registry: Registry, routes: Mapping[str, Route], models: ServedModels,
-                 probe_consumer: Optional[str] = None) -> None:
-        self.days = {day: Day(day, probe_consumer) for day in days}
+                 probe_consumer: Optional[str] = None, uncached_calls: int = 20) -> None:
+        self.days = {day: Day(day, probe_consumer, uncached_calls) for day in days}
         self.registry, self.routes, self.models = registry, routes, models
         #: The last day each name without a route was served, over the whole table.
         self.last_served: dict[str, date] = {}
@@ -481,7 +545,8 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
         body = _io.BytesIO()
         with closing(cast(Connection, io.connect())) as conn, gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
             until = copied_until(conn, settings.router_calls_table)
-            grades = Grades([day for day in days if day < until.date()], registry, routes, models, settings.probe_consumer)
+            grades = Grades([day for day in days if day < until.date()], registry, routes, models,
+                            settings.probe_consumer, settings.uncached_calls)
             head = {"schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
                     "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"}}
             opening = _dumps(head)[:-1] + ',"spend_records":['
