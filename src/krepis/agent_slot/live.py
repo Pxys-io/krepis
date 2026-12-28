@@ -397,10 +397,11 @@ class BoxRuntime:
                 repair_secrets = True
             spec = _existing_object(folder / "image.json")
             account = spec.get("account") if spec is not None else None
-            if isinstance(account, dict) and (account.get("uid") != identity.pw_uid
-                                              or account.get("gid") != identity.pw_gid):
-                account["uid"], account["gid"] = identity.pw_uid, identity.pw_gid
-                repair_image = True
+            if isinstance(account, dict):
+                account_row = cast(dict[str, object], account)
+                if account_row.get("uid") != identity.pw_uid or account_row.get("gid") != identity.pw_gid:
+                    account_row["uid"], account_row["gid"] = identity.pw_uid, identity.pw_gid
+                    repair_image = True
         # The retained bundle has no jobs; a release's timers are those it staged.
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
