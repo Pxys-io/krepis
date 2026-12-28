@@ -35,6 +35,7 @@ const kinds = {
 };
 const pending = new Map();
 const wantedModes = new Map();
+const productTools = new Set(); // The sessions that have only the product's own tools.
 const reportedModes = new Map(); // By session: the mode that the adapter named last.
 
 /** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
@@ -298,7 +299,7 @@ async function connect(router, version) {
           return;
         }
         if (message.result) {
-          const { wanted, sessionId } = wantedModes.get(message.id) ?? {};
+          const { wanted, sessionId, tools } = wantedModes.get(message.id) ?? {};
           wantedModes.delete(message.id);
           if (wanted && (message.result.modes?.currentModeId ?? reportedModes.get(sessionId)) !== modes[wanted]) {
             // The adapter goes on in another mode when it can't set this one: one that writes, or one that asks for
@@ -307,6 +308,7 @@ async function connect(router, version) {
             fail(message.id, -32000);
             return;
           }
+          if (tools) productTools.add(message.result.sessionId);
           publicModes(message.result);
           if (method === 'session/prompt') {
             message.result._meta = { workedBy };
@@ -345,7 +347,7 @@ async function connect(router, version) {
         }
         const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
         const mode = meta?.mode ?? 'write';
-        if (!tools || mode === 'review') wantedModes.set(id, { wanted: mode });
+        wantedModes.set(id, { wanted: !tools || mode === 'review' ? mode : undefined, tools });
         params.configOptions = [{ configId: 'mode', value: modes[mode] }];
         params._meta = {
           claudeCode: {
@@ -358,12 +360,14 @@ async function connect(router, version) {
               ...(meta?.systemPrompt ? { systemPrompt: tools ? meta.systemPrompt : meta.systemPrompt + '\n\n' + INSTRUCTIONS }
                 : tools ? {} : { systemPrompt: { type: 'preset', preset: 'claude_code', append: INSTRUCTIONS } }),
               ...(Number.isInteger(meta?.maxTurns) ? { maxTurns: meta.maxTurns } : {}),
-              ...(tools ? { tools: [], allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
+              ...(tools ? { tools: [] } : {}),
+              // Allowed for as long as the session lasts, so a review asks for these too, and can't follow in this session.
+              ...(tools && mode === 'write' ? { allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
             },
           },
         };
       } else if (method === 'session/set_mode') {
-        if (!Object.hasOwn(modes, message.params?.modeId)) {
+        if (!Object.hasOwn(modes, message.params?.modeId) || productTools.has(message.params.sessionId)) {
           fail(id, -32602);
           continue;
         }
