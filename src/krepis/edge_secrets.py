@@ -71,8 +71,10 @@ names, never exception, library or command output. ``also_refused`` lists the fu
 unusable secrets, so one run names all of them, or all up to one that cannot be read.
 
 ``router_keys`` gives each consumer its own litellm key (``krepis.edge_keys``), limited by
-its ``key``. Each run makes, corrects and tries every key before it renders the file, so an
-edge never sends a key that litellm refuses. With ``upstream: consumer`` that key replaces
+its ``key``. A consumer's parameter that is missing is created with 32 random bytes first,
+without replacing an existing one, and logged as ``consumer_key_created``. Each run makes,
+corrects and tries every key before it renders the file, so an edge never sends a key that
+litellm refuses. With ``upstream: consumer`` that key replaces
 the consumer's token, and with ``master`` the file is the same as without this section. Only
 once nginx serves the current tokens is a key blocked that was made here for another one. It
 is not deleted, so its spend keeps an owner. If litellm does not answer, the run is refused
@@ -102,7 +104,7 @@ from pydantic import AfterValidator, Field, StringConstraints, field_validator, 
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
-from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, key_id, key_of, port_named
+from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, create_parameter, key_id, key_of, port_named
 from krepis.host_cli import section
 from krepis.router_host.settings import Filled
 from krepis.safe_arguments import ArgumentParser
@@ -204,7 +206,20 @@ def _guard(code: str, action: Callable[[], T], consumer: str | None = None) -> T
     raise Refused(code, consumer)
 
 
-def resolve(config: Config) -> dict[str, str]:
+def _secret(config: Config, owner: str, parameter: str, *, create: bool) -> str:
+    try:
+        return _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+    except Refused:
+        if not create or owner == UPSTREAM:
+            raise
+    if _guard("secret_unresolved", partial(create_parameter, parameter, token_hex(32), region=config.region), owner):
+        print(json.dumps({"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID"),
+                          "step": "consumer_key_created", "consumer": owner, "parameter": parameter},
+                         sort_keys=True), file=sys.stderr)
+    return _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+
+
+def resolve(config: Config, *, create: bool = True) -> dict[str, str]:
     """Consumer name by token, with the upstream key last."""
     owners: dict[str, str] = {}
     refusals: list[Refused] = []
@@ -212,7 +227,7 @@ def resolve(config: Config) -> dict[str, str]:
     for owner, parameter in [*sources, (UPSTREAM, config.upstream_parameter)]:
         try:
             # A stored line often ends in a newline. HTTP drops space around a header's value, so none belongs to a token.
-            value = _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+            value = _secret(config, owner, parameter, create=create)
             if not TOKEN.fullmatch(value):
                 raise Refused("secret_not_a_token", owner)
             if config.router_keys and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
@@ -522,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     record: dict[str, object] = {"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID")}
     try:
         if arguments.check:
-            _ = resolve(_guard("config_unusable", partial(_load, path)))
+            _ = resolve(_guard("config_unusable", partial(_load, path)), create=False)
             record["outcome"] = "usable"
         else:
             record["outcome"] = "reloaded" if _guard("files_unusable", partial(apply, path)) else "unchanged"
