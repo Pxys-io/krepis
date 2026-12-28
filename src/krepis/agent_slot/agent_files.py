@@ -36,7 +36,7 @@ def wanted(config: Path) -> dict[Path, str]:
     # An agent's own block, not the merged one: a folder belongs to the agents that turn its feature on themselves.
     document = mapping(yaml_document(config.read_text(encoding="utf-8")), "the deployment file")
     live = mapping(document.get("live"), "live")
-    folders = {path.name for path in templates.iterdir() if path.is_dir()} if templates.is_dir() else set()
+    folders: set[str] = {path.name for path in templates.iterdir() if path.is_dir()} if templates.is_dir() else set()
     files: dict[Path, str] = {}
     for agent, block in sorted(live.items()):
         own = mapping(block, "a live block")
@@ -58,7 +58,7 @@ def written(config: Path) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="krepis.agent_slot.agent_files", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="krepis.agent_slot.agent_files", description="Write each live agent's registry rows and failure pages from one template per kind.")
     parser.add_argument("config", type=Path, help="the deployment file, with live: and optional live_defaults:")
     parser.add_argument("--check", action="store_true", help="change nothing; exit 1 if a file would change")
     args = parser.parse_args(argv)
