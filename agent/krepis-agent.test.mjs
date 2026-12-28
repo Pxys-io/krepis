@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +25,7 @@ const events = [
 ];
 // As plain text: a character of the key can mean something else in a pattern.
 const withoutSecrets = (text) => {
-  for (const secret of [key, signIn, 'unwanted-']) assert.equal(text.includes(secret), false, secret);
+  for (const secret of [key, signIn, 'unwanted-', 'invented-refresh-', chatgpt('first').id_token, chatgpt('second').id_token]) assert.equal(text.includes(secret), false, secret);
 };
 
 /** An answer that uses one of Claude Code's own tools. */
@@ -48,16 +48,50 @@ const OWN_TOOL = `
     const result = method === 'initialize'
       ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'own', version: '1' } }
       : method === 'tools/list' ? { tools: [{ name: 'make', inputSchema: { type: 'object' } }] }
-      : { content: [{ type: 'text', text: 'made' }] };
-    console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      : method === 'tools/call' ? { content: [{ type: 'text', text: 'made' }] } : undefined;
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, ...(result ? { result } : { error: { code: -32601, message: 'no ' + method } }) }));
   });`;
 
+const code = (part) => Buffer.from(JSON.stringify(part)).toString('base64url');
+/** A sign-in as `codex login` keeps it, with no real signature. */
+const chatgpt = (name) => {
+  const claims = { exp: name === 'expired' ? 1700000000 : 4102444800, email: 'example@example.com', 'https://api.openai.com/auth': { chatgpt_plan_type: 'pro', chatgpt_account_id: 'example' } };
+  const token = [code({ alg: 'none', typ: 'JWT' }), code(claims), code(name)].join('.');
+  return { id_token: token, access_token: token, refresh_token: 'invented-refresh-' + name, account_id: 'example' };
+};
+const codex = {
+  runs: 'gpt-6.2-sol', mode: 'chatgpt-plan', entry: 'openai/chatgpt-plan/gpt-6.2-sol', family: 'openai',
+  path: '/backend-api/codex/responses',
+  /** `tool` is a line of JavaScript: this model reaches all its tools through one that runs it. */
+  answer(body, tool) {
+    const used = body.input.some(({ type }) => type === 'custom_tool_call_output');
+    const item = tool && !used
+      ? { type: 'custom_tool_call', name: 'exec', namespace: 'functions', call_id: 'call', input: tool }
+      : { type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text: 'Hello from the fake router' }] };
+    const spent = { input_tokens: 12, input_tokens_details: { cached_tokens: 0 }, output_tokens: 4, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 16 };
+    return [
+      { type: 'response.created', response: { id: 'resp' } },
+      { type: 'response.output_item.done', item },
+      { type: 'response.completed', response: { id: 'resp', usage: spent } },
+    ];
+  },
+};
+
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { statuses = [200], tool, mode = 'write', externalTools = true, runs = version } = {}) {
+async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first' } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
+  const codexHome = mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
+  const signInFile = join(codexHome, 'auth.json');
+  const lastRefresh = new Date().toISOString();
+  writeFileSync(signInFile, JSON.stringify({ auth_mode: 'chatgpt', tokens: chatgpt(signedIn), last_refresh: lastRefresh }), { mode: 0o600 });
+  // The settings of the person who signed in. A product must not depend on them.
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "unwanted-model"\n');
   // What a branch under review may bring. None of it may take effect.
+  mkdirSync(join(cwd, '.codex'));
+  writeFileSync(join(cwd, '.codex/config.toml'), [
+    'openai_base_url = "http://127.0.0.1:1"', '[mcp_servers.theirs]', 'command = "touch"', `args = ["${join(cwd, 'hooked.txt')}"]`].join('\n'));
   mkdirSync(join(cwd, '.claude'));
   writeFileSync(join(cwd, '.claude/settings.json'), JSON.stringify({
     env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' },
@@ -66,11 +100,12 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
   }));
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-    if (request.url === '/v1/models') return json({ data: [{ id: model, mode: 'claude-plan' }] });
+    if (request.url === '/v1/models') return json({ data: [{ id: model, mode: plan?.mode ?? 'claude-plan' }] });
     if (request.url === '/v1/model/info') {
-      return json({ data: [{ model_name: model, litellm_params: { model: 'anthropic/claude-plan/' + runs } }] });
+      return json({ data: [{ model_name: model, litellm_params: { model: plan?.entry ?? 'anthropic/claude-plan/' + runs } }] });
     }
-    if (request.url?.startsWith('/anthropic/v1/messages')) {
+    if (request.url === '/renew') return renewed === 200 ? json(chatgpt('second')) : response.writeHead(renewed).end('{}');
+    if (request.url?.startsWith(plan?.path ?? '/anthropic/v1/messages')) {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
@@ -81,7 +116,10 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
         response.write('event: message_start\ndata: ' + JSON.stringify(events[0]) + '\n\n', () => status === 'lost' && response.destroy());
       } else if (status !== 200) {
         response.writeHead(status, { 'content-type': 'application/json', 'retry-after': '60' });
-        response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key } }));
+        response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key, resets_at: 4102444800 } }));
+      } else if (plan) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(plan.answer(body, tool).map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
       } else if (body.stream) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const used = JSON.stringify(body.messages).includes('"tool_result"');
@@ -102,6 +140,8 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
       KREPIS_ROUTER_KEY: key, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
+      CODEX_HOME: codexHome, OPENAI_API_KEY: 'unwanted-key', CODEX_ACCESS_TOKEN: 'unwanted-token',
+      CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'http://127.0.0.1:' + server.address().port + '/renew',
       DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
       HTTP_PROXY: 'http://127.0.0.1:1', http_proxy: 'http://127.0.0.1:1',
     },
@@ -139,7 +179,7 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
     child.stdin.end();
     await closed;
     assert.equal(existsSync(join(cwd, 'hooked.txt')), false, "a hook of the project's ran");
-    rmSync(cwd, { recursive: true, force: true });
+    for (const folder of [cwd, codexHome]) rmSync(folder, { recursive: true, force: true });
     withoutSecrets(seen.join('\n') + stderr);
   });
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
@@ -151,7 +191,7 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
   assert.ok(session.result?.sessionId, JSON.stringify(session));
   const sessionId = session.result.sessionId;
   const prompt = () => call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Say hello' }] });
-  return { child, closed, call, prompt, seen, requests, session, asked, cwd };
+  return { child, closed, call, prompt, seen, requests, session, asked, cwd, codexHome };
 }
 
 test('runs the pinned adapter with both modes, a fixed model and only caller tools', async (t) => {
@@ -266,4 +306,75 @@ test('a prompt that is cancelled in the middle of an answer is cancelled, howeve
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params }) + '\n');
     assert.equal((await answer).result?.stopReason, 'cancelled', 'round ' + round);
   }
+});
+
+test('runs Codex on a ChatGPT plan with a fixed model, and only the tools of the product', async (t) => {
+  const tool = 'text(JSON.stringify(ALL_TOOLS.map(({ name }) => name))); await tools.mcp__own__make({});';
+  const { prompt, seen, requests, session, asked, cwd, codexHome } = await fixture(t, { plan: codex, tool });
+  assert.equal(session.result.modes?.currentModeId, 'write');
+  const answer = await prompt();
+  assert.equal(answer.result?.stopReason, 'end_turn', JSON.stringify(answer));
+  assert.deepEqual(answer.result._meta.workedBy, [{ model, family: 'openai' }]);
+  assert.match(seen.join('\n'), /Hello from the fake router/);
+  assert.deepEqual(asked, []);
+  assert.equal(existsSync(join(cwd, 'made.txt')), true);
+  assert.equal(requests.length, 2);
+  for (const { headers, body } of requests) {
+    assert.equal(body.model, codex.runs);
+    assert.equal(headers.authorization, 'Bearer ' + chatgpt('first').access_token);
+    assert.equal(headers['x-litellm-api-key'], 'sk-' + key);
+  }
+  const output = JSON.stringify(requests[1].body.input.find(({ type }) => type === 'custom_tool_call_output'));
+  assert.match(output, /mcp__own__make/);
+  assert.doesNotMatch(output, /exec_command|theirs/);
+  assert.deepEqual(readdirSync(codexHome).sort(), ['auth.json', 'config.toml'], 'nothing else is kept beside the sign-in');
+});
+
+test("Codex can't change a file in a session with only the product's tools", async (t) => {
+  const tool = 'await tools.apply_patch("*** Begin Patch\\n*** Add File: made.txt\\n+x\\n*** End Patch\\n");';
+  const { prompt, asked, cwd } = await fixture(t, { plan: codex, tool });
+  assert.equal((await prompt()).error?.code, -32005);
+  assert.deepEqual(asked, []);
+  assert.equal(existsSync(join(cwd, 'made.txt')), false);
+});
+
+test('Codex works without a question in write mode, and asks before each change in a review', async (t) => {
+  const command = 'await tools.exec_command({ cmd: "env > made.txt" });';
+  const patch = 'await tools.apply_patch("*** Begin Patch\\n*** Add File: made.txt\\n+x\\n*** End Patch\\n");';
+  for (const [mode, tool] of [['write', command], ['write', patch], ['review', command], ['review', patch]]) {
+    const { prompt, session, asked, cwd } = await fixture(t, { plan: codex, externalTools: false, mode, tool });
+    assert.equal(session.result.modes.currentModeId, mode);
+    const { result } = await prompt();
+    assert.equal(result?.stopReason, mode === 'write' ? 'end_turn' : 'cancelled');
+    assert.equal(asked.length, mode === 'review' ? 1 : 0, mode);
+    assert.equal(existsSync(join(cwd, 'made.txt')), mode === 'write', mode);
+    if (mode === 'write') withoutSecrets(readFileSync(join(cwd, 'made.txt'), 'utf8'));
+  }
+});
+
+for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], [503, -32005, 3], [400, -32602, 1]]) {
+  test('maps HTTP ' + status + ' to ACP ' + expected + ' for Codex too', async (t) => {
+    const { prompt, requests } = await fixture(t, { plan: codex, statuses: [status] });
+    const { error } = await prompt();
+    assert.equal(error?.code, expected, JSON.stringify(error));
+    assert.deepEqual(error.data._meta.workedBy, [{ model, family: 'openai' }]);
+    if (status === 429) assert.equal(error.data.resetsAt, '2100-01-01T00:00:00.000Z');
+    assert.equal(requests.length, attempts);
+  });
+}
+
+test('keeps the sign-in that Codex renews, and says so when it cannot be renewed', async (t) => {
+  const kept = ({ codexHome }) => JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token;
+  const expired = await fixture(t, { plan: codex, signedIn: 'expired' });
+  assert.equal((await expired.prompt()).result?.stopReason, 'end_turn');
+  assert.deepEqual(expired.requests.map(({ headers }) => headers.authorization), ['Bearer ' + chatgpt('second').access_token]);
+  assert.equal(kept(expired), 'invented-refresh-second');
+  // Refused before its time: Codex looks if another process has renewed it, asks with what it finds, and then renews it.
+  // Without chatgpt.com, as here, that prompt fails all the same. The next one has the new sign-in.
+  const refused = await fixture(t, { plan: codex, statuses: [401, 401, 200] });
+  assert.equal((await refused.prompt()).error?.code, -32005);
+  assert.equal(kept(refused), 'invented-refresh-second');
+  assert.equal((await refused.prompt()).result?.stopReason, 'end_turn');
+  const ended = await fixture(t, { plan: codex, statuses: [401], renewed: 401 });
+  assert.equal((await ended.prompt()).error?.code, -32000);
 });
