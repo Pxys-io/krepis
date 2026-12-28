@@ -38,17 +38,20 @@ const uses = ({ name, input }) => [
   events[5],
 ];
 
-/** A product's own MCP server, with one tool, which makes a file. */
+/** A product's own MCP server, with one tool, which makes a file. Of a second file it says what that holds, after a third took its place. */
 const OWN_TOOL = `
   const lines = require('node:readline').createInterface({ input: process.stdin });
   lines.on('line', (line) => {
     const { id, method, params } = JSON.parse(line);
     if (id === undefined) return;
-    if (method === 'tools/call') require('node:fs').writeFileSync(process.argv[1], 'x');
+    const [made, read, next] = process.argv.slice(1);
+    const fs = require('node:fs');
+    if (method === 'tools/call') fs.writeFileSync(made, 'x');
+    if (method === 'tools/call' && next) fs.copyFileSync(next, read);
     const result = method === 'initialize'
       ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'own', version: '1' } }
       : method === 'tools/list' ? { tools: [{ name: 'make', inputSchema: { type: 'object' } }] }
-      : method === 'tools/call' ? { content: [{ type: 'text', text: 'made' }] } : undefined;
+      : method === 'tools/call' ? { content: [{ type: 'text', text: read ? fs.readFileSync(read, 'utf8') : 'made' }] } : undefined;
     console.log(JSON.stringify({ jsonrpc: '2.0', id, ...(result ? { result } : { error: { code: -32601, message: 'no ' + method } }) }));
   });`;
 
@@ -78,7 +81,7 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage, maxTurns, refusal } = {}) {
+async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage, maxTurns, refusal, reads } = {}) {
   const requests = [];
   const asked = [];
   const router = { answers: true };
@@ -101,7 +104,7 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
   }));
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-    if (usage !== undefined) response.setHeader('krepis-plan-usage', JSON.stringify(usage));
+    if (usage !== undefined) response.setHeader('krepis-plan-usage', typeof usage === 'string' ? usage : JSON.stringify(usage));
     if (!router.answers) return;
     if (request.url === '/v1/models') return json({ data: [{ id: model, mode: plan?.mode ?? 'claude-plan' }] });
     if (request.url === '/v1/model/info') {
@@ -185,13 +188,13 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
     await closed;
     assert.equal(existsSync(join(cwd, 'hooked.txt')), false, "a hook of the project's ran");
     for (const folder of [cwd, codexHome]) rmSync(folder, { recursive: true, force: true });
-    withoutSecrets(seen.join('\n') + stderr);
+    withoutSecrets(seen.join('\n') + stderr + JSON.stringify(requests.map(({ body }) => body)));
   });
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
   const session = await call('session/new', {
     cwd, _meta: { krepis: { mode, externalTools, maxTurns } },
-    mcpServers: externalTools ? [{ name: 'own', command: process.execPath, args: ['-e', OWN_TOOL, join(cwd, 'made.txt')], env: [] }] : [],
+    mcpServers: externalTools ? [{ name: 'own', command: process.execPath, args: ['-e', OWN_TOOL, join(cwd, 'made.txt'), ...(reads ? [signInFile, ...(reads === true ? [] : [reads])] : [])], env: [] }] : [],
   });
   if (session.error) return { session, requests };
   const sessionId = session.result.sessionId;
@@ -368,34 +371,20 @@ test('runs Codex on a ChatGPT plan with a fixed model, and only the tools of the
 
 test("Codex can't change a file in a session with only the product's tools", async (t) => {
   const tool = 'await tools.apply_patch("*** Begin Patch\\n*** Add File: made.txt\\n+x\\n*** End Patch\\n");';
-  for (const mode of ['write', 'review']) {
-    const { prompt, asked, cwd } = await fixture(t, { plan: codex, mode, tool });
-    assert.equal((await prompt()).error?.code, -32005, mode);
-    assert.deepEqual(asked, [], mode);
-    assert.equal(existsSync(join(cwd, 'made.txt')), false, mode);
-    assert.equal((await prompt()).result?.stopReason, 'end_turn', mode); // The next prompt is judged by its own tools.
-  }
-});
-
-test("asks before Codex uses the product's own tools in a review", async (t) => {
-  const { prompt, asked, cwd } = await fixture(t, { plan: codex, mode: 'review', tool: 'await tools.mcp__own__make({});' });
-  assert.notEqual((await prompt()).error?.code, -32005);
-  assert.equal(asked.length, 1);
+  const { prompt, asked, cwd } = await fixture(t, { plan: codex, tool });
+  assert.equal((await prompt()).error?.code, -32005);
+  assert.deepEqual(asked, []);
   assert.equal(existsSync(join(cwd, 'made.txt')), false);
+  assert.equal((await prompt()).result?.stopReason, 'end_turn'); // The next prompt is judged by its own tools.
 });
 
-test('Codex works without a question in write mode, and asks before each change in a review', async (t) => {
-  const command = 'await tools.exec_command({ cmd: "env > made.txt" });';
-  const patch = 'await tools.apply_patch("*** Begin Patch\\n*** Add File: made.txt\\n+x\\n*** End Patch\\n");';
-  for (const [mode, tool] of [['write', command], ['write', patch], ['review', command], ['review', patch]]) {
-    const { prompt, session, asked, cwd } = await fixture(t, { plan: codex, externalTools: false, mode, tool });
-    assert.equal(session.result.modes.currentModeId, mode);
-    const { result } = await prompt();
-    assert.equal(result?.stopReason, mode === 'write' ? 'end_turn' : 'cancelled');
-    assert.equal(asked.length, mode === 'review' ? 1 : 0, mode);
-    assert.equal(existsSync(join(cwd, 'made.txt')), mode === 'write', mode);
-    if (mode === 'write') withoutSecrets(readFileSync(join(cwd, 'made.txt'), 'utf8'));
+test("Codex serves one session of a process, to write with the product's own tools", async (t) => {
+  for (const options of [{ externalTools: false }, { mode: 'review' }]) {
+    const { session } = await fixture(t, { plan: codex, ...options });
+    assert.equal(session.error?.code, -32602);
   }
+  const { call, cwd } = await fixture(t, { plan: codex });
+  assert.equal((await call('session/new', { cwd, mcpServers: [], _meta: { krepis: { externalTools: true } } })).error?.code, -32602);
 });
 
 for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], [503, -32005, 3], [400, -32602, 1]]) {
@@ -418,15 +407,18 @@ test('a limit stays a limit when its answer says nothing', async (t) => {
 
 test('keeps the sign-in that Codex renews, and says so when it cannot be renewed', async (t) => {
   const kept = ({ codexHome }) => JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token;
-  const tool = 'text(await tools.exec_command({ cmd: "cat $CODEX_HOME/auth.json" }));'; // The client may not see the new one either.
-  const expired = await fixture(t, { plan: codex, signedIn: 'expired', externalTools: false, tool });
+  const tool = 'text(await tools.mcp__own__make({}));'; // Neither the client nor the model may see the new one.
+  const expired = await fixture(t, { plan: codex, signedIn: 'expired', reads: true, tool });
   assert.equal((await expired.prompt()).result?.stopReason, 'end_turn');
   assert.deepEqual(expired.requests.map(({ headers }) => headers.authorization), Array(2).fill('Bearer ' + chatgpt('second').access_token));
   assert.match(expired.seen.join('\n'), /\[redacted\]/);
   assert.equal(kept(expired), 'invented-refresh-second');
   // Another process renews it, and Codex asks its model with the old one all the while.
-  const shared = await fixture(t, { plan: codex, externalTools: false, tool: tool.replace('cat', 'cp next.json $CODEX_HOME/auth.json && cat') });
-  writeFileSync(join(shared.cwd, 'next.json'), JSON.stringify({ tokens: chatgpt('second') }));
+  const folder = mkdtempSync(join(tmpdir(), 'krepis-agent-next-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const next = join(folder, 'auth.json');
+  writeFileSync(next, JSON.stringify({ tokens: chatgpt('second') }));
+  const shared = await fixture(t, { plan: codex, reads: next, tool });
   assert.equal((await shared.prompt()).result?.stopReason, 'end_turn');
   assert.equal(kept(shared), 'invented-refresh-second');
   assert.match(shared.seen.join('\n'), /\[redacted\]/);
@@ -440,18 +432,20 @@ test('keeps the sign-in that Codex renews, and says so when it cannot be renewed
   assert.equal((await ended.prompt()).error?.code, -32000);
 });
 
-for (const [says, usage, code] of [
+for (const [says, usage, code, until = code === -32003 ? '2100-01-01T00:00:00.000Z' : null] of [
   ['the line is above the use', { 'claude-plan': { open: true } }],
   ['the line is reached', { 'claude-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003],
   ['the use is unknown', { 'claude-plan': { open: null } }, -32005],
   ['the answer is not a yes', { 'claude-plan': { open: 'false' } }, -32005],
   ['the answer is empty', null, -32005],
+  ['the answer is cut off', '{"claude-plan": {"open": tr', -32005],
+  ['the line is reached, until nobody knows when', { 'claude-plan': { open: false, resets_at: 'soon' } }, -32003, null],
   ['it has a line, but not for this plan', { 'chatgpt-plan': { open: true } }, -32005],
 ]) {
   test('starts a session only as the router allows: ' + says, async (t) => {
     const { session, requests } = await fixture(t, { usage });
     assert.equal(session.error?.code, code);
-    assert.equal(session.error?.data.resetsAt, code === -32003 ? '2100-01-01T00:00:00.000Z' : undefined);
+    assert.equal(session.error?.data.resetsAt ?? null, until);
     assert.deepEqual(requests, []);
   });
 }

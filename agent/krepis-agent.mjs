@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
@@ -93,17 +93,16 @@ const plans = {
     version: /^openai\/chatgpt-plan\/([\w.-]+)$/,
     path: /^\/backend-api\/codex\/(?:responses|models)(?:\?|$)/,
     work: /^\/backend-api\/codex\/responses(?:\?|$)/,
-    // Codex's own sandbox can't start inside most others. So one never asks, and the other asks for each command and change.
-    modes: { write: 'agent-full-access', review: 'external-sandbox' },
-    folders: new Set(), // The folders of its sessions.
-    toolsMode: 'external-sandbox', // Codex can't be without apply_patch, so it asks here too, and only the product's tools get a yes.
+    // For now a session has only the product's own tools, and a process one session. Codex can't be without apply_patch: in
+    // this mode it asks for each change, and only the product's tools get a yes.
+    productToolsOnly: true,
+    modes: { write: 'external-sandbox' },
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is.
     signIn() {
       const { tokens } = JSON.parse(readFileSync(codexSignIn(), 'utf8'));
       return [tokens?.refresh_token, tokens?.access_token, tokens?.id_token];
     },
     renews: true, // On a 401 Codex renews its sign-in and asks again.
-    countsTurns: false, // It has no limit of its own on the requests of a prompt, so the relay counts them.
     allows: (asked, version) => asked.model === version,
     errors(data) {
       const info = data?.codexErrorInfo;
@@ -132,18 +131,13 @@ const plans = {
         }),
       };
     },
-    async session(params, { home, tools, systemPrompt }) {
-      // Codex reads this file for each session, so all sessions of one process have the same tools.
-      if ((this.tools ??= tools) !== tools) throw -32602;
-      this.folders.add(resolve(params.cwd));
+    async session(params, { home, tools, systemPrompt, maxTurns }) {
+      if (!tools || this.turnLimit !== undefined) throw -32602;
+      this.turnLimit = Number.isInteger(maxTurns) ? maxTurns : Infinity; // Codex has none of its own, so the relay counts.
       // The adapter trusts a project that no file speaks of, and then its .codex may run commands and allow tools.
       // Off is all that reads, runs or spends beside the product's tools. What stays can only talk, or ask for a yes.
-      const settings = tools ? ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false', 'view_image = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', '[skills]', 'include_instructions = false'] : [];
-      for (const folder of this.folders) settings.push('[projects.' + JSON.stringify(folder) + ']', 'trust_level = "untrusted"');
-      // In one step: Codex may be reading it for another session.
-      const next = join(home, randomBytes(8).toString('hex'));
-      await writeFile(next, settings.join('\n') + '\n');
-      await rename(next, join(home, 'config.toml'));
+      await writeFile(join(home, 'config.toml'), ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false', 'view_image = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', '[skills]', 'include_instructions = false',
+        '[projects.' + JSON.stringify(resolve(params.cwd)) + ']', 'trust_level = "untrusted"', ''].join('\n'));
       params._meta = { codex: { ephemeral: true } };
       if (systemPrompt) params.systemPrompt = { mode: 'append', content: [{ type: 'text', text: systemPrompt }] };
     },
@@ -154,8 +148,7 @@ let plan = plans['claude-plan']; // Until the router's list says which.
 const secrets = new Set([key && 'sk-' + key, key, pass]);
 const pending = new Map();
 const wantedModes = new Map();
-const productTools = new Map(); // The mode of each session that has only the product's own tools.
-const turnLimits = new Map(); // By session, where the program does not keep the limit itself.
+const productTools = new Set(); // The sessions that have only the product's own tools.
 let running = {}; // The prompt that runs, of which there is one at a time.
 const reportedModes = new Map(); // By session: the mode that the adapter named last.
 
@@ -164,21 +157,23 @@ function note(step, facts) {
   process.stderr.write(JSON.stringify({ program: 'krepis-agent', step, model, ...facts }) + '\n');
 }
 
-function send(message) {
-  // Child diagnostics and upstream error bodies can contain credentials. This program or another may have renewed the sign-in.
+/** *text* without a key or sign-in. A tool can read one, and what it says goes to the client and, in the next request, to
+ * the model. This program or another may have renewed the sign-in. */
+function withoutSecrets(text) {
   try {
     if (plan.renews) plan.signIn().forEach((secret) => secrets.add(secret));
   } catch {
     // Being written at this moment: nobody can read it whole now.
   }
-  const wire = JSON.stringify(message, (_name, value) => {
-    if (typeof value !== 'string') return value;
-    for (const secret of secrets) {
-      if (secret) value = value.replaceAll(secret, '[redacted]');
-    }
-    return value;
-  });
-  process.stdout.write(wire + '\n');
+  for (const secret of secrets) {
+    if (secret) text = text.replaceAll(secret, '[redacted]');
+  }
+  return text;
+}
+
+/** Child diagnostics and upstream error bodies can contain credentials. */
+function send(message) {
+  process.stdout.write(withoutSecrets(JSON.stringify(message)) + '\n');
 }
 
 const workedBy = () => ({ workedBy: [{ model: model ?? '', family: plan.family }] });
@@ -194,6 +189,8 @@ function fail(id, code, resetsAt) {
   });
 }
 
+const isoTime = (time) => (Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined);
+
 /** When a limit ends. Anthropic says it in a header, and OpenAI in the answer. */
 async function resetTime(answer) {
   const { headers } = answer;
@@ -203,7 +200,7 @@ async function resetTime(answer) {
   const time = reset
     ? (/^\d+$/.test(reset) ? Number(reset) * 1000 : Date.parse(reset))
     : (/^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry));
-  return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined;
+  return isoTime(time);
 }
 
 const isDown = (status) => status === 408 || status >= 500;
@@ -243,8 +240,13 @@ async function read(router, path) {
 async function mayStart(router) {
   const { usage } = await read(router, '/v1/models');
   if (usage === null) return; // No such header.
-  const { open, resets_at: resetsAt } = JSON.parse(usage)?.[plan.mode] ?? {};
-  if (open !== true) throw { code: open === false ? -32003 : -32005, resetsAt: resetsAt && new Date(resetsAt).toISOString() };
+  let said;
+  try {
+    said = JSON.parse(usage)?.[plan.mode];
+  } catch {
+    // Unknown, like a plan that it does not name.
+  }
+  if (said?.open !== true) throw { code: said?.open === false ? -32003 : -32005, resetsAt: isoTime(Date.parse(said?.resets_at)) };
 }
 
 async function discover(router) {
@@ -290,10 +292,11 @@ function relay(router, version, terminal, cancel) {
     const hungUp = new AbortController();
     outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
     const { signal } = hungUp;
+    const counted = running;
     try {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
-      const body = Buffer.concat(chunks);
+      let body = Buffer.concat(chunks);
       if (work) {
         const asked = JSON.parse(body);
         // Work is done by the one model that was asked for.
@@ -303,11 +306,15 @@ function relay(router, version, terminal, cancel) {
           outgoing.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'error', error }));
           return;
         }
-        if (running.turns >= running.limit) {
-          running.overLimit = true;
-          cancel(running.sessionId); // The program hangs up.
+        if (counted.turns >= counted.limit) {
+          counted.overLimit = true;
+          cancel(counted.sessionId); // The program hangs up.
           return;
         }
+        counted.turns++; // Before the answer: the program may ask for several at once.
+        body = Buffer.from(withoutSecrets(body.toString()));
+        headers['content-length'] = body.length;
+        delete headers['transfer-encoding'];
       }
       const once = () => forward(target, headers, incoming.method, body, signal);
       const answer = await (work ? patiently(once, signal) : once());
@@ -320,7 +327,7 @@ function relay(router, version, terminal, cancel) {
         terminal(prompt, code, resetsAt);
         return;
       }
-      if (work && !code) running.turns++;
+      if (work && code) counted.turns--; // It asks again with a new sign-in.
       outgoing.writeHead(answer.statusCode, answer.headers);
       answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // The program asks again.
       await pipeline(answer, outgoing);
@@ -440,7 +447,7 @@ async function connect(router, version) {
           const reset = Date.parse(message.error.data?.resetsAt);
           fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602
             : plan.errors(message.error.data) ?? -32000,
-            Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
+            isoTime(reset));
           return;
         }
         if (method === 'session/prompt' && running.strayed) {
@@ -449,7 +456,7 @@ async function connect(router, version) {
           return;
         }
         if (message.result) {
-          const { wanted, sessionId, tools, turns } = wantedModes.get(message.id) ?? {};
+          const { wanted, sessionId, tools } = wantedModes.get(message.id) ?? {};
           wantedModes.delete(message.id);
           if (wanted && (message.result.modes?.currentModeId ?? reportedModes.get(sessionId)) !== wanted) {
             // The adapter goes on in another mode when it can't set this one: one that writes, or one that asks for
@@ -458,10 +465,8 @@ async function connect(router, version) {
             fail(message.id, -32000);
             return;
           }
-          if (tools) productTools.set(message.result.sessionId, tools);
-          if (turns !== undefined) turnLimits.set(message.result.sessionId, turns);
+          if (tools) productTools.add(message.result.sessionId);
           publicModes(message.result);
-          if (tools && message.result.modes) message.result.modes.currentModeId = tools;
           if (method === 'session/prompt') {
             if (running.overLimit) message.result.stopReason = 'max_turn_requests';
             message.result._meta = workedBy();
@@ -469,16 +474,13 @@ async function connect(router, version) {
           }
         }
       }
-      const toolsFor = message.method === 'session/request_permission' && plan.toolsMode && productTools.get(message.params.sessionId);
-      if (toolsFor) {
-        // The product's tools need no question to write, and the client's answer in a review. Any other is refused, which ends the prompt.
+      if (message.method === 'session/request_permission' && plan.productToolsOnly) {
+        // The product's tools need no question. Any other is refused, which ends the prompt.
         const own = message.params._meta?.is_mcp_tool_approval === true;
         if (!own) running.strayed = true;
-        if (!own || toolsFor === 'write') {
-          const { optionId } = message.params.options.find(({ kind }) => kind === (own ? 'allow_once' : 'reject_once'));
-          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } } }) + '\n');
-          return;
-        }
+        const { optionId } = message.params.options.find(({ kind }) => kind === (own ? 'allow_once' : 'reject_once'));
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } } }) + '\n');
+        return;
       }
       const update = message.method === 'session/update' && message.params?.update;
       if (update) {
@@ -509,12 +511,8 @@ async function connect(router, version) {
         fail(id, typeof error === 'number' ? error : error.code < 0 ? error.code : -32000, error.resetsAt);
         return;
       }
-      const only = tools ? plan.toolsMode : undefined;
-      params.configOptions = [{ configId: 'mode', value: only ?? plan.modes[mode] }];
-      wantedModes.set(id, {
-        wanted: only ?? (!tools || mode === 'review' ? plan.modes[mode] : undefined), tools: tools && mode,
-        turns: plan.countsTurns === false && Number.isInteger(maxTurns) ? maxTurns : undefined,
-      });
+      params.configOptions = [{ configId: 'mode', value: plan.modes[mode] }];
+      wantedModes.set(id, { wanted: !tools || mode === 'review' || plan.productToolsOnly ? plan.modes[mode] : undefined, tools });
       pass(message);
     };
     const pass = (message) => {
@@ -522,7 +520,6 @@ async function connect(router, version) {
       if (message.method && message.id !== undefined) pending.set(message.id, message.method);
       child.stdin.write(JSON.stringify(message) + '\n');
     };
-    let starting = Promise.resolve();
     // Not before: a line that comes while nothing reads the lines is lost.
     input = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of input) {
@@ -536,8 +533,7 @@ async function connect(router, version) {
       }
       const { id, method } = message;
       if (method === 'session/new') {
-        // One after another, for they share a file of settings. The loop goes on: a cancellation can't wait for this.
-        starting = starting.then(() => start(message));
+        void start(message); // The loop goes on: a cancellation can't wait for this.
         continue;
       } else if (method === 'session/set_mode') {
         if (!Object.hasOwn(plan.modes, message.params?.modeId) || productTools.has(message.params.sessionId)) {
@@ -561,7 +557,7 @@ async function connect(router, version) {
           continue;
         }
         const { sessionId } = message.params ?? {};
-        running = { sessionId, turns: 0, limit: turnLimits.get(sessionId) };
+        running = { sessionId, turns: 0, limit: plan.turnLimit };
       }
       pass(message);
     }
