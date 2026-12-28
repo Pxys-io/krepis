@@ -434,6 +434,7 @@ def test_space_around_a_stored_token_is_not_part_of_it(edge, store):
 
 
 @pytest.mark.parametrize("changes", [
+    {"agents": None},
     {"consumers": []},
     {"consumers": [{"name": "alpha", "parameter": "/example/alpha"}, {"name": "alpha", "parameter": "/example/beta"}]},
     {"consumers": [{"name": 'a" "b', "parameter": "/example/alpha"}]},
@@ -1591,12 +1592,20 @@ def test_a_plain_https_refused_url_and_no_refused_url_are_accepted(edge):
     assert edge_secrets.Config.model_validate(edge.document).refused_url is None
 
 
+def test_release_config_validation_does_not_need_the_agents_file(edge):
+    """Only the edge host has Gen's live config."""
+    agents = {"file": str(edge.root / "agents.yaml"), "parameter": "/example/agents/{AGENT}"}
+    config = edge_secrets.Config.model_validate({**edge.document, "agents": agents})
+    assert [consumer.name for consumer in config.consumers] == ["alpha", "beta"]
+
+
 def test_agents_in_the_live_mapping_are_consumers(edge, store):
     """A new agent needing its own hand-written consumer line in the edge's config."""
     agents_file = edge.root / "agents.yaml"
     agents_file.write_text(yaml.safe_dump({"live": {"gamma": {"setting": "private-value"}, "delta": {}, "epsilon": []}}))
-    store.update({f"/example/agents/{name.upper()}": f"{name}-token" for name in ("gamma", "delta", "epsilon")})
     assert edge(agents={"file": str(agents_file), "parameter": "/example/agents/{AGENT}"}) == 0
+    assert {parameter for parameter, _ in store.puts} == {
+        "/example/agents/GAMMA", "/example/agents/DELTA", "/example/agents/EPSILON"}
     config = edge_secrets._load(edge.path)
     assert dict((consumer.name, consumer.parameter) for consumer in config.consumers) == {
         "alpha": "/example/alpha", "beta": "/example/beta",
@@ -1656,18 +1665,21 @@ def test_an_unusable_agents_file_changes_nothing(edge, store, capfd, document):
     assert edge.settled() == before and edge.calls == []
 
 
-def test_an_agent_that_leaves_the_live_mapping_is_dropped(edge, store):
+def test_an_agent_gets_a_key_and_is_blocked_when_it_leaves_the_live_mapping(edge, store, router, capfd):
     """A removed agent left as a consumer after its key left the live mapping."""
     agents_file = edge.root / "agents.yaml"
     agents_file.write_text("live: {gamma: {}}\n")
-    store["/example/agents/GAMMA"] = "gamma-token_of_own"
     agents = {"file": str(agents_file), "parameter": "/example/agents/{AGENT}"}
     edge.document["agents"] = agents
     assert edge() == 0
-    assert "gamma" in {consumer.name for consumer in edge_secrets._load(edge.path).consumers}
+    created = store["/example/agents/GAMMA"]
+    assert router.row(created)["key_alias"] == "gamma"
+    assert router.admits(sent(edge.settled())["gamma"])
     agents_file.write_text("live: {}\n")
     assert edge() == 0
-    assert "gamma" not in {consumer.name for consumer in edge_secrets._load(edge.path).consumers}
+    assert router.row(created)["blocked"]
+    output = capfd.readouterr()
+    assert created not in output.out + output.err
     assert b'"gamma";' not in edge.settled()
 
 

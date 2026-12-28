@@ -185,7 +185,8 @@ class Config(StrictModel):
 
     region: str
     consumers: tuple[Consumer, ...] = Field(min_length=1)
-    agents: Agents | None = Field(default=None, description="Consumers from another config file's live mapping.")
+    agents: Annotated[Agents | None, Filled] = Field(
+        default=None, description="Consumers from another config file's live mapping.")
     upstream_parameter: ParameterName
     directory: UnitPath = Field(description="Used by nothing else; created 0700 in an existing directory.")
     status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$"),
@@ -218,15 +219,6 @@ class Config(StrictModel):
         if len({consumer.name for consumer in value}) != len(value):
             raise ValueError("a consumer name is listed twice")
         return value
-
-    @model_validator(mode="after")
-    def _with_agents(self) -> Config:
-        if self.agents is None:
-            return self
-        added = _agents(self.agents)
-        if not {consumer.name for consumer in self.consumers}.isdisjoint(consumer.name for consumer in added):
-            raise ValueError("a consumer name is listed twice")
-        return self.model_copy(update={"consumers": (*self.consumers, *added)})
 
     @model_validator(mode="after")
     def _a_limit_is_enforced(self) -> Config:
@@ -549,7 +541,7 @@ def _update(config: Config) -> bool:
 
 def apply(path: Path) -> bool:
     """Make nginx serve the store's secrets. True if it was reloaded, False if it already did."""
-    waiting = _guard("config_unusable", partial(_load, path))
+    waiting = _guard("config_unusable", partial(_settings, path))
     # One run at a time. A lock on a directory leaves no file behind.
     parent = os.open(Path(waiting.directory).parent, os.O_RDONLY)
     try:
@@ -563,8 +555,17 @@ def apply(path: Path) -> bool:
         os.close(parent)
 
 
-def _load(path: Path) -> Config:
+def _settings(path: Path) -> Config:
     return Config.model_validate(section(path, "edge_secrets"))
+
+
+def _load(path: Path) -> Config:
+    """Only the edge host has the agents file. Read it once per check or locked update."""
+    config = _settings(path)
+    if config.agents is None:
+        return config
+    consumers = Config._distinct((*config.consumers, *_agents(config.agents)))
+    return config.model_copy(update={"consumers": consumers})
 
 
 def main(argv: list[str] | None = None) -> int:
