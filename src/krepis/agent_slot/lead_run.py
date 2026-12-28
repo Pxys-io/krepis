@@ -287,9 +287,10 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
     agent's listed API tracks."""
     track = result.get("track")
     item = result.get("item")
-    plan = result.get("plan")
+    raw_plan = result.get("plan")
+    plan = cast(list[object], raw_plan) if isinstance(raw_plan, list) else None
     if result.get("fire") != fire or track != claimed_track or type(item) is not int or item < 1 \
-            or not isinstance(plan, list) or len(plan) > MAX_ACTIONS:
+            or plan is None or len(plan) > MAX_ACTIONS:
         raise Refused("lead_result_refused")
     listed = next((t for t in tracks if t.get("runner") == "api" and f"{t.get('repo')}#{t.get('number')}" == track),
                   None)
@@ -300,7 +301,7 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
     if repo_owner != owner or not repo:
         raise Refused("lead_repo_refused")
     actions: list[dict[str, object]] = []
-    for raw in cast(list[object], plan):
+    for raw in plan:
         if not isinstance(raw, dict):
             raise Refused("lead_result_refused")
         action = cast(dict[str, object], raw)
