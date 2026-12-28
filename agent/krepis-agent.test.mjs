@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const model = 'example-plan';
 const version = 'claude-opus-4-6';
@@ -121,9 +122,15 @@ test('runs the pinned adapter with both modes, a fixed model and only caller too
     .split('\n').map((line) => line.trim().split(/\s+/).map(Number))
     .find(([parent]) => parent === child.pid)?.[1];
   assert.ok(group);
+  const live = () => execFileSync('ps', ['-ax', '-o', 'pgid=,stat='], { encoding: 'utf8' })
+    .split('\n').map((line) => line.trim().split(/\s+/))
+    .filter(([pgid, state]) => Number(pgid) === group && !state.startsWith('Z'));
+  assert.ok(live().length > 0, 'the adapter group is running before EOF');
   child.stdin.end();
   assert.deepEqual(await closed, [0, null]);
-  assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' });
+  // Linux can retain exited children as zombies until its container init reaps them.
+  for (let attempt = 0; live().length && attempt < 20; attempt++) await delay(25);
+  assert.deepEqual(live(), [], 'no process in the adapter group survives EOF');
 });
 
 for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503, -32005, 2]]) {

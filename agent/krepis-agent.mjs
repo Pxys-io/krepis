@@ -191,8 +191,10 @@ async function connect(router, version) {
     server.close();
     server.closeAllConnections();
     child?.stdin.end();
-    killGroup('SIGTERM');
     stopped = (async () => {
+      // EOF lets the adapter close and reap its own children before group signals.
+      await delay(300);
+      killGroup('SIGTERM');
       await delay(300);
       killGroup('SIGKILL');
       await rm(home, { recursive: true, force: true });
