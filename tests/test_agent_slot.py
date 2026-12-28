@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from types import SimpleNamespace
 import json
 import subprocess
 from contextlib import contextmanager
@@ -307,6 +308,15 @@ def test_a_promotion_never_records_the_old_unit_as_failed_on_a_stop_timeout(tmp_
     container = int(re.search(r"^StopTimeout=(\d+)$", unit, re.M).group(1))
     service = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
     assert container >= 30 and service > container
+    # The host's own stop call waits longer than the unit may take, so a normal slow stop is never cut off.
+    waited: list[float] = []
+
+    def run(argv, *, timeout):
+        waited.append(timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    live.BoxRuntime._stop(SimpleNamespace(run=run, deployment=SimpleNamespace(unit="example.service")))
+    assert waited and waited[0] > service
 
 
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])

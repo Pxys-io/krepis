@@ -376,7 +376,8 @@ class BoxRuntime:
 
     def _stop(self) -> None:
         # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
-        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=30)
+        # Above the unit's own stop bound, so a slow but normal stop is never cut off here.
+        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=UNIT_STOP_TIMEOUT_S + 15)
         if proc.returncode not in (0, 5):
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 
