@@ -6,6 +6,8 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -31,36 +33,13 @@ class Layout:
     agents_dir: str
     #: What every agent.yaml shares (`with_defaults`), such as its test questions; an agent's own file adds the rest.
     manifest_defaults: dict[str, object] = Field(default_factory=dict)
-    #: The `agent_defaults` file beside the agents folder, loaded by `settings.deployment_document`.
-    agent_defaults: dict[str, object] = Field(default_factory=dict)
-    #: The `agens-defaults.json` file beside the agents folder, loaded by `settings.deployment_document`.
-    agens_defaults: dict[str, object] = Field(default_factory=dict)
 
     def manifest(self, agent: str) -> str:
         return "/".join(part for part in (self.agents_dir, agent, "agent.yaml") if part != ".")
 
-    def _defaults_paths(self, name: str) -> tuple[str, ...]:
-        """`name` beside the agents folder, and inside it when a deployment keeps it there."""
-        paths: list[str] = []
-        for path in (PurePosixPath(self.agents_dir).parent / name, PurePosixPath(self.agents_dir) / name):
-            value = path.as_posix()
-            if value != "." and value not in paths:
-                paths.append(value)
-        return tuple(paths)
-
-    def manifest_defaults_paths(self) -> tuple[str, ...]:
-        """The optional `agent_defaults` file(s) shared by every agent manifest."""
-        return tuple(path for name in ("agent_defaults.yaml", "agent_defaults.yml", "agent_defaults")
-                     for path in self._defaults_paths(name))
-
-    def config_defaults_paths(self, config_path: str | None = None) -> tuple[str, ...]:
-        """The optional `agens-defaults.json` shared by every agent config, and one beside this agent's config."""
-        paths = list(self._defaults_paths("agens-defaults.json"))
-        if config_path:
-            path = (PurePosixPath(config_path).parent / "agens-defaults.json").as_posix()
-            if path != "." and path not in paths:
-                paths.append(path)
-        return tuple(paths)
+    def defaults_path(self, name: str) -> str:
+        """Shared files sit beside the agents folder, at the checkout root for `.`."""
+        return relative((PurePosixPath(self.agents_dir).parent / name).as_posix())
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
@@ -107,22 +86,34 @@ def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str)
     return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
-def manifest_defaults_with(layout: Layout, file_defaults: dict[str, object]) -> dict[str, object]:
-    """The manifest defaults from the shared file, under any the deployment file names itself."""
-    return cast(dict[str, object], _merged(file_defaults, layout.manifest_defaults)) if file_defaults \
-        else layout.manifest_defaults
+def agent_manifest(layout: Layout, agent: str, own: dict[str, object],
+                   read: Callable[[str], bytes | None]) -> dict[str, object]:
+    """File defaults, then deployment defaults, then the agent's own manifest."""
+    shared = layout.manifest_defaults
+    for name in ("agent_defaults.yaml", "agent_defaults.yml", "agent_defaults"):
+        path = layout.defaults_path(name)
+        body = read(path)
+        if body is None:
+            continue
+        if body.strip():
+            defaults = mapping(named(yaml_document(body.decode()), agent), path)
+            # Secret references in the shared file must never reach another agent.
+            for section in ("slot", "live"):
+                block = defaults.get(section)
+                if isinstance(block, dict):
+                    cast(dict[str, object], block).pop("secrets", None)
+            shared = cast(dict[str, object], _merged(defaults, shared))
+        break
+    return with_defaults(shared, own, agent)
 
 
-def manifest_defaults_document(body: bytes, where: str) -> dict[str, object]:
-    if not body.strip():
-        return {}
-    return mapping(yaml_document(body.decode()), where)
-
-
-def config_defaults_document(body: bytes, where: str) -> dict[str, object]:
-    if not body.strip():
-        return {}
-    return mapping(json_document(body.decode()), where)
+def agent_config(layout: Layout, agent: str, path: str, own: dict[str, object],
+                 read: Callable[[str], bytes | None]) -> dict[str, object]:
+    shared = layout.defaults_path("agens-defaults.json")
+    body = read(shared) if shared != path else None
+    if not body or not body.strip():
+        return own
+    return with_defaults(mapping(json_document(body.decode()), shared), own, agent)
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -186,8 +177,7 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
     return hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _manifest_parts(repo: Path, commit: str, agent: str,
-                    layout: Layout) -> tuple[bytes, dict[str, object], bool]:
+def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
     if not AGENT.fullmatch(agent):
         raise ValueError(f"agent name {agent!r} refused")
     path = layout.manifest(agent)
@@ -195,40 +185,12 @@ def _manifest_parts(repo: Path, commit: str, agent: str,
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
-    file_defaults = layout.agent_defaults
-    if not file_defaults:
-        for candidate in layout.manifest_defaults_paths():
-            body = optional_show(repo, commit, candidate)
-            if body is not None:
-                file_defaults = manifest_defaults_document(body, candidate)
-                break
-    shared = manifest_defaults_with(layout, file_defaults)
-    return raw, with_defaults(shared, doc, agent), bool(file_defaults)
-
-
-def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
-    raw, doc, _ = _manifest_parts(repo, commit, agent, layout)
-    return raw, doc
-
-
-def _config_parts(repo: Path, commit: str, path: str, layout: Layout,
-                  agent: str) -> tuple[bytes, dict[str, object], bool]:
-    raw = show(repo, commit, path)
-    own = mapping(json_document(raw.decode()), path)
-    file_defaults = layout.agens_defaults
-    if not file_defaults:
-        for candidate in layout.config_defaults_paths(path):
-            body = optional_show(repo, commit, candidate)
-            if body is not None:
-                file_defaults = config_defaults_document(body, candidate)
-                break
-    if not file_defaults:
-        return raw, own, False
-    return raw, with_defaults(file_defaults, own, agent), True
+    return raw, agent_manifest(layout, agent, doc, partial(optional_show, repo, commit))
 
 
 def config_document(repo: Path, commit: str, path: str, layout: Layout, agent: str) -> dict[str, object]:
-    return _config_parts(repo, commit, path, layout, agent)[1]
+    own = mapping(json_document(show(repo, commit, path).decode()), path)
+    return agent_config(layout, agent, path, own, partial(optional_show, repo, commit))
 
 
 def policies_paths(doc: dict[str, object]) -> list[str]:
@@ -309,13 +271,14 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    raw, doc, shared_manifest = _manifest_parts(repo, commit, agent, layout)
+    _, doc = manifest_document(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
     config_path = text(slot, "config", "slot")
-    config_raw, config, shared_config = _config_parts(repo, commit, config_path, layout, agent)
+    config = config_document(repo, commit, config_path, layout, agent)
+    # The release id depends on effective settings, independent of how they were split or formatted.
     own = {
-        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode() if shared_manifest else raw,
-        "config.json": json.dumps(config, sort_keys=True).encode() if shared_config else config_raw,
+        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode(),
+        "config.json": json.dumps(config, sort_keys=True).encode(),
     }
     if layout.manifest_defaults:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()

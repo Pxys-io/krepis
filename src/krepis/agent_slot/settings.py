@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import Annotated, cast
+from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, model_validator
 
 from krepis.strict_config import yaml_document
 
-from .context import (Layout, config_defaults_document, manifest_defaults_document, mapping,
-                      with_defaults)
+from .context import Layout, mapping, with_defaults
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
@@ -308,47 +307,6 @@ class LiveSettings(StrictModel):
     wiki: WikiSettings | None = None
 
 
-def _defaults_file(path: Path, document: dict[str, object], relative: str) -> bytes | None:
-    """The optional shared defaults file `relative` in the product folder beside `path`."""
-    deploy = document.get("deploy")
-    source = cast(dict[str, object], deploy).get("source") if isinstance(deploy, dict) else None
-    configured = cast(dict[str, object], source).get("config") if isinstance(source, dict) else None
-    candidates: list[Path] = []
-    if isinstance(configured, str):
-        try:
-            candidates.append(path.parent / PurePosixPath(relative).relative_to(PurePosixPath(configured).parent))
-        except ValueError:
-            pass
-    candidates.append(path.parent / relative)
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return candidate.read_bytes()
-        except OSError:
-            continue
-    return None
-
-
-def _load_layout_defaults(path: Path, document: dict[str, object]) -> None:
-    raw_value = document.get("layout")
-    if not isinstance(raw_value, dict):
-        return
-    raw = cast(dict[str, object], raw_value)
-    agents_dir = raw.get("agents_dir")
-    if not isinstance(agents_dir, str):
-        return
-    layout = Layout(agents_dir=agents_dir)
-    for name, paths, loader in (
-        ("agent_defaults", layout.manifest_defaults_paths(), manifest_defaults_document),
-        ("agens_defaults", layout.config_defaults_paths(), config_defaults_document),
-    ):
-        for relative in paths:
-            body = _defaults_file(path, document, relative)
-            if body is not None:
-                raw[name] = loader(body, relative)
-                break
-
-
 def deployment_document(path: Path) -> dict[str, object]:
     """The deployment file, with `live_defaults` (what every agent's `live` block shares) merged into each block."""
     document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
@@ -356,7 +314,6 @@ def deployment_document(path: Path) -> dict[str, object]:
     if shared:
         document["live"] = {agent: with_defaults(shared, mapping(own, "a live block"), agent)
                             for agent, own in mapping(document.get("live"), "live").items()}
-    _load_layout_defaults(path, document)
     return document
 
 

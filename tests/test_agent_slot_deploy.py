@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,7 @@ import yaml
 # The deployment file's deploy section is nousergon_lib.host_deploy's (agent-slot-host extra).
 pytest.importorskip("nousergon_lib.host_deploy")
 
-from krepis.agent_slot import context
+from krepis.agent_slot import context, slot, swap
 from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
@@ -156,18 +155,18 @@ def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
         Deployment.model_validate(document)
 
 
-@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("shared", ["none", "inline", "files"])
 @pytest.mark.parametrize("drift", [None, "state_path", "health_path"])
 def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_from_live(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
-    drift: str | None, shared: bool,
+    drift: str | None, shared: str,
 ) -> None:
     """A backup or health check that reads another file than the agent writes still looks sound, so the two homes of
     each path must agree before a release is activated."""
     agent = test_agent_slot.AGENT
     document = test_agent_slot.config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
-    if shared:
+    if shared == "inline":
         document["layout"]["manifest_defaults"] = {"slot": {"config": "host/{agent}/agens.json"}}
     document["deploy"]["source"]["config"] = "host/config.yaml"
     folder = tmp_path / "host"
@@ -176,10 +175,14 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
     config.write_text(yaml.safe_dump(document))
     live = document["live"][agent]
     own = {"state_path": live["state"], "health_path": live["health_path"]}
+    if shared == "files":
+        (tmp_path / "agent_defaults").write_text("slot:\n  config: host/{agent}/agens.json\n")
+        (tmp_path / "agens-defaults.json").write_text(json.dumps(own))
+        own = {}
     if drift:
         own[drift] = "/var/lib/elsewhere/file"
     (folder / agent / "agent.yaml").write_text(
-        f"name: {agent}\n" + ("" if shared else f"slot:\n  config: host/{agent}/agens.json\n"))
+        f"name: {agent}\n" + ("" if shared != "none" else f"slot:\n  config: host/{agent}/agens.json\n"))
     (folder / agent / "agens.json").write_text(json.dumps(own))
     if drift is None:
         assert main(["config", "check", "--config", str(config)]) == 0
@@ -249,51 +252,83 @@ def test_live_defaults_give_every_agent_the_settings_its_name_implies_and_its_ow
         Deployment.load(config)
 
 
-def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copies(tmp_path: Path) -> None:
-    """Two agents share their manifest and Agens config defaults; each agent's own files keep what differs."""
-    def repo_with(shared: bool) -> tuple[Path, str]:
-        repo = tmp_path / ("shared" if shared else "full")
-        repo.mkdir()
-        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-        common_manifest = {
-            "image": {"policies": "policies/core.md"},
-            "slot": {"prompts": [{"case": "hello", "kind": "talk", "text": "Hi {Agent}"}]},
-        }
-        common_config = {
-            "health_path": "/run/example/{agent}/health.json",
-            "bash": {"workdir": "/var/lib/agent/work", "timeout_s": 5},
-        }
-        (repo / "policies").mkdir()
-        (repo / "policies/core.md").write_text("core")
-        for agent in (test_agent_slot.AGENT, "worker"):
-            folder = repo / "host/agents" / agent
-            folder.mkdir(parents=True)
-            own_manifest = {
-                "name": agent,
-                "slot": {"config": f"host/agents/{agent}/agens-config.json",
-                         "prompts": [{"case": "own", "kind": "talk", "text": f"Own {agent}"}]},
-            }
-            own_config = {"state_path": f"/var/lib/{agent}/state.db",
-                          "health_path": f"/run/example/{agent}/health.json"}
-            if shared:
-                (repo / "host/agent_defaults.yaml").write_text(yaml.safe_dump(common_manifest))
-                (repo / "host/agens-defaults.json").write_text(json.dumps(common_config, sort_keys=True))
-                (folder / "agent.yaml").write_text(yaml.safe_dump(own_manifest))
-                (folder / "agens-config.json").write_text(json.dumps(own_config, sort_keys=True))
-            else:
-                (folder / "agent.yaml").write_text(yaml.safe_dump(
-                    context.with_defaults(common_manifest, own_manifest, agent)))
-                (folder / "agens-config.json").write_text(json.dumps(
-                    context.with_defaults(common_config, own_config, agent), sort_keys=True))
-        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                        "commit", "-qm", "candidate"], check=True)
-        sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-        return repo, sha
+def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copies(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    """A layout loaded with shared files must also work at a commit without them."""
+    git = test_agent_slot.git
+    git(tmp_path, "init", "-q")
+    host = tmp_path / "host"
+    agents = (test_agent_slot.AGENT, "worker")
+    for agent in agents:
+        (host / "agents" / agent).mkdir(parents=True)
+    (host / "core.md").write_text("core")
+    document = test_agent_slot.config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host/agents"}
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    config = host / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
 
-    shared_repo, shared_sha = repo_with(True)
-    full_repo, full_sha = repo_with(False)
-    layout = context.Layout(agents_dir="host/agents")
-    for agent in (test_agent_slot.AGENT, "worker"):
-        assert context.contexts(shared_repo, shared_sha, agent, layout, role=test_agent_slot.ROLE) == \
-            context.contexts(full_repo, full_sha, agent, layout, role=test_agent_slot.ROLE)
+    def candidate(shared: bool) -> str:
+        if shared:
+            (host / "agent_defaults.yaml").write_text(
+                "image: {policies: [host/core.md]}\nslot:\n  config: host/agents/{agent}/agens-config.json\n"
+                "  prompts:\n  - {case: hello, kind: talk, text: 'Hi {Agent}'}\n"
+                "  secrets: {SHARED: /wrong}\nlive:\n  secrets: {SHARED_LIVE: /wrong}\n")
+            (host / "agens-defaults.json").write_text(
+                '{"health_path": "/run/{agent}/health.json", "leads": {"tracks": [{"number": 7}]}, '
+                '"bash": {"timeout_s": 5, "workdir": "/work"}}')
+        for agent in agents:
+            folder = host / "agents" / agent
+            manifest = f"name: {agent}\nslot:\n  secrets: {{KEY: /{agent}/key}}\n"
+            if not shared:
+                manifest += f"  config: host/agents/{agent}/agens-config.json\n"
+            manifest += "  prompts:\n"
+            if not shared:
+                manifest += f"  - {{case: hello, kind: talk, text: Hi {agent.title()}}}\n"
+            manifest += f"  - {{case: own, kind: talk, text: Own {agent}}}\nlive:\n  secrets: {{LIVE: /{agent}/live}}\n"
+            if not shared:
+                manifest += "image: {policies: [host/core.md]}\n"
+            (folder / "agent.yaml").write_text(manifest)
+            own = {"state_path": f"/var/lib/{agent}/state.db", "bash": {"timeout_s": 9}}
+            if not shared:
+                own.update(leads={"tracks": [{"number": 7}]}, health_path=f"/run/{agent}/health.json",
+                           bash={"timeout_s": 9, "workdir": "/work"})
+            (folder / "agens-config.json").write_text(json.dumps(own, indent=2))
+        git(tmp_path, "add", ".")
+        git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
+        return git(tmp_path, "rev-parse", "HEAD")
+
+    full = candidate(False)
+    shared = candidate(True)
+    loaded, _ = Settings.load(config)
+    layout = loaded.layout
+
+    def inputs(sha: str, agent: str) -> tuple[dict[str, bytes], str]:
+        out = tmp_path / sha / agent
+        record = context.stage(tmp_path, sha, agent, out, layout, role=test_agent_slot.ROLE,
+                               digest=test_agent_slot.DIGEST)
+        manifest = slot.slot_manifest(tmp_path, sha, agent, layout)
+        assert manifest.secrets == {"KEY": f"/{agent}/key"}
+        assert manifest.live_secrets == {"LIVE": f"/{agent}/live"}
+        committed = context.config_document(tmp_path, sha, manifest.config, layout, agent)
+        slot.prepare_run_dir(out / "bench", config=slot.slot_config(committed, out / "role"), events=[])
+        swap.atomic_json(out / "live.json", slot.pin_role(committed, out / "role"))
+        files = {str(path.relative_to(out)): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+        return files, record["agent_inputs_sha256"]
+
+    for agent in agents:
+        assert inputs(shared, agent) == inputs(full, agent)
+
+
+def test_an_agents_own_config_named_agens_defaults_is_read_once(tmp_path: Path) -> None:
+    path = "host/assistant/agens-defaults.json"
+    (tmp_path / path).parent.mkdir(parents=True)
+    own = {"leads": {"tracks": [{"number": 7}]}}
+    (tmp_path / path).write_text(json.dumps(own))
+    git = test_agent_slot.git
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    assert context.config_document(tmp_path, sha, path, context.Layout("host"), "assistant") == own
