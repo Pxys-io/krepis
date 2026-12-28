@@ -27,8 +27,13 @@ SECRET = "sk-ant-api03-" + "planted" * 3
 MASTER = {"Authorization": "Bearer sk-smoke-master"}
 #: Codex keeps its ChatGPT login in Authorization. Its address is fixed in litellm, so the start changes it.
 CHATGPT = {"Authorization": "Bearer chatgpt-login", "x-litellm-api-key": "Bearer sk-smoke-master"}
-START = ("import sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
-         " codex.CHATGPT_API_BASE = sys.argv.pop(1); from litellm.proxy.proxy_cli import run_server; run_server()")
+#: Claude Code keeps its Claude plan's login there too. Without a key store no key has a name for the config to allow.
+PLAN = "sk-ant-oat01-" + "smoke-login"
+CLAUDE_CODE = {"Authorization": f"Bearer {PLAN}", "x-litellm-api-key": "sk-smoke-master",
+               "User-Agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "oauth-2025-04-20,smoke"}
+START = ("import os, sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
+         " codex.CHATGPT_API_BASE = os.environ['ANTHROPIC_API_BASE'] = sys.argv.pop(1);"
+         " import krepis.router_host.request_scan as scan; scan.CALLERS = scan.CALLERS and {None}; from litellm.proxy.proxy_cli import run_server; run_server()")
 ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "created_at": 1, "status": "completed",
           "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
           "output": [], "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}], "tools": [],
@@ -63,10 +68,12 @@ FORMS = [(b"multipart/form-data; boundary=b", b"a"), (b"multipart/form-data; bou
          (b"application/json, multipart/form-data; boundary=b", b"a"),
          (b"application/json; a=multipart/form-data; boundary=b", b"a")]
 received = []
+arrived = []
 
 
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
+        arrived.append({name.lower(): value for name, value in self.headers.items()})
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
         self.do_GET()
 
@@ -88,7 +95,7 @@ def check(condition, what):
     print(f"ok: {what}")
 
 
-def start(root, environment):
+def start(root, environment, **plan):
     """litellm as the unit starts it, and its address."""
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as free:
         port = free.server_port
@@ -97,7 +104,7 @@ def start(root, environment):
         "listen": {"host": "127.0.0.1", "port": port}, "secrets": {"master_key": "/x/key"}, "scan_requests": True,
         "upstreams": {LIMITED: {"address": provider, "key": "/x/limited", "budget": {"usd": 3, "per": "1d"}}},
         "inputs": {"registry": "models.yaml", "provider_rpm": "rpm.json", "proxy_settings": "settings.json"},
-        "environment": {"OPENAI_API_KEY": "x", "ANTHROPIC_API_KEY": "x", **environment}})
+        "environment": {"OPENAI_API_KEY": "x", **({} if plan else {"ANTHROPIC_API_KEY": "x"}), **environment}, **plan})
     started = []
 
     def execve(program, argv, env):
@@ -105,7 +112,7 @@ def start(root, environment):
         started.append(subprocess.Popen([sys.executable, "-c", START, provider, *argv[1:]], env=env, stdout=log, stderr=log))
         atexit.register(started[0].kill)
 
-    if not environment:
+    if not environment and not plan:
         qualify(router, root, fetch=lambda _name: "sk-smoke-master")
     serve(router, root, fetch=lambda _name: "sk-smoke-master", execve=execve)
     address = f"http://127.0.0.1:{port}"
@@ -188,4 +195,20 @@ with tempfile.TemporaryDirectory() as folder:
     check(answer.status_code == 503 and not received, "nothing is sent while the scan does not work")
     router.terminate()
     router.wait()
+    router, address = start(root, {}, claude_plan_callers=["smoke"])
+    received.clear()
+    arrived.clear()
+    route = f"{address}/anthropic/v1/messages"
+    answer = requests.post(route, params={"beta": "true"}, json=MESSAGES, headers=CLAUDE_CODE, timeout=60)
+    check(answer.ok and len(received) == 1 and SECRET not in received[0] and received[0].count("[proxy-redacted:") == 2,
+          "Claude Code's request is redacted and sent")
+    check(all(arrived[0].get(name.lower()) == value for name, value in CLAUDE_CODE.items() if name != "x-litellm-api-key"),
+          "Anthropic gets Claude Code's own login and headers")
+    check("smoke-master" not in str(arrived), "Anthropic does not get the router's key")
+    for name, value in ("Authorization", "Bearer sk-ant-api03-x"), ("User-Agent", "python-httpx"), ("x-api-key", "sk-ant-api03-x"):
+        status = requests.post(route, json=MESSAGES, headers={**CLAUDE_CODE, name: value}, timeout=60).status_code
+        check(status == 403 and len(received) == 1, f"the Claude plan with another {name}: {status}")
+    router.terminate()
+    router.wait()
     check(SECRET not in (root / "log").read_text(), "the secret is not in the router's log")
+    check(PLAN not in (root / "log").read_text(), "the Claude plan's login is not in the router's log")

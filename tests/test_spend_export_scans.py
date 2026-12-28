@@ -138,6 +138,11 @@ def test_a_name_still_served_is_not_taken_for_a_removed_one(days_later):
     assert first["calls_ungraded"] == {"requested a name the proxy config does not have": 1}
 
 
+def test_a_plan_that_still_uses_a_removed_name_leaves_its_past_day_unmeasured():
+    account, (first, _) = _grade_days(_old_name(DAY + timedelta(days=1), provider="claude-plan", spend_usd=0.0), _old_name(DAY))
+    assert account.measured(f"calls:{DAY}") and first["calls_of_removed_names"] == 1
+
+
 @pytest.mark.parametrize("gap", [{"model_served": "openai/unknown-x"}, {"attempted_fallbacks": None}])
 def test_a_removed_name_does_not_excuse_a_call_that_cannot_be_priced(gap):
     account, (first, _) = _grade_days(_old_name(DAY, **gap))

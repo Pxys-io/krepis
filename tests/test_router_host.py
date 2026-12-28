@@ -21,7 +21,7 @@ import yaml
 
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
-from krepis.router_host.settings import Deployment, Router
+from krepis.router_host.settings import PLAN_CALLERS, Deployment, Router
 
 
 @pytest.mark.parametrize("program, reason", [
@@ -416,10 +416,88 @@ def test_upstreams_for_exactly_all_the_egress_hosts_are_accepted(tmp_path: Path)
 def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
     tmp_path: Path, capfd: pytest.CaptureFixture[str],
 ) -> None:
-    doc = _set("router", upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "/x"}})
+    doc = _set("router", scan_requests=False, upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "/x"}})
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(release(tmp_path, doc))])
     assert "router: upstreams_need_scan_requests" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize(("settings", "problem"), [
+    ({"scan_requests": False}, "claude_plan_needs_scan_requests"),
+    # litellm would send its own key in place of the caller's sign-in, or that sign-in to another address.
+    ({"environment": {"ANTHROPIC_API_KEY": "x"}}, "claude_plan_and_anthropic"),
+    ({"environment": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}}, "claude_plan_and_anthropic")])
+def test_a_claude_plan_is_never_unscanned_or_replaced_by_a_key(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], settings: dict[str, object], problem: str,
+) -> None:
+    doc = _set("router", claude_plan_callers=["builder"], **settings)
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(release(tmp_path, doc))])
+    assert f"router: {problem}" in capfd.readouterr().err
+
+
+def test_the_scan_learns_who_may_use_the_claude_plan_and_by_default_nobody_may(tmp_path: Path) -> None:
+    off, on = (loaded(release(tmp_path / name, _set("router", **more)))[0]
+               for name, more in (("off", {}), ("on", {"claude_plan_callers": ["builder", "other"]})))
+    assert PLAN_CALLERS not in host._litellm_environment(off)
+    assert host._litellm_environment(on)[PLAN_CALLERS] == "builder,other"
+
+
+PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-fake"),
+        (b"x-litellm-api-key", b"sk-ours")]
+
+
+@pytest.mark.parametrize(("callers", "method", "path", "headers", "served"), [
+    ({"builder"}, "POST", "/anthropic/v1/messages", PLAN, True),
+    (set(), "POST", "/anthropic/v1/messages", PLAN, False),
+    ({"builder"}, "PUT", "/anthropic/v1/messages", PLAN, False),
+    ({"builder"}, "POST", "/anthropic/v1/messages/count_tokens", PLAN, False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", [(b"user-agent", b"python-httpx/1"), *PLAN[1:]], False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", [PLAN[0], (b"authorization", b"Bearer sk-ant-api03-fake")], False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", [*PLAN, (b"X-Api-Key", b"sk-ant-api03-fake")], False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", [*PLAN, PLAN[1]], False),
+    ({"builder"}, "POST", "/anthropic/v1/messages", PLAN[:1], False),
+], ids=["claude code", "switched off", "another method", "a route that is not scanned", "another program", "an API key",
+        "an API key beside it", "two sign-ins", "no sign-in"])
+def test_only_claude_code_with_a_plan_sign_in_reaches_the_plan(
+    monkeypatch: pytest.MonkeyPatch, callers: set[str], method: str, path: str, headers: list[tuple[bytes, bytes]], served: bool,
+) -> None:
+    from krepis.router_host import request_scan
+
+    monkeypatch.setattr(request_scan, "CALLERS", frozenset(callers))
+    passed: list[object] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: object, *_: object) -> None:
+        passed.append(scope)
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": method, "path": path, "headers": [*headers, (b"content-type", b"application/json")]}
+    asyncio.run(request_scan._Gate(app)(scope, cast("Any", None), send))
+    assert (bool(passed), [message["status"] for message in sent[:1]]) == ((True, []) if served else (False, [403]))
+
+
+@pytest.mark.parametrize(("callers", "alias", "allowed"), [
+    ({"builder"}, "builder", True), ({"builder"}, "other", False), ({"builder"}, None, False), (set(), "builder", False)])
+def test_only_a_named_app_uses_the_claude_plan(
+    monkeypatch: pytest.MonkeyPatch, callers: set[str], alias: str | None, allowed: bool,
+) -> None:
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_OK, DLPVerdict
+
+    scanned: list[object] = []
+    monkeypatch.setattr(request_scan, "CALLERS", frozenset(callers))
+    monkeypatch.setattr(request_scan, "_redact", lambda data, _: scanned.append(data) or DLPVerdict(DLP_OK, "", 0.0, 1.0))
+    key, data = SimpleNamespace(request_route="/anthropic/v1/messages", key_alias=alias), {"model": "m"}
+    ask = request_scan.scan.async_pre_call_hook(cast("Any", key), cast("Any", None), data, "pass_through_endpoint")
+    if allowed:
+        assert asyncio.run(ask) is data and scanned == [data]
+    else:
+        with pytest.raises(request_scan.Refusal) as refused:
+            asyncio.run(ask)
+        assert refused.value.status_code == 403 and not scanned
 
 
 def _speaks_anthropic(doc: Any, _: Path) -> None:
@@ -577,7 +655,7 @@ def test_the_real_litellm_must_accept_every_deployment(
     programs(litellm=0, python=0)
     # The suite's litellm has no proxy: router_scan_smoke.py loads the config with the one that is released.
     (tmp_path / "bin" / "python").write_text(
-        f'#!/bin/sh\ncase "$3" in *ProxyConfig*) exit 0;; esac\nexec {sys.executable} "$@"\n')
+        f'#!/bin/sh\ncase "$3" in *ProxyConfig*|*request_scan*) exit 0;; esac\nexec {sys.executable} "$@"\n')
     config = release(tmp_path)
     damage(config.parent)
     assert main(["qualify", "--config", str(config)]) == code
@@ -597,10 +675,10 @@ def test_a_release_qualifies_only_if_its_programs_run(
     assert "LEAKED" not in "".join(capfd.readouterr())
 
 
-def test_the_scan_switch_adds_the_scan_and_nothing_else_and_a_broken_scanner_is_never_activated(
+def test_a_router_scans_unless_told_not_to_and_a_broken_scanner_is_never_activated(
     tmp_path: Path, programs: Callable[..., Path],
 ) -> None:
-    off, on = release(tmp_path / "off"), release(tmp_path / "on", _set("router", scan_requests=True))
+    off, on = release(tmp_path / "off", _set("router", scan_requests=False)), release(tmp_path / "on")
     generated = [yaml.safe_load(host.proxy_config(loaded(config)[0], off.parent)) for config in (off, on)]
     assert generated[1]["litellm_settings"].pop("callbacks") == ["krepis.router_host.request_scan.scan"]
     assert generated[0] == generated[1]
