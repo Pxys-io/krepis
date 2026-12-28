@@ -224,6 +224,7 @@ def _plan_models(registry: Path) -> list[dict[str, object]]:
     leads nowhere, so neither a call that gets past the scan's refusal, as a fallback does, nor litellm's own health
     check reaches Anthropic."""
     document = model_registry.load_registry(registry)
+    live = document.live_models
     keywords = {name: model_registry.Keyword.model_validate(entry)
                 for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items()}
     return [{"model_name": name + PLAN_MODEL, "model_info": {"mode": PLAN_MODE},
@@ -231,7 +232,7 @@ def _plan_models(registry: Path) -> list[dict[str, object]]:
              "litellm_params": {"model": f"anthropic/claude-plan/{keyword.versions[0].model}",
                                 "api_base": "http://127.0.0.1:1",  # where nothing listens
                                 "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}}
-            for name, keyword in keywords.items() if document.models[name].get("provider") == "anthropic"]
+            for name, keyword in keywords.items() if live.get(name, {}).get("provider") == "anthropic"]
 
 
 def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:
