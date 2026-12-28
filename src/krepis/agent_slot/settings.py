@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, model_validator
 
@@ -323,8 +323,9 @@ def deployment_document(path: Path) -> dict[str, object]:
         document["live"] = {agent: with_defaults(shared, mapping(own, "a live block"), agent)
                             for agent, own in mapping(document.get("live"), "live").items()}
     layout_value = document.get("layout")
-    if isinstance(layout_value, dict) and isinstance(layout_value.get("agents_dir"), str):
-        layout = Layout(agents_dir=layout_value["agents_dir"])
+    agents_dir = cast(dict[str, object], layout_value).get("agents_dir") if isinstance(layout_value, dict) else None
+    if isinstance(agents_dir, str):
+        layout = Layout(agents_dir=agents_dir)
         missing = missing_shared_defaults(path, document, layout)
         if missing:
             raise ValueError("shared defaults present in git are missing from the release: " + ", ".join(missing))

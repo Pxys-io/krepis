@@ -193,8 +193,8 @@ def _file_defaults_git(repo: Path, commit: str, paths: tuple[str, ...],
 def product_folder(document: dict[str, object]) -> str | None:
     """The product's folder in its checkout, from `deploy.source.config`."""
     deploy = document.get("deploy")
-    source = deploy.get("source") if isinstance(deploy, dict) else None
-    configured = source.get("config") if isinstance(source, dict) else None
+    source = cast(dict[str, object], deploy).get("source") if isinstance(deploy, dict) else None
+    configured = cast(dict[str, object], source).get("config") if isinstance(source, dict) else None
     if not isinstance(configured, str) or not configured:
         return None
     return PurePosixPath(configured).parent.as_posix()
@@ -288,7 +288,7 @@ def _deployment_git_roots(config_path: Path, document: dict[str, object]) -> lis
 
     add(config_path.absolute().parent)
     deploy = document.get("deploy")
-    root_value = deploy.get("root") if isinstance(deploy, dict) else None
+    root_value = cast(dict[str, object], deploy).get("root") if isinstance(deploy, dict) else None
     if isinstance(root_value, str) and root_value:
         add(Path(root_value) / "source")
         add(Path(root_value))
