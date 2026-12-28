@@ -58,9 +58,9 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
       const body = JSON.parse(Buffer.concat(chunks));
       const status = statuses[Math.min(requests.length, statuses.length - 1)];
       requests.push({ path: request.url, headers: request.headers, body });
-      if (status === 'lost') {
+      if (status === 'lost' || status === 'open') {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
-        response.write('event: message_start\ndata: ' + JSON.stringify(events[0]) + '\n\n', () => response.destroy());
+        response.write('event: message_start\ndata: ' + JSON.stringify(events[0]) + '\n\n', () => status === 'lost' && response.destroy());
       } else if (status !== 200) {
         response.writeHead(status, { 'content-type': 'application/json', 'retry-after': '60' });
         response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key } }));
@@ -218,4 +218,16 @@ test('tries again when the model is overloaded for a moment', async (t) => {
 test('a model whose answers always stop halfway is down', async (t) => {
   const { prompt } = await fixture(t, { statuses: ['lost'] });
   assert.equal((await prompt()).error?.code, -32005);
+});
+
+test('a prompt that is cancelled in the middle of an answer is cancelled, however often', async (t) => {
+  const { child, prompt, requests, session } = await fixture(t, { statuses: ['open'] });
+  const params = { sessionId: session.result.sessionId };
+  for (let round = 1; round <= 4; round++) {
+    const answer = prompt();
+    while (requests.length < round) await delay(25);
+    await delay(200);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params }) + '\n');
+    assert.equal((await answer).result?.stopReason, 'cancelled', 'round ' + round);
+  }
 });
