@@ -1,0 +1,13 @@
+{
+  "name": "krepis-agent",
+  "version": "0.1.0",
+  "description": "Agent Client Protocol connector for krepis models",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.119.2"
+  }
+}
