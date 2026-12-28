@@ -1463,7 +1463,7 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     assert run(morning, "a", "d") == (0, None, [(["d"], ["a"])])
     assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
     # A history that the container broke is started anew, and not a reason to stop for good.
-    (inputs / "sweep.given.json").write_text("{")
+    (inputs / "sweep.given.json").write_text("[" * 200_000)
     assert run(morning, "a") == (0, None, [(["a"], [])])
     assert run(morning, "a") == (0, None, [])
     # A record of another shape is not a quiet day, and neither is none.

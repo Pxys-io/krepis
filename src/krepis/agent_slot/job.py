@@ -182,7 +182,10 @@ def local_date(calendar: str, now: datetime) -> str:
 
 def listed(data: bytes, name: str, kind: type) -> tuple[dict[str, object], list[object]]:
     """A JSON object and its list `name`, whose entries are all of `kind`; ValueError for anything else."""
-    document = cast(object, json.loads(data))
+    try:
+        document = cast(object, json.loads(data))
+    except RecursionError:
+        raise ValueError("nested too deep") from None
     entries = cast(dict[str, object], document).get(name) if isinstance(document, dict) else None
     if not isinstance(entries, list) or not all(isinstance(entry, kind) for entry in cast(list[object], entries)):
         raise ValueError(f"needs a list named {name}")
@@ -243,7 +246,7 @@ class Rows:
             agent_folder.write(folder, name, data)
 
     def give(self) -> None:
-        self._write(f"{self.job}.new.json", json.dumps({"new": self.new, "known": self.known}, indent=1).encode())
+        self._write(f"{self.job}.new.json", json.dumps({"new": self.new, "known": self.known}).encode())
 
     def given(self) -> None:
         self._write(f"{self.job}.given.json", self.record)
