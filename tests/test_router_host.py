@@ -82,7 +82,6 @@ def document() -> dict[str, object]:
         },
         "systemd": {
             "config_path": "/srv/example/current/config/config.yaml",
-            "deploy_memory": {"high": "90M", "max": "95M"},
             "restart_metric": {
                 "aws": "/usr/bin/aws",
                 "namespace": "Example/Router",
@@ -219,18 +218,13 @@ def test_a_refused_argument_is_not_repeated(capsys: pytest.CaptureFixture[str]) 
     assert "LEAKED" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("section, field, found", [
-    ("router", "user", "router.user: missing"), ("systemd", "deploy_memory", "deployer_not_stated_once"),
-])
-def test_a_missing_field_is_refused_by_name(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str, field: str, found: str,
-) -> None:
+def test_a_missing_field_is_refused_by_name(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     doc = document()
-    del cast("dict[str, object]", doc[section])[field]
+    del cast("dict[str, object]", doc["router"])["user"]
     config = release(tmp_path, doc)
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config)])
-    assert found in capsys.readouterr().err
+    assert "router.user: missing" in capsys.readouterr().err
 
 
 class Exec(Exception):

@@ -19,7 +19,6 @@ from krepis.agent_slot.settings import LocalDsn, StrictModel, UnitPath
 from krepis.host_units import Deploy
 from krepis.model_registry import Host
 from krepis.strict_config import yaml_document
-from krepis.unit_memory import Memory
 
 #: An SSM parameter NAME. The value is resolved at start and never stored.
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
@@ -173,7 +172,6 @@ class RestartMetric(StrictModel):
 
 class Systemd(StrictModel):
     config_path: UnitPath = Field(description="This file in the active release.")
-    deploy_memory: Memory | None = Field(default=None, description="Until the product sets deploy.deploy_unit.")
     restart_s: Seconds = 10
     timeout_start_s: Seconds = Field(default=600, description="Until litellm listens.")
     timeout_stop_s: Seconds = Field(default=300, description="How long a stop may drain before litellm is killed.")
@@ -184,11 +182,6 @@ class Deployment(StrictModel):
     deploy: Deploy
     router: Router
     systemd: Systemd
-
-    @model_validator(mode="after")
-    def _one_deployer(self) -> Deployment:
-        self.deploy.written_once(self.systemd.deploy_memory)
-        return self
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
