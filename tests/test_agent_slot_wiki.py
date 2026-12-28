@@ -309,3 +309,133 @@ def test_a_key_repository_reached_through_a_symlink_into_a_live_mount_is_refused
     calls, _, command = runner(config, mounts)
     status, line, _ = go((settings, inside, config, mounts), command)
     assert (status, line["reason"], runs(calls)) == (1, "wiki_key_repo_refused", [])
+
+
+def _snapshot_store(old=None):
+    import io
+
+    class Store:
+        def __init__(self):
+            self.old = old
+            self.puts = []
+
+        def get_object(self, *, Bucket, Key):
+            if self.old is None:
+                raise KeyError(Key)
+            return {"Body": io.BytesIO(json.dumps(self.old).encode())}
+
+        def put_object(self, **kwargs):
+            self.puts.append((kwargs, json.loads(kwargs["Body"])))
+
+    return Store()
+
+
+def _snapshot_runner(config, mounts, role, pages, *, commit, committed_at, code=0):
+    from pathlib import Path
+
+    binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
+                        {"Destination": "/etc/agent/config.json", "Source": str(config), "RW": False},
+                        {"Destination": "/etc/agent/role", "Source": str(role), "RW": False},
+                        {"Destination": secret_files.MOUNT, "Source": "/run/live-credentials", "RW": False}])
+
+    def command(argv, *, timeout):
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
+        if argv[1] == "rm":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        root = None
+        for part in argv:
+            if part.startswith("--volume="):
+                host, destination, _mode = part.removeprefix("--volume=").rsplit(":", 2)
+                if destination == wiki.SNAPSHOT_MOUNT:
+                    root = Path(host)
+        assert root is not None
+        for relative, text in pages.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return subprocess.CompletedProcess(argv, code, f"{commit}\n{committed_at}\n", "")
+
+    return command
+
+
+def _go_snapshot(setup, tmp_path, command, store):
+    settings, deployment, _, mounts = setup
+
+    def mount(directory):
+        mounts.write_text(mounts.read_text() + f"{secret_files.MEMORY_FS} {directory} {secret_files.MEMORY_FS} rw 0 0\n")
+
+    def release(directory):
+        mounts.write_text("".join(line + "\n" for line in mounts.read_text().splitlines()
+                                  if line.split()[1] != str(directory)))
+
+    return wiki.snapshot(settings=settings, agent=AGENT, deployment=deployment, command=command,
+                         resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=store,
+                         now=datetime(2026, 12, 27, 9, 23, tzinfo=timezone.utc), mounts=str(mounts),
+                         identity=lambda _: (os.getuid(), os.getgid()))
+
+
+def test_snapshot_reads_hand_merged_page(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = tmp_path / "role"
+    role.mkdir()
+    pages = {
+        "index.md": "---\nname: Index\ndescription: Shared page\nupdated: 2026-12-27T08:00:00Z\n---\n# Shared\n\nBody.\n",
+        "experts/assistant/notes.md": "---\nname: Notes\ndescription: Assistant notes\nupdated: 2026-12-26\n---\nAssistant body.\n",
+    }
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, pages, commit="a" * 40,
+                               committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["event"], line["outcome"]) == (0, "wiki_snapshot", "uploaded")
+    assert line["commit"] == "a" * 40 and line["pages"] == 2
+    [(put, document)] = store.puts
+    assert put["Key"] == "checks/wiki/snapshot.json"
+    assert document == {
+        "schema": 1,
+        "commit": "a" * 40,
+        "committed_at": "2026-12-27T08:00:00+00:00",
+        "generated_at": "2026-12-27T09:23:00Z",
+        "pages": [
+            {"path": "experts/assistant/notes.md", "name": "Notes", "description": "Assistant notes",
+             "updated": "2026-12-26", "body": "Assistant body.\n"},
+            {"path": "index.md", "name": "Index", "description": "Shared page",
+             "updated": "2026-12-27T08:00:00Z", "body": "# Shared\n\nBody.\n"},
+        ],
+    }
+
+
+@pytest.mark.skipif(__import__("shutil").which("gitleaks") is None, reason="gitleaks not on PATH")
+def test_snapshot_scan_refuses_secret(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = tmp_path / "role"
+    role.mkdir()
+    (role / context.WIKI_SCAN_RULES).write_text(
+        'title = "wiki test"\n[[rules]]\nid = "test-secret"\ndescription = "test"\n'
+        "regex = '''secret-token-[0-9]{4}'''\n", encoding="utf-8")
+    secret = "secret-" + "token-1234"
+    pages = {"index.md": f"---\nname: Index\n---\n{secret}\n"}
+    old = {"schema": 1, "commit": "old", "committed_at": "2026-12-26T08:00:00+00:00",
+           "generated_at": "2026-12-26T09:00:00Z", "pages": []}
+    store = _snapshot_store(old)
+    command = _snapshot_runner(config, mounts, role, pages, commit="b" * 40,
+                               committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"], line["pages"]) == (
+        1, "refused", "wiki_snapshot_refused", 1)
+    assert store.puts == []
+
+
+def test_snapshot_unchanged_skips(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = tmp_path / "role"
+    role.mkdir()
+    old = {"schema": 1, "commit": "c" * 40, "committed_at": "2026-12-27T08:00:00+00:00",
+           "generated_at": "2026-12-27T09:00:00Z", "pages": []}
+    store = _snapshot_store(old)
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="c" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"], line["pages"]) == (
+        0, "unchanged", "wiki_snapshot_unchanged", 1)
+    assert store.puts == []

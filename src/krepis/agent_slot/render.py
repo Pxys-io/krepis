@@ -213,6 +213,7 @@ WantedBy=timers.target
     tmpfiles = directory.parent / "tmpfiles.d"
     for folder in (directory, sysusers, tmpfiles):
         folder.mkdir(parents=True, exist_ok=True)
+    snapshot_agent = next((name for name, agent in sorted(deployment.live.items()) if agent.wiki is not None), None)
     for name, agent in sorted(deployment.live.items()):
         state = PurePosixPath(agent.state).parent
         if len(state.parts) < 3 or state == PurePosixPath("/var/lib") or ".." in state.parts:
@@ -227,7 +228,8 @@ WantedBy=timers.target
 
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-                             registry=unit.failure_registry, limits=unit.health_memory)
+                             registry=unit.failure_registry, limits=unit.health_memory,
+                             snapshot=name == snapshot_agent)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -237,7 +239,7 @@ WantedBy=timers.target
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
+                failure_page: str, registry: str, limits: Memory, snapshot: bool = False) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
@@ -299,7 +301,7 @@ StandardError=journal
                                     failure_page=failure_page, registry=registry, limits=limits)
     if agent.wiki is not None:
         units += wiki_units(agent.wiki.minute, agent=name, python=python, config=config, path=path,
-                            failure_page=failure_page, registry=registry, limits=limits)
+                            failure_page=failure_page, registry=registry, limits=limits, snapshot=snapshot)
     if agent.inputs is not None:
         units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
                              registry=registry, limits=limits)
@@ -380,10 +382,11 @@ WantedBy=timers.target
 
 
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
-               registry: str, limits: Memory) -> list[tuple[str, str]]:
+               registry: str, limits: Memory, snapshot: bool = False) -> list[tuple[str, str]]:
     """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
     in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
+    snapshot_step = f"ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent} --snapshot\n" if snapshot else ""
     service = f"""[Unit]
 Description=Agent {agent}: wiki consolidation
 Wants=network-online.target
@@ -393,7 +396,7 @@ BindsTo={network.GUARD_UNIT}
 [Service]
 Type=oneshot
 ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent}
-Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+{snapshot_step}Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
 ExecStopPost=-{python} -m krepis.agent_slot.wiki {config} --agent {agent} --cleanup
 ExecStopPost=-{failure_page} wiki {config} --agent {agent}

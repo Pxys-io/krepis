@@ -40,13 +40,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
+import yaml
 from krepis.safe_arguments import ArgumentParser
 
 from . import lead, network, secret_files, slot
@@ -61,7 +64,7 @@ if TYPE_CHECKING:
 MIRROR = "wiki.git"
 #: The deploy key and known hosts file names on the step's ramfs.
 KEY, KNOWN_HOSTS = "WIKI_DEPLOY_KEY", "KNOWN_HOSTS"
-STEPS = ("sync", "publish", "consolidate", "push")
+STEPS = ("sync", "publish", "consolidate", "push", "snapshot")
 #: A git step talks to one remote; consolidation makes one model call per inbox.
 GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
@@ -129,8 +132,17 @@ for try in 1 2 3; do
   follow "$repo" refs/remotes/origin/main
 done
 exit 1"""
+SNAPSHOT = """set -eu
+target=$1 remote=$2
+git clone --quiet --single-branch --branch main "$remote" "$target"
+commit=$(git -C "$target" rev-parse HEAD)
+committed=$(git -C "$target" show -s --format=%cI HEAD)
+printf '%s\n%s\n' "$commit" "$committed"
+"""
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
+#: Where the read-only snapshot checkout appears in its step container.
+SNAPSHOT_MOUNT = "/snapshot"
 DIVERGED = 3
 
 
@@ -195,11 +207,278 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
     return paths[0], paths[1]
 
 
+class _FrontMatterLoader(yaml.SafeLoader):
+    """YAML front matter with timestamps kept as the strings the page wrote."""
+
+
+_FrontMatterLoader.yaml_implicit_resolvers = {
+    key: [(tag, regexp) for tag, regexp in value if tag != "tag:yaml.org,2002:timestamp"]
+    for key, value in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def _front_matter(text: str) -> tuple[dict[str, object], str]:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            try:
+                loaded = cast(object, yaml.load("".join(lines[1:index]), Loader=_FrontMatterLoader))
+            except yaml.YAMLError:
+                loaded = {}
+            meta = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+            return meta, "".join(lines[index + 1:])
+    return {}, text
+
+
+def _text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (datetime,)):
+        return value.isoformat()
+    return str(value)
+
+
+def _page_files(root: Path) -> list[tuple[str, Path]]:
+    files: list[tuple[str, Path]] = []
+    candidates = list(root.glob("*.md"))
+    experts = root / "experts"
+    if experts.is_dir():
+        candidates += list(experts.rglob("*.md"))
+    for path in candidates:
+        relative = path.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts) or not path.is_file():
+            continue
+        files.append((relative.as_posix(), path))
+    return sorted(files)
+
+
+def _wiki_files(folder: Path) -> tuple[Path, list[tuple[str, Path]]]:
+    files = _page_files(folder)
+    if files:
+        return folder, files
+    # A checkout placed one level below the mount (for example a named work folder) is read from its own root.
+    for child in sorted(path for path in folder.iterdir() if path.is_dir() and not path.name.startswith(".")):
+        nested = _page_files(child)
+        if nested:
+            return child, nested
+    return folder, files
+
+
+def pages(root: Path) -> list[dict[str, object]]:
+    """Every wiki Markdown page, with its front matter lifted out and its body kept as Markdown."""
+    _, files = _wiki_files(root)
+    result: list[dict[str, object]] = []
+    for relative, path in files:
+        meta, body = _front_matter(path.read_text(encoding="utf-8"))
+        result.append({
+            "path": relative,
+            "name": _text(meta.get("name")),
+            "description": _text(meta.get("description")),
+            "updated": _text(meta.get("updated")),
+            "body": body,
+        })
+    return result
+
+
+def scan(folder: Path, rules: Path | None) -> int:
+    """Scan every page with the wiki's gitleaks rules; gitleaks exits 1 when it finds something."""
+    argv = ["gitleaks", "detect", "--no-git", "--source", str(folder), "--redact", "--no-banner",
+            "--exit-code", "1"]
+    if rules is not None:
+        argv += ["--config", str(rules)]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, check=False,
+                                cwd=str(rules.parent) if rules is not None else None)
+    except OSError:
+        return 2
+    return result.returncode
+
+
+def _snapshot_body(s3: slot.ObjectStore, settings: Settings) -> dict[str, object] | None:
+    try:
+        response = s3.get_object(Bucket=settings.bucket, Key=settings.check_path("wiki/snapshot.json"))
+        body = cast(object, response.get("Body"))
+        if hasattr(body, "read"):
+            body = cast(BinaryIO, body).read()
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        if not isinstance(body, str):
+            return None
+        loaded = cast(object, json.loads(body))
+        return cast(dict[str, object], loaded) if isinstance(loaded, dict) else None
+    except Exception:  # noqa: BLE001 - no old snapshot is the same as a new one
+        return None
+
+
+def _git_value(folder: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, check=False)
+    except OSError:
+        return ""
+    return result.stdout.strip().splitlines()[0] if result.returncode == 0 and result.stdout.strip() else ""
+
+
+def snapshot(*, settings: Settings, agent: str, deployment: LiveSettings, command: Runner,
+             resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
+             s3: slot.ObjectStore, now: datetime, mounts: str = "/proc/self/mounts",
+             identity: Callable[[str], tuple[int, int]] | None = None,
+             build: object = None) -> tuple[int, dict[str, object]]:
+    """Read the wiki remote's main branch, scan every page and upload one JSON snapshot; never writes the wiki."""
+    _ = build
+    from . import context as ctx
+
+    wiki = deployment.wiki
+    event: dict[str, object] = {"event": "wiki_snapshot", "agent": agent}
+
+    def failed(reason: str, **detail: object) -> tuple[int, dict[str, object]]:
+        return 1, {**event, "outcome": "error", "reason": reason, **detail}
+
+    if wiki is None:
+        return failed("wiki_not_configured")
+    live = lead.live_container(settings, deployment, command)
+    if live is None:
+        return failed("container_not_running")
+    image, _, mounts_seen = live
+    sources = {destination: source for destination, (source, _) in mounts_seen.items()}
+    key_repo = Path(wiki.key_repo).resolve()
+    if any(key_repo == resolved or resolved in key_repo.parents or key_repo in resolved.parents
+           for resolved in (Path(source).resolve() for source, _ in mounts_seen.values())):
+        return failed("wiki_key_repo_refused")
+    uid, gid = (identity or lead.account)(deployment.account)
+    try:
+        Path(wiki.key_repo).mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chown(wiki.key_repo, uid, gid)
+    except OSError as error:
+        return failed("wiki_key_repo_unwritable", error_type=type(error).__name__)
+    rules = None
+    role_source = sources.get(slot.ROLE_DIR)
+    if role_source is not None:
+        candidate = Path(role_source) / ctx.WIKI_SCAN_RULES
+        if candidate.is_file():
+            rules = candidate
+
+    key = {KEY: wiki.key}
+    hosts = {KNOWN_HOSTS: "".join(f"{line}\n" for line in wiki.known_hosts)}
+    git_env = {"GIT_SSH_COMMAND": ssh_command(lead.LEAD_MOUNT), "HOME": "/tmp", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}
+    with tempfile.TemporaryDirectory(prefix="wiki-snapshot-") as temporary:
+        folder = Path(temporary)
+        try:
+            if os.geteuid() == 0 or (uid, gid) == (os.getuid(), os.getgid()):
+                os.chown(folder, uid, gid)
+        except OSError:
+            pass
+        directory, box = credential_dir(agent, "snapshot"), container(agent, "snapshot")
+        if not lead.remove_container(command, settings.podman, box):
+            return failed("stale_container", step="snapshot")
+        fetched: subprocess.CompletedProcess[str] | None = None
+        early: tuple[int, dict[str, object]] | None = None
+        cleanup: list[str] = []
+        try:
+            try:
+                secret_files.write(directory, key, resolve, uid=uid, gid=gid, mounts=mounts, mount=mount, files=hosts)
+            except secret_files.Refused as error:
+                left = secret_files.remove(directory, mounts=mounts, release=release)
+                early = failed("credentials_unavailable", step="snapshot",
+                               detail="; ".join([str(error), *left])[:200])
+            else:
+                argv = [settings.podman, "run", "--rm", f"--name={box}", f"--timeout={GIT_TIMEOUT_S}", "--pull=never",
+                        f"--network={network.BRIDGE}", "--read-only", "--cap-drop=all",
+                        "--security-opt=no-new-privileges",
+                        f"--userns=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1",
+                        f"--volume={folder}:{SNAPSHOT_MOUNT}:rw",
+                        f"--volume={directory}:{lead.LEAD_MOUNT}:ro",
+                        *(f"--env={k}={v}" for k, v in secret_files.file_bindings(list(key), lead.LEAD_MOUNT).items()),
+                        *(f"--env={k}={v}" for k, v in sorted(git_env.items())),
+                        "--entrypoint=/bin/sh", image, "-c", SNAPSHOT, "snapshot", SNAPSHOT_MOUNT, wiki.remote]
+                try:
+                    fetched = command(argv, timeout=GIT_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    early = failed("wiki_snapshot_failed", detail="wiki_step_timeout", step="snapshot")
+        finally:
+            cleanup = [] if lead.remove_container(command, settings.podman, box) else ["the container was not removed"]
+            cleanup += secret_files.remove(directory, mounts=mounts, release=release)
+        if cleanup:
+            return failed("credential_cleanup_failed", step="snapshot", detail="; ".join(cleanup)[:200])
+        if early is not None:
+            return early
+        assert fetched is not None
+        if fetched.returncode == 1:
+            return failed("wiki_snapshot_refused")
+        if fetched.returncode != 0:
+            return failed("wiki_snapshot_failed", exit_code=fetched.returncode,
+                          git_error=slot.error_lines(fetched)[:400])
+        lines = [line.strip() for line in (fetched.stdout or "").splitlines() if line.strip()]
+        commit = lines[0] if lines else _git_value(folder, "rev-parse", "HEAD")
+        committed_at = lines[1] if len(lines) > 1 else _git_value(folder, "show", "-s", "--format=%cI", "HEAD")
+        if " " in commit and "\t" not in commit:
+            commit, rest = commit.split(None, 1)
+            if not committed_at:
+                committed_at = rest
+        if not commit:
+            return failed("wiki_snapshot_failed", detail="commit unreadable")
+        committed_at = committed_at or now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        _, files = _wiki_files(folder)
+        entries: list[dict[str, object]] = []
+        for relative, path in files:
+            meta, body = _front_matter(path.read_text(encoding="utf-8"))
+            entries.append({
+                "path": relative,
+                "name": _text(meta.get("name")),
+                "description": _text(meta.get("description")),
+                "updated": _text(meta.get("updated")),
+                "body": body,
+            })
+        key_name = settings.check_path("wiki/snapshot.json")
+        old = _snapshot_body(s3, settings)
+        if old is not None and old.get("commit") == commit:
+            return 0, {**event, "commit": commit, "pages": len(entries), "outcome": "unchanged",
+                       "reason": "wiki_snapshot_unchanged"}
+        with tempfile.TemporaryDirectory(prefix="wiki-scan-") as scanning:
+            scan_root = Path(scanning)
+            for relative, path in files:
+                target = scan_root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+            scan_code = scan(scan_root, rules)
+            if scan_code == 1:
+                return 1, {**event, "commit": commit, "pages": len(entries), "outcome": "refused",
+                           "reason": "wiki_snapshot_refused"}
+            if scan_code != 0:
+                return failed("wiki_snapshot_scan_failed", commit=commit, pages=len(entries))
+        document: dict[str, object] = {
+            "schema": 1,
+            "commit": commit,
+            "committed_at": committed_at,
+            "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "pages": entries,
+        }
+        try:
+            s3.put_object(Bucket=settings.bucket, Key=key_name, Body=json.dumps(document).encode("utf-8"),
+                          ContentType="application/json")
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            return failed("wiki_snapshot_upload_failed", error_type=type(error).__name__,
+                          commit=commit, pages=len(entries))
+        return 0, {**event, "commit": commit, "pages": len(entries), "outcome": "uploaded"}
+
+
+_snapshot = snapshot
+snapshot_run = snapshot
+
+
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Runner,
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
-        identity: Callable[[str], tuple[int, int]] | None = None) -> tuple[int, dict[str, object]]:
+        identity: Callable[[str], tuple[int, int]] | None = None,
+        snapshot: bool = False) -> tuple[int, dict[str, object]]:
     """One hour's run: its exit status and the structured line `main` prints."""
+    if snapshot:
+        return _snapshot(settings=settings, agent=agent, deployment=deployment, command=command, resolve=resolve,
+                         mount=mount, release=release, s3=s3, now=now, mounts=mounts, identity=identity, build=build)
     wiki = deployment.wiki
     event: dict[str, object] = {"event": "agent_wiki", "agent": agent, "check_id": check_id(agent)}
 
@@ -352,6 +631,8 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
+    parser.add_argument("--snapshot", action="store_true",
+                        help="read the wiki remote's main and upload the console snapshot")
     parser.add_argument("--cleanup", action="store_true",
                         help="the unit's stop hook: remove every step's container and credential ramfs")
     args = parser.parse_args(argv)
@@ -371,14 +652,20 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     deployment = agents.get(args.agent)
     if deployment is None or deployment.wiki is None:
         parser.refuse("a live agent with a wiki is required")
-    store, build = s3 or slot.s3_client(settings.region), load_builder()
-    status, line = run(settings=settings, agent=args.agent, deployment=deployment, command=slot.run_command,
-                       resolve=partial(secret_files.ssm_secret, region=settings.region),
-                       mount=partial(secret_files.mount_ramfs, binary=settings.mount),
-                       release=partial(secret_files.unmount, binary=settings.umount),
-                       s3=store, build=build, now=datetime.now(timezone.utc))
-    failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
-                                     unit="wiki", s3=store, build=build)
+    store = s3 or slot.s3_client(settings.region)
+    resolve = partial(secret_files.ssm_secret, region=settings.region)
+    mount = partial(secret_files.mount_ramfs, binary=settings.mount)
+    release = partial(secret_files.unmount, binary=settings.umount)
+    now = datetime.now(timezone.utc)
+    if args.snapshot:
+        status, line = snapshot(settings=settings, agent=args.agent, deployment=deployment, command=slot.run_command,
+                                resolve=resolve, mount=mount, release=release, s3=store, now=now)
+    else:
+        build = load_builder()
+        status, line = run(settings=settings, agent=args.agent, deployment=deployment, command=slot.run_command,
+                           resolve=resolve, mount=mount, release=release, s3=store, build=build, now=now)
+        failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
+                                         unit="wiki", s3=store, build=build)
     print(json.dumps(line, sort_keys=True))
     return status
 
