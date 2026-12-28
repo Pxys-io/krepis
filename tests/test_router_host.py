@@ -428,6 +428,7 @@ def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
     ({"claude_plan_callers": [], "chatgpt_plan_callers": ["builder"], "scan_requests": False}, "plan_needs_scan_requests"),
     ({"claude_plan_callers": [], "scan_requests": False, "plan_usage": {
         "limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}}, "plan_usage_needs_scan_requests"),
+    ({"plan_usage": {"limits": "/srv/other/limits.toml", "records": {"claude": "s3:" + "//example/plan.json"}}}, "plan_usage_names_no_plan"),
     # litellm would send its own key in place of the caller's sign-in, or that sign-in to another address.
     ({"environment": {"ANTHROPIC_API_KEY": "x"}}, "claude_plan_and_anthropic"),
     ({"environment": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}}, "claude_plan_and_anthropic")])
@@ -478,7 +479,7 @@ def test_a_plan_offers_the_models_that_its_own_provider_serves_also_while_our_ac
 ) -> None:
     rows = (("claude-on", "anthropic", "v", "active"), ("claude-unfunded", "anthropic", "w", "unavailable"),
             ("claude-resold", "anthropic", "anthropic/v", "active"), ("gpt-unfunded", "openai", "responses/x", "unavailable"),
-            ("another", "deepinfra", "y", "active"))
+            ("claude-gone", "anthropic", "z", "deprecated"), ("another", "deepinfra", "y", "active"))
 
     def named(doc: Any, _: Path) -> None:
         doc["models"] += [{"id": name, "name": f"{name.title()} (API)", "model": model, "provider": provider, "route": "egress_proxy", "status": status}

@@ -232,7 +232,9 @@ def _name_models(registry: Path, served: list[dict[str, object]], plans: Collect
     offered = list[dict[str, object]]()
     entries = {row["model_name"]: row for row in served}
     for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items():
-        model = document.models[name]
+        model = document.models.get(name) or {}
+        if model.get("status") not in {"active", "unavailable"}:
+            continue
         version, title = model_registry.Keyword.model_validate(entry).versions[0], str(model["name"])
         info: dict[str, object] = {"display_name": title, "description": version.offered_as.rpartition("/")[2]}
         if row := entries.get(name):  # none while it is out of use or its provider has no key

@@ -118,9 +118,8 @@ class PlanUsage(StrictModel):
 
     limits: UnitPath = Field(description="A TOML file whose table [x-usage-line] holds `percent` and `hours`: no new work"
                              " starts above a straight line to that percentage, that many hours after the plan's week began.")
-    records: dict[Annotated[str, StringConstraints(pattern=r"^[a-z-]+$")],
-                  Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]] = Field(
-        min_length=1, description="By the mode of the plan's models, the object that the plan's meter writes.")
+    records: dict[str, Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]] = Field(
+        min_length=1, description="By plan, the object that the plan's meter writes.")
 
 
 class Router(StrictModel):
@@ -184,6 +183,8 @@ class Router(StrictModel):
             raise PydanticCustomError("plan_needs_scan_requests", "a plan's callers need scan_requests: true")
         if self.plan_usage and not self.scan_requests:
             raise PydanticCustomError("plan_usage_needs_scan_requests", "plan_usage needs scan_requests: true")
+        if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
+            raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
         if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
             raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")
