@@ -194,76 +194,117 @@ def paged(setup, tmp_path):
                                            "secret_scan_config": "/etc/agent/role/rules.toml"},
                                   "bash": {"workdir": "/var/lib/agent/work"}}))
     wiki_settings = deployment.wiki.model_copy(update={"page_stale_after_s": 10 * 86400})
-    state = tmp_path / "srv-state"
-    (state / "wiki" / "experts" / AGENT).mkdir(parents=True)
-    (state / "wiki" / "index.md").write_text("---\nname: index\ndescription: Every page\nupdated: 2026-12-26\n---\n- one\n")
-    (state / "wiki" / "experts" / AGENT / "index.md").write_text("# My field\nLast checked: 2026-12-27\n\n## My view\n")
-    return (settings, deployment.model_copy(update={"wiki": wiki_settings}), config, mounts), state
+    return (settings, deployment.model_copy(update={"wiki": wiki_settings}), config, mounts), tmp_path / "srv-state"
 
 
-def on_disk(command, state):
-    """The podman stand-in, with the state folder on disk and the refresh step's last line."""
+def printing(command, state, shown=""):
+    """The podman stand-in, with the state folder on disk and what the snapshot step prints."""
     def run(argv, *, timeout):
         result = command(argv, timeout=timeout)
         result.stdout = result.stdout.replace("/srv/state", str(state))
-        if any(part.endswith("-refresh") for part in argv) and argv[1] == "run":
-            result.stdout = '{"commit": "c0ffee", "committed_at": "2026-12-27T08:00:00Z"}\n'
+        if f"--name=agent-wiki-{AGENT}-snapshot" in argv:
+            result.stdout = shown
         return result
     return run
 
 
-def test_a_refused_own_page_pages_and_still_lets_the_console_s_copy_through(paged):
+@pytest.fixture
+def shown(tmp_path, monkeypatch):
+    """Runs the snapshot script on a real key repository holding `files`, with a scanner that accepts or refuses."""
+    def show(files, finds=False):
+        work = tmp_path / "work"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+        for name, text in files.items():
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).symlink_to(text[2:]) if text.startswith("->") else (work / name).write_text(text)
+        who = ["-c", "user.name=a", "-c", "user.email=a@example.com"]
+        subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(work), *who, "commit", "-qm", "pages"], check=True)
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(tmp_path / "key" / "wiki.git")], check=True)
+        tools = tmp_path / "bin"
+        tools.mkdir()
+        (tools / "gitleaks").write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/scan\nexit {4 if finds else 0}\n')
+        (tools / "gitleaks").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+        return subprocess.run(["sh", "-c", wiki.SHOW, "snapshot", str(tmp_path / "key"), "rules.toml"],
+                              capture_output=True, text=True, check=False)
+    return show
+
+
+def test_the_console_gets_the_scanned_commit_s_pages_and_a_refused_own_page_does_not_hold_them_back(paged, shown, tmp_path):
     setup, state = paged
-    calls, seen, command = runner(*setup[2:], codes={"page": 1})
-    status, line, stored = go(setup, on_disk(command, state), hour=10, snapshot=True)
-    assert (status, line["reason"], seen["page"]) == (1, "wiki_page_refused", [])
+    printed = shown({"index.md": "---\nname: index\ndescription: Every page\nupdated: 2026-12-26\n---\n- one\n",
+                     f"experts/{AGENT}/index.md": "# My field\nLast checked: 2026-12-27\n\n## My view\n",
+                     "rule.md": "---\nA page that opens with a rule\n", "link.md": "->/etc/hostname",
+                     "experts/README.txt": "x", "experts/loose.md": "x", "reports/neo/long.md": "x"})
+    calls, _, command = runner(*setup[2:], codes={"page": 1})
+    status, line, stored = go(setup, printing(command, state, printed.stdout), hour=10, snapshot=True)
+    assert (status, line["reason"]) == (1, "wiki_page_refused")
     page = next(argv for argv in runs(calls) if "publish-expert" in argv)
-    assert page[page.index("--file") + 1] == f"/var/lib/agent/work/{wiki.PAGE}"
-    assert stored == [{"schema": 1, "commit": "c0ffee", "committed_at": "2026-12-27T08:00:00Z",
-                       "generated_at": "2026-12-27T10:23:00+00:00", "pages": [
+    assert page[page.index(wiki.TAKE) + 2] == f"/var/lib/agent/work/{wiki.PAGE}"
+    # A page that says `gitleaks:allow` is scanned like any other.
+    assert "--ignore-gitleaks-allow" in (tmp_path / "scan").read_text()
+    [document] = stored
+    assert (document["schema"], len(document["commit"]), document["generated_at"]) == (1, 40, "2026-12-27T10:23:00+00:00")
+    assert document["pages"] == [
         {"path": f"experts/{AGENT}/index.md", "name": "My field", "description": "", "updated": "2026-12-27",
          "body": "# My field\nLast checked: 2026-12-27\n\n## My view\n"},
-        {"path": "index.md", "name": "index", "description": "Every page", "updated": "2026-12-26", "body": "- one\n"}]}]
+        {"path": "index.md", "name": "index", "description": "Every page", "updated": "2026-12-26", "body": "- one\n"},
+        {"path": "rule.md", "name": "rule.md", "description": "", "updated": "",
+         "body": "---\nA page that opens with a rule\n"}]
 
 
-@pytest.mark.parametrize("code", [wiki.SCAN_REFUSED, 0])
-def test_a_page_with_a_secret_or_a_link_out_of_the_wiki_never_reaches_the_console(paged, code):
+def test_a_page_with_a_secret_stores_nothing_for_the_console(paged, shown):
     setup, state = paged
-    if code == 0:
-        (state / "outside").write_text("private")
-        (state / "wiki" / "link.md").symlink_to(state / "outside")
-    _, _, command = runner(*setup[2:], codes={"refresh": code})
-    status, line, stored = go(setup, on_disk(command, state), hour=10, snapshot=True)
-    assert (status, line["reason"], stored) == (1, "wiki_snapshot_refused" if code else "wiki_snapshot_failed", [])
+    refused = shown({"index.md": "a secret"}, finds=True)
+    assert (refused.returncode, refused.stdout) == (wiki.SCAN_REFUSED, "")
+    _, _, command = runner(*setup[2:], codes={"snapshot": refused.returncode})
+    status, line, stored = go(setup, printing(command, state), hour=10, snapshot=True)
+    assert (status, line["reason"], stored) == (1, "wiki_snapshot_refused", [])
+
+
+def test_a_refresh_that_times_out_does_not_hide_the_failure_before_it(paged):
+    setup, state = paged
+    _, _, command = runner(*setup[2:], codes={"page": 1})
+
+    def slow(argv, *, timeout):
+        if f"--name=agent-wiki-{AGENT}-refresh" in argv:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return printing(command, state)(argv, timeout=timeout)
+
+    assert go(setup, slow, hour=10)[1]["reason"] == "wiki_page_refused"
 
 
 @pytest.mark.parametrize("days", [None, 11, 1])
 def test_an_own_page_that_was_not_published_in_time_turns_the_night_s_record_to_attention(paged, days):
     setup, state = paged
     if days is not None:
-        (state / wiki.PUBLISHED).mkdir()
+        (state / wiki.PUBLISHED).mkdir(parents=True)
         copy = state / wiki.PUBLISHED / f"{AGENT}.md"
         copy.write_text("page")
         then = datetime(2026, 12, 27, 9, 23, tzinfo=timezone.utc).timestamp() - days * 86400
         os.utime(copy, (then, then))
     _, _, command = runner(*setup[2:])
-    status, line, stored = go(setup, on_disk(command, state))
+    status, line, stored = go(setup, printing(command, state))
     fresh = days == 1
     assert (status, line.get("reason"), stored) == (
         int(not fresh), None if fresh else "wiki_page_stale", [{"status": "ok" if fresh else "attention"}])
 
 
-def test_the_own_page_goes_once_it_is_published_and_stays_when_it_was_refused(tmp_path):
+def test_an_own_page_is_published_once_and_neither_a_newer_nor_a_refused_one_is_lost(tmp_path):
     """Published again every hour, an old file would undo a person's edit of the page."""
     page = tmp_path / "index.md"
 
-    def take(*command):
-        return subprocess.run(["sh", "-c", wiki.TAKE, "page", str(page), *command], check=False).returncode
+    def take(script):
+        return subprocess.run(["sh", "-c", wiki.TAKE, "page", str(page), "sh", "-c", script, "agens"], check=False).returncode
 
-    assert take("false") == 0  # no page waits
-    page.write_text("page")
-    assert (take("false"), page.exists()) == (1, True)
-    assert (take("true"), page.exists()) == (0, False)
+    assert take("exit 1") == 0  # no page waits
+    page.write_text("one")
+    assert (take("exit 1"), page.read_text()) == (1, "one")
+    assert take(f'[ "$(cat "$2")" = one ] && echo two > {page}') == 0
+    assert [path.read_text() for path in tmp_path.iterdir()] == ["two\n"]
+    assert take(f"echo three > {page}; exit 1") == 1
+    assert (page.read_text(), take('[ "$(cat "$2")" = three ]'), list(tmp_path.iterdir())) == ("three\n", 0, [])
 
 
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():

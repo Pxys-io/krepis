@@ -11,7 +11,7 @@ scans, commits and pushes. Two bare repositories stand between it and the wiki's
   The key steps never run git in it: they only fetch from it, and git's local fetch runs no hook of the source
   repository and ignores its `uploadpack.packObjectsHook` (protected configuration).
 
-One run makes up to six short-lived containers from the live image, in order:
+One run makes up to seven short-lived containers from the live image, in order:
 
 1. `sync` (git only, deploy key, key repository only): on the first run, or after a clone that never finished, it
    clones the key repository into a temporary folder and renames it into place. Every run fetches the remote's main
@@ -29,8 +29,9 @@ One run makes up to six short-lived containers from the live image, in order:
    the mirror, then pushes its main to the remote with hooks off. It runs whenever step 1 succeeded, so a commit
    that a failed push left behind goes out the next night.
 4. `refresh` (no credentials, the same mounts as `publish`): `agens wiki sync`, so the copy that the agent reads holds
-   what others pushed within the hour, pages merged by hand among them. For one agent of the host (`snapshot`) it also
-   scans that copy with the wiki's own rules, and the host then stores its pages as SNAPSHOT for the console to show.
+   what others pushed within the hour, pages merged by hand among them.
+5. `snapshot` (no credentials), for one agent of the host: scans the pushed commit, taken from the key repository, with
+   the wiki's own rules and prints that same copy, whose pages the host stores as SNAPSHOT for the console to show.
 
 Key steps run git with `core.hooksPath=/dev/null` and no system config. The credentials sit on a per-step ramfs,
 written before and removed after each step whatever the outcome. The unit's stop hook removes them after a killed
@@ -44,19 +45,22 @@ Standards considered: a GitHub App token over HTTPS (the wiki's main takes direc
 and Agens holding the key itself (the model step would run beside it)."""
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import agent_folder, lead, network, secret_files, slot
+from . import lead, network, secret_files, slot
 from .job import agens_line
 
 if TYPE_CHECKING:
@@ -68,19 +72,19 @@ if TYPE_CHECKING:
 MIRROR = "wiki.git"
 #: The deploy key and known hosts file names on the step's ramfs.
 KEY, KNOWN_HOSTS = "WIKI_DEPLOY_KEY", "KNOWN_HOSTS"
-STEPS = ("sync", "publish", "page", "consolidate", "push", "refresh")
+STEPS = ("sync", "publish", "page", "consolidate", "push", "refresh", "snapshot")
 #: The agent's own page, relative to its work folder, as its job leaves it to be published.
 PAGE = "expert/index.md"
 #: Agens writes the page it published here, relative to the state directory: its age is the time since the last one.
 PUBLISHED = "expert"
 #: The console's copy of the wiki, a key beside the check records.
 SNAPSHOT = "wiki/snapshot.json"
-#: One page of the snapshot. Agens keeps a page of its own under 64 KiB and a shared one under 4.
-PAGE_BYTES = 1024 * 1024
+#: What the console shows: the shared pages and each agent's own.
+SHOWN = re.compile(r"(?:experts/[^/]+/)?[^/]+\.md")
 #: A git step talks to one remote; consolidation makes one model call per inbox.
 GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
-UNIT_LIMIT_S = 5 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
+UNIT_LIMIT_S = 6 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 
 # Each script takes its paths and remote as positional arguments, never spliced into the text. A repository that is
 # missing, or not one with a main branch (a clone that never finished), is made anew in a temporary folder renamed
@@ -144,20 +148,28 @@ for try in 1 2 3; do
   follow "$repo" refs/remotes/origin/main
 done
 exit 1"""
-#: Publishes the file if there is one, and then removes it. A refused page stays for the next run.
+#: Publishes the page if there is one. It is claimed by a rename first, so a page that the agent writes meanwhile waits
+#: for the next run. A page that was not published goes back, unless such a newer one took its place.
 TAKE = """set -e
-file=$1
+page=$1 claimed=$1.claimed
 shift
-[ -f "$file" ] && [ ! -L "$file" ] || exit 0
-"$@"
-rm -f "$file\""""
-#: `wiki sync`, then the secret scan of every page under its own path, then the commit that the copy is at.
-SHOW = """set -e
-work=$1 rules=$2
-shift 2
-"$@"
-gitleaks dir --redact --no-banner --log-level error --exit-code 4 --config "$rules" "$work" >/dev/null 2>&1 || exit 4
-git -C "$work" log -1 --format='{"commit":"%H","committed_at":"%cI"}'"""
+if [ -f "$page" ] && [ ! -L "$page" ]; then mv -f "$page" "$claimed"; fi
+[ -f "$claimed" ] && [ ! -L "$claimed" ] || exit 0
+"$@" --file "$claimed" || { code=$?; [ -e "$page" ] || mv "$claimed" "$page"; exit $code; }
+rm -f "$claimed\""""
+#: Scans one commit and prints it: its id and date, then the scanned files as a tar in base64. The key repository is
+#: read-only here and the agent never reaches it, so what is shown is what was scanned. No page can exempt itself.
+SHOW = """set -eu
+repo=$1/wiki.git rules=$2 t=$(mktemp -d)
+commit=$(git --git-dir="$repo" rev-parse main)
+mkdir "$t/wiki"
+git --git-dir="$repo" archive --format=tar -o "$t/wiki.tar" "$commit"
+tar -xf "$t/wiki.tar" -C "$t/wiki"
+rm -rf "$t/wiki/.gitleaksignore"
+gitleaks dir --redact --no-banner --log-level error --ignore-gitleaks-allow --exit-code 4 --config "$rules" "$t/wiki" \\
+  >/dev/null 2>&1 || exit 4
+git --git-dir="$repo" log -1 --format='%H %cI' "$commit"
+base64 "$t/wiki.tar\""""
 SCAN_REFUSED = 4
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
@@ -227,35 +239,24 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
 
 def page_entry(path: str, text: str) -> dict[str, str]:
     """One page as the console shows it. An agent's own page has no front matter: its title and check date stand in."""
-    front, body = "", text
-    if text.startswith("---\n"):
-        front, _, body = text[4:].partition("\n---\n")
-    head = dict(line.split(": ", 1) for line in front.splitlines() if ": " in line)
+    front = re.match(r"---\n(.*?\n)---\n", text, re.DOTALL)
+    head = dict(line.split(": ", 1) for line in front[1].splitlines() if ": " in line) if front else {}
+    body = text[front.end():] if front else text
     title, checked = (re.search(pattern, body, re.MULTILINE) for pattern in (r"^# (.+)$", r"^Last checked: (\S+)$"))
     return {"path": path, "name": head.get("name") or (title[1] if title else path),
             "description": head.get("description", ""),
             "updated": head.get("updated") or (checked[1] if checked else ""), "body": body}
 
 
-def pages(root: Path, *below: str) -> list[dict[str, str]]:
-    """Every shared page and every agent's own, sorted by path, from the copy under the state folder `root`. No link in
-    it is followed: the wiki's pages come from outside the host."""
-    found: list[dict[str, str]] = []
-
-    def take(*folder: str) -> list[str]:
-        fd = agent_folder.open_folder(root, *below, *folder)
-        try:
-            names = os.listdir(fd)
-            found.extend(page_entry("/".join([*folder, name]), agent_folder.read(fd, name, PAGE_BYTES).decode())
-                         for name in names if name.endswith(".md"))
-            return [name for name in names if not name.endswith(".md")]
-        finally:
-            os.close(fd)
-
-    if "experts" in take():
-        for agent in take("experts"):
-            _ = take("experts", agent)
-    return sorted(found, key=lambda page: page["path"])
+def snapshot_document(shown: str, now: datetime) -> dict[str, object]:
+    """The console's copy, from what the snapshot step printed. Only regular files count: a link is not a page."""
+    first, _, archive = shown.partition("\n")
+    commit, committed_at = first.split(" ")
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(archive))) as tar:
+        pages = [page_entry(member.name, cast("IO[bytes]", tar.extractfile(member)).read().decode())
+                 for member in tar if member.isfile() and SHOWN.fullmatch(member.name)]
+    return {"schema": 1, "commit": commit, "committed_at": committed_at, "generated_at": now.isoformat(),
+            "pages": sorted(pages, key=lambda page: page["path"])}
 
 
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Runner,
@@ -296,7 +297,6 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     except (OSError, ValueError):
         return failed("wiki_not_configured")
     consolidating, publishing = now.hour == wiki.hour_utc, publish_reports(config)
-    state, copy = Path(sources[state_dir]), PurePosixPath(repo_path).relative_to(state_dir).parts
     rules = str(cast(dict[str, object], config["wiki"]).get("secret_scan_config"))
     bash = config.get("bash")
     workdir = cast(dict[str, object], bash).get("workdir") if isinstance(bash, dict) else None
@@ -367,31 +367,34 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
 
         configured = ("--config", deployment.config_target)
         published = agens("publish", "publish-reports", *configured, "--run-id", run_id) if publishing else None
-        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--file", page, "--scan-config",
-                      rules, "--out", f"{state_dir}/{PUBLISHED}", "--run-id", run_id,
+        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--scan-config", rules,
+                      "--out", f"{state_dir}/{PUBLISHED}", "--run-id", run_id,
                       within=("/bin/sh", "-c", TAKE, "page", page)) if wiki.page_stale_after_s is not None else None
         merged = agens("consolidate", "consolidate", *configured, "--run-id", run_id, secrets=wiki.secrets,
                        timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
         pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
-        refreshed = agens("refresh", "sync", *configured,
-                          within=("/bin/sh", "-c", SHOW, "refresh", repo_path, rules) if snapshot else ())
     except Refused as refused:
         return failed(refused.code, **refused.detail)
-    # Read and stored whatever the other steps came to, so one refused page never holds back what the console shows.
+    # What readers see is renewed whatever the other steps came to, and a failure here is told after theirs.
     unshown: dict[str, object] | None = None
-    if refreshed.returncode != 0:
-        unshown = {"reason": "wiki_snapshot_refused" if refreshed.returncode == SCAN_REFUSED else "wiki_refresh_failed",
-                   "exit_code": refreshed.returncode, "agens": agens_line(refreshed.stdout)}
-    elif snapshot and pushed.returncode == 0:
-        try:
-            at, shown = agens_line(refreshed.stdout) or {}, pages(state, *copy)
+    try:
+        refreshed = agens("refresh", "sync", *configured)
+        if refreshed.returncode != 0:
+            unshown = {"reason": "wiki_refresh_failed", "exit_code": refreshed.returncode,
+                       "agens": agens_line(refreshed.stdout)}
+        if snapshot and pushed.returncode == 0:
+            shown = step("snapshot", {}, [*shell, SHOW, "snapshot", KEY_REPO_MOUNT, rules], GIT_TIMEOUT_S,
+                         [*live_volumes, key_ro], {"HOME": "/tmp"})
+            if shown.returncode != 0:
+                raise Refused("wiki_snapshot_refused" if shown.returncode == SCAN_REFUSED else "wiki_snapshot_failed",
+                              exit_code=shown.returncode)
             s3.put_object(Bucket=settings.bucket, Key=settings.check_path(SNAPSHOT), ContentType="application/json",
-                          Body=json.dumps({"schema": 1, "commit": at["commit"], "committed_at": at["committed_at"],
-                                           "generated_at": now.isoformat(), "pages": shown}).encode())
-            event["pages"] = len(shown)
-        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
-            unshown = {"reason": "wiki_snapshot_failed", "error_type": type(error).__name__}
+                          Body=json.dumps(snapshot_document(shown.stdout, now)).encode())
+    except Refused as refused:
+        unshown = unshown or {"reason": refused.code, **refused.detail}
+    except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+        unshown = unshown or {"reason": "wiki_snapshot_failed", "error_type": type(error).__name__}
     # A failed publish leaves its reports in the outbox for the next hour; consolidation and the push still ran.
     reported = agens_line(published.stdout) if published is not None else None
     if published is not None and published.returncode != 0:
@@ -427,7 +430,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     if wiki.page_stale_after_s is not None:
         # Agens rewrites its copy at each publication, a page without a change included.
         try:
-            page_age = int(now.timestamp() - (state / PUBLISHED / f"{agent}.md").lstat().st_mtime)
+            page_age = int(now.timestamp() - (Path(sources[state_dir]) / PUBLISHED / f"{agent}.md").lstat().st_mtime)
         except OSError:
             page_age = None
         findings.append({"key": "page_age_seconds", "detail": "never published" if page_age is None else str(page_age)})
