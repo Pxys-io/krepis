@@ -145,6 +145,8 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
       CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'http://127.0.0.1:' + server.address().port + '/renew',
       DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
       HTTP_PROXY: 'http://127.0.0.1:1', http_proxy: 'http://127.0.0.1:1',
+      // Codex shows its sign-in to chatgpt.com as a session starts. An invented one must stay here, where nothing refuses it.
+      HTTPS_PROXY: 'http://127.0.0.1:1', https_proxy: 'http://127.0.0.1:1',
     },
   });
   const closed = once(child, 'close');
