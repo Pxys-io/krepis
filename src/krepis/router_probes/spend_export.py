@@ -220,7 +220,7 @@ class Card(NamedTuple):
     model: str
     usd_per_1m: tuple[float, float] | None
     prompt_caching: bool = False
-    cache_min_tokens: int = 0
+    cache_min_tokens: int | None = None
 
 
 class ServedModels:
@@ -229,7 +229,7 @@ class ServedModels:
 
     def __init__(self, registry: Registry) -> None:
         prices: dict[str, set[tuple[float, float] | None]] = {}
-        caching: dict[str, list[tuple[bool, int]]] = {}
+        caching: dict[str, list[tuple[bool, int | None]]] = {}
         for row in registry.models.values():
             if entry_transport(row) == "api":
                 model = litellm_model(row).lower()
@@ -238,13 +238,15 @@ class ServedModels:
                     None if None in price else cast("tuple[float, float]", price))
                 caps: RegistryMapping = row.get("capabilities") or {}
                 minimum = caps.get("cache_min_tokens")
-                minimum = minimum if isinstance(minimum, int) and not isinstance(minimum, bool) and minimum > 0 else 0
+                minimum = minimum if isinstance(minimum, int) and not isinstance(minimum, bool) and minimum > 0 else None
                 caching.setdefault(model, []).append((caps.get("prompt_caching") is True, minimum))
         self._cards: dict[str, Card] = {}
         for model, price in prices.items():
             cap_rows = caching.get(model, [])
             prompt_caching = bool(cap_rows) and all(flag for flag, _ in cap_rows)
-            minimum = max((value for flag, value in cap_rows if flag), default=0)
+            minima = [value for flag, value in cap_rows if flag]
+            known = [value for value in minima if value is not None]
+            minimum = max(known) if minima and len(known) == len(minima) else None
             self._cards[model] = Card(model, next(iter(price)) if len(price) == 1 else None,
                                       prompt_caching, minimum)
         self.providers = {model.partition("/")[0] for model in prices}
@@ -368,7 +370,7 @@ class Day:
         if r.get("status") != "success":
             return
         card = models.match(str(r.get("model_served") or ""))
-        if card is None or not card.prompt_caching:
+        if card is None or not card.prompt_caching or card.cache_min_tokens is None:
             return
         input_tokens = r.get("tokens_prompt")
         if (not isinstance(input_tokens, int) or isinstance(input_tokens, bool)

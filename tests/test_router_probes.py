@@ -1577,6 +1577,22 @@ def test_cached_calls_too_few_or_below_the_minimum_are_not_found(
         assert shares == {}
 
 
+@pytest.mark.parametrize("capabilities", [
+    {"prompt_caching": True},
+    {"prompt_caching": True, "cache_min_tokens": None},
+])
+def test_a_prompt_caching_model_with_no_known_cache_minimum_is_not_found_uncached(tmp_path, capabilities):
+    registry = _cache_registry()
+    registry["models"] = [
+        {**m, "capabilities": capabilities} if m["id"] == "alpha" else m
+        for m in REGISTRY["models"]
+    ]
+    rows = [_cached_call(input_tokens=100, cached_tokens=0)] * 20
+    payload, code, found, _ = _export(tmp_path, rows, registry=registry)
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {}
+
+
 def test_a_cache_share_the_provider_did_not_report_is_null_and_no_finding(tmp_path):
     rows = [_cached_call(cached_tokens=None)] * 31
     payload, code, found, _ = _export(tmp_path, rows, registry=_cache_registry())
