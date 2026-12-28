@@ -67,6 +67,24 @@ def key_of(token: str) -> str:
     return f"sk-{token}"
 
 
+def create_parameter(parameter: str, value: str, *, region: str) -> bool:
+    """Create a SecureString parameter if it is absent. True if it was created, False if it already existed."""
+    import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+    client = boto3.client("ssm", region_name=region)  # pyright: ignore[reportUnknownMemberType]
+    try:
+        client.put_parameter(  # pyright: ignore[reportUnknownMemberType]
+            Name=parameter, Value=value, Type="SecureString", Overwrite=False)
+    except Exception as error:  # noqa: BLE001 - the SDK's error text may carry the value
+        response = getattr(error, "response", None)
+        code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+        if (code == "ParameterAlreadyExists" or type(error).__name__ == "ParameterAlreadyExists"
+                or "ParameterAlreadyExists" in str(error)):
+            return False
+        raise
+    return True
+
+
 def key_id(token: str) -> str:
     """What litellm stores and lists for the key."""
     return hashlib.sha256(key_of(token).encode()).hexdigest()
