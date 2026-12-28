@@ -12,7 +12,11 @@ CREATE TABLE IF NOT EXISTS {slot_runs_table} (
     build_s double precision,
     run_s double precision,
     ran_at timestamptz NOT NULL,
-    written_at timestamptz NOT NULL DEFAULT now()
+    written_at timestamptz NOT NULL DEFAULT now(),
+    runner_version text NOT NULL DEFAULT '',
+    swap jsonb,
+    style_misses integer NOT NULL DEFAULT 0,  -- wording misses a bench recorded without refusing (reply_check.STYLE)
+    flaky integer NOT NULL DEFAULT 0          -- cases that passed only on their one rerun (slot.rerun_failed)
 );
 
 CREATE INDEX IF NOT EXISTS agent_slot_runs_agent_ran_at
