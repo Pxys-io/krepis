@@ -237,7 +237,8 @@ with tempfile.TemporaryDirectory() as folder:
     check(answer.status_code == 503 and not received, "nothing is sent while the scan does not work")
     router.terminate()
     router.wait()
-    router, address = start(root, {}, claude_plan_callers=["smoke"])
+    router, address = start(root, {}, claude_plan_callers=["smoke"], plan_usage={
+        "limits": str(root / "missing.toml"), "records": {"claude-plan": "s3:" + "//example/plan.json"}})
     received.clear()
     arrived.clear()
     route = f"{address}/anthropic/v1/messages"
@@ -252,6 +253,9 @@ with tempfile.TemporaryDirectory() as folder:
         check(status == 403 and len(received) == 1, f"the Claude plan with another {name}: {status}")
     listed = {row["id"]: row.get("mode") for row in requests.get(f"{address}/v1/models", headers=MASTER, timeout=60).json()["data"]}
     check([name for name, mode in listed.items() if mode == "claude-plan"] == ["two-plan"] and "two" in listed, f"the plan's model is in the list: {listed}")
+    for headers, said in (MASTER, '{"claude-plan": {"open": null}}'), ({}, None):
+        answer = requests.get(f"{address}/v1/models", headers=headers, timeout=60)
+        check(answer.headers.get("krepis-plan-usage") == said, f"the list says how the plan stands to a caller with a key: {answer.status_code}")
     named = {row["id"]: (row["display_name"], row["description"]) for row in requests.get(
         f"{address}/v1/models", headers={**MASTER, "anthropic-version": "2023-06-01"}, timeout=60).json()["data"] if "description" in row}
     check(named == {"two": ("Two (API)", "two"), "two-plan": ("Two (subscription)", "two")}, f"a person can choose only a name, with its version: {named}")
