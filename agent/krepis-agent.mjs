@@ -25,6 +25,12 @@ const messages = {
 };
 const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 };
 const pending = new Map();
+const wantedModes = new Map();
+
+/** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
+function note(step, facts) {
+  process.stderr.write(JSON.stringify({ program: 'krepis-agent', step, model, ...facts }) + '\n');
+}
 
 function send(message) {
   // Child diagnostics and upstream error bodies can contain credentials.
@@ -39,6 +45,7 @@ function send(message) {
 }
 
 function fail(id, code, resetsAt) {
+  note('failed', { code, meaning: messages[code] });
   send({
     jsonrpc: '2.0', id,
     error: {
@@ -57,13 +64,31 @@ function resetTime(headers) {
   return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined;
 }
 
+/** Tries again when the other side can't be reached or is down: it may be restarting, or full for a moment. */
+async function patiently(call, signal) {
+  for (const wait of [1000, 4000, 0]) {
+    try {
+      const answer = await call();
+      const status = answer.status ?? answer.statusCode;
+      if (status < 500 || !wait) return answer;
+      note('trying again', { status });
+      answer.destroy?.();
+    } catch (error) {
+      if (!wait || signal?.aborted) throw error;
+      note('trying again', { reason: error.name });
+    }
+    await delay(wait, undefined, { signal });
+  }
+}
+
 async function discover(router) {
   const headers = { authorization: 'Bearer sk-' + key };
   async function read(path) {
-    const response = await fetch(router + path, {
+    const response = await patiently(() => fetch(router + path, {
       headers, redirect: 'error', signal: AbortSignal.timeout(5000),
-    });
-    if (!response.ok) throw codes[response.status] ?? -32005;
+    }));
+    // The table of codes is for a model's answers. A router without this list is a wrong address.
+    if (!response.ok) throw codes[response.status] ?? (response.status >= 500 ? -32005 : -32000);
     return (await response.json()).data;
   }
   let listed;
@@ -73,7 +98,7 @@ async function discover(router) {
     if (!listed?.some((row) => row.id === model && row.mode === 'claude-plan')) throw -32602;
     info = await read('/v1/model/info');
   } catch (error) {
-    throw typeof error === 'number' ? error : -32005;
+    throw typeof error === 'number' ? error : error instanceof SyntaxError ? -32000 : -32005;
   }
   const versions = new Set(info?.filter((row) => row.model_name === model)
     .map((row) => row.litellm_params?.model));
@@ -83,13 +108,13 @@ async function discover(router) {
   return version;
 }
 
-function forward(target, headers, method, body) {
+/** Has no time limit: a long request can take minutes to its first word. Claude Code has one and then hangs up. */
+function forward(target, headers, method, body, signal) {
   return new Promise((resolve, reject) => {
     const request = (target.protocol === 'https:' ? httpsRequest : httpRequest)(
-      target, { headers, method }, resolve,
+      target, { headers, method, signal }, resolve,
     );
     request.once('error', reject);
-    request.setTimeout(30_000, () => request.destroy());
     request.end(body);
   });
 }
@@ -108,28 +133,30 @@ function relay(router, version, terminal) {
     const headers = { ...incoming.headers, host: target.host };
     const prompt = [...pending].find(([, method]) => method === 'session/prompt')?.[0];
     const messagesRequest = incoming.method === 'POST' && /^\/anthropic\/v1\/messages(?:\?|$)/.test(path);
+    // Claude Code hangs up when a prompt is cancelled. Then nothing has failed.
+    const hungUp = new AbortController();
+    outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
+    const { signal } = hungUp;
     try {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
       const body = Buffer.concat(chunks);
-      if (messagesRequest && JSON.parse(body).model !== version) {
-        outgoing.writeHead(400).end();
-        if (prompt !== undefined) terminal(prompt, -32602);
-        return;
-      }
-      let answer;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          answer = await forward(target, headers, incoming.method, body);
-        } catch (error) {
-          if (!messagesRequest || attempt === 1) throw error;
+      if (messagesRequest) {
+        const asked = JSON.parse(body);
+        // Work is done by the one model that was asked for. A request without tools is a helper of Claude Code's own:
+        // its auto mode has another Claude model judge each command.
+        if (asked.tools?.length && asked.model !== version) {
+          outgoing.writeHead(400).end();
+          note('another model', { asked: asked.model });
+          if (prompt !== undefined) terminal(prompt, -32602);
+          return;
         }
-        if (!messagesRequest || (answer && answer.statusCode !== 503) || attempt === 1) break;
-        answer?.destroy();
-        await delay(200);
       }
+      const once = () => forward(target, headers, incoming.method, body, signal);
+      const answer = await (messagesRequest ? patiently(once, signal) : once());
       const code = codes[answer.statusCode] ?? (answer.statusCode >= 500 ? -32005 : undefined);
       if (messagesRequest && code && prompt !== undefined) {
+        note('refused', { status: answer.statusCode });
         answer.destroy();
         outgoing.writeHead(answer.statusCode).end();
         terminal(prompt, code, code === -32003 ? resetTime(answer.headers) : undefined);
@@ -138,6 +165,7 @@ function relay(router, version, terminal) {
       outgoing.writeHead(answer.statusCode, answer.headers);
       await pipeline(answer, outgoing);
     } catch {
+      if (signal.aborted) return;
       outgoing.destroy();
       if (messagesRequest && prompt !== undefined) terminal(prompt, -32005);
     }
@@ -191,8 +219,10 @@ async function connect(router, version) {
     server.close();
     server.closeAllConnections();
     child?.stdin.end();
-    killGroup('SIGTERM');
     stopped = (async () => {
+      // EOF lets the adapter close and reap its own children before group signals.
+      await delay(300);
+      killGroup('SIGTERM');
       await delay(300);
       killGroup('SIGKILL');
       await rm(home, { recursive: true, force: true });
@@ -207,14 +237,17 @@ async function connect(router, version) {
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {
-        PATH: process.env.PATH, HOME: home, TMPDIR: tmpdir(), CLAUDE_CODE_TMPDIR: tmpdir(),
+        // The product's own variables: its tools need them. None of those that steer Claude Code get through.
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|DISABLE_)/.test(name))),
+        CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_TMPDIR: tmpdir(),
         CLAUDE_CODE_OAUTH_TOKEN: signIn,
         ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/anthropic',
         ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: sk-' + key,
-        ANTHROPIC_MODEL: version,
+        ANTHROPIC_MODEL: version, CLAUDE_CODE_SUBAGENT_MODEL: version,
         CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-        DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+        // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: without those, auto mode has no judge and
+        // asks for each command. The relay lets none of that traffic out.
+        DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
       },
     });
     const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -239,10 +272,18 @@ async function connect(router, version) {
         if (!pending.delete(message.id)) return;
         if (message.error) {
           const code = message.error.code;
-          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602 : -32000);
+          const reset = Date.parse(message.error.data?.resetsAt);
+          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602 : -32000,
+            Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
           return;
         }
         if (message.result) {
+          const wanted = wantedModes.get(message.id);
+          wantedModes.delete(message.id);
+          if (wanted === 'review' && message.result.modes?.currentModeId !== modes.review) {
+            fail(message.id, -32000); // The adapter leaves out a mode that it can't set. A reviewer must not write.
+            return;
+          }
           publicModes(message.result);
           if (method === 'session/prompt') {
             message.result._meta = { workedBy };
@@ -277,11 +318,14 @@ async function connect(router, version) {
           continue;
         }
         const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
+        const mode = meta?.mode ?? 'write';
+        wantedModes.set(id, mode);
+        params.configOptions = [{ configId: 'mode', value: modes[mode] }];
         params._meta = {
           claudeCode: {
             options: {
-              model: version, settingSources: [], persistSession: false,
-              permissionMode: modes[meta?.mode ?? 'write'],
+              // With its own tools Claude works in the project, so it reads the project's instructions.
+              model: version, settingSources: tools ? [] : ['project'], persistSession: false,
               ...(meta?.systemPrompt ? { systemPrompt: meta.systemPrompt } : {}),
               ...(Number.isInteger(meta?.maxTurns) ? { maxTurns: meta.maxTurns } : {}),
               ...(tools ? { tools: [], allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
