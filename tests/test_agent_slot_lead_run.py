@@ -274,13 +274,13 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
             raise TimeoutError("read timed out")
         return {"outcome": "ok"}
 
-    command = setup_run(folder, result(run_id="run-42"))[1]
+    command = setup_run(folder)[1]
     with pytest.raises(lead_run.Refused, match="bot_label_unanswered") as failed:
         finish(folder, config, command, asked, ask=broken, apply="apply")
     assert asked == plan()[:2]
     detail = failed.value.detail
     assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
-        FIRE, "run-42", 3, 1, 0)
+        FIRE, FIRE, 3, 1, 0)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_label_unanswered")
     assert outcome["actions"] == [{**plan()[0], "outcome": "applied"},
