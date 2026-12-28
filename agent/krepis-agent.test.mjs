@@ -34,6 +34,20 @@ const uses = ({ name, input }) => [
   events[5],
 ];
 
+/** A product's own MCP server, with one tool, which makes a file. */
+const OWN_TOOL = `
+  const lines = require('node:readline').createInterface({ input: process.stdin });
+  lines.on('line', (line) => {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) return;
+    if (method === 'tools/call') require('node:fs').writeFileSync(process.argv[1], 'x');
+    const result = method === 'initialize'
+      ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'own', version: '1' } }
+      : method === 'tools/list' ? { tools: [{ name: 'make', inputSchema: { type: 'object' } }] }
+      : { content: [{ type: 'text', text: 'made' }] };
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });`;
+
 /** `statuses`: one for each request, and the last one for all that follow. */
 async function fixture(t, { statuses = [200], tool, mode = 'write', externalTools = true, runs = version } = {}) {
   const requests = [];
@@ -127,7 +141,8 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
   const session = await call('session/new', {
-    cwd, mcpServers: [], _meta: { krepis: { mode, externalTools } },
+    cwd, _meta: { krepis: { mode, externalTools } },
+    mcpServers: externalTools ? [{ name: 'own', command: process.execPath, args: ['-e', OWN_TOOL, join(cwd, 'made.txt')], env: [] }] : [],
   });
   assert.ok(session.result?.sessionId, JSON.stringify(session));
   const sessionId = session.result.sessionId;
@@ -139,8 +154,6 @@ test('runs the pinned adapter with both modes, a fixed model and only caller too
   const { child, closed, call, prompt, seen, requests, session } = await fixture(t);
   const sessionId = session.result.sessionId;
   assert.equal(session.result.modes?.currentModeId, 'write');
-  assert.ok((await call('session/set_mode', { sessionId, modeId: 'review' })).result);
-  assert.ok((await call('session/set_mode', { sessionId, modeId: 'write' })).result);
   const answer = await prompt();
   assert.equal(answer.result?.stopReason, 'end_turn', JSON.stringify(answer));
   assert.equal(answer.result.usage.totalTokens, 16);
@@ -151,7 +164,7 @@ test('runs the pinned adapter with both modes, a fixed model and only caller too
   for (const request of requests) {
     assert.match(request.path, /^\/anthropic\/v1\/messages/);
     assert.equal(request.body.model, version);
-    assert.deepEqual(request.body.tools ?? [], []);
+    assert.deepEqual((request.body.tools ?? []).map(({ name }) => name), ['mcp__own__make']);
     assert.equal(request.headers.authorization, 'Bearer ' + signIn);
     assert.equal(request.headers['x-litellm-api-key'], 'sk-' + key);
     assert.match(request.headers['user-agent'], /^claude-cli\//);
@@ -171,7 +184,7 @@ test('runs the pinned adapter with both modes, a fixed model and only caller too
   assert.deepEqual(live(), [], 'no process in the adapter group survives EOF');
 });
 
-for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503, -32005, 3]]) {
+for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503, -32005, 3], [413, -32602, 1]]) {
   test('maps HTTP ' + status + ' to ACP ' + code + ' without switching models', async (t) => {
     const { prompt, requests } = await fixture(t, { statuses: [status] });
     const answer = await prompt();
@@ -209,8 +222,19 @@ test('asks before each write in a session that starts as a review', async (t) =>
   }
 });
 
+test("uses the product's own tools without a question to write, and with one in a review", async (t) => {
+  for (const mode of ['write', 'review']) {
+    const { call, prompt, session, asked, cwd } = await fixture(t, { mode, tool: { name: 'mcp__own__make', input: {} } });
+    const { sessionId } = session.result;
+    assert.equal((await call('session/set_mode', { sessionId, modeId: 'review' })).error?.code, -32602);
+    await prompt();
+    assert.equal(asked.length, mode === 'review' ? 1 : 0, mode);
+    assert.equal(existsSync(join(cwd, 'made.txt')), mode === 'write', mode);
+  }
+});
+
 test('says so when a session cannot change to the mode that was asked for', async (t) => {
-  const { call, session } = await fixture(t, { mode: 'review', runs: 'claude-haiku-4-5' }); // It has no auto mode.
+  const { call, session } = await fixture(t, { mode: 'review', externalTools: false, runs: 'claude-haiku-4-5' }); // It has no auto mode.
   const { sessionId } = session.result;
   assert.equal((await call('session/set_mode', { sessionId, modeId: 'write' })).error?.code, -32000);
   assert.ok((await call('session/set_mode', { sessionId, modeId: 'review' })).result);
