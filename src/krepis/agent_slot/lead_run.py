@@ -460,12 +460,14 @@ def _config_tracks(config_source: Path | None) -> tuple[bool, list[dict[str, obj
     if config_source is None:
         return False, []
     try:
-        agens = cast(object, json.loads(config_source.read_text(encoding="utf-8")))
+        loaded = cast(object, json.loads(config_source.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return False, []
-    if not isinstance(agens, dict):
+    if not isinstance(loaded, dict):
         return False, []
-    leads = cast(dict[str, object], agens.get("leads") or {}) if isinstance(agens.get("leads"), dict) else {}
+    agens = cast(dict[str, object], loaded)
+    raw_leads = agens.get("leads")
+    leads = cast(dict[str, object], raw_leads) if isinstance(raw_leads, dict) else {}
     raw = leads.get("tracks")
     if not isinstance(raw, list):
         return True, []
@@ -732,9 +734,12 @@ def apply_writes(folder: Path, agent: str, config_source: Path | None = None, bo
     return records
 
 
-def writes(*args: object, **kwargs: object) -> list[dict[str, object]]:
+def writes(folder: Path, agent: str, config_source: Path | None = None, bot: LeadBot | None = None,
+           ask: Ask | None = None, apply: str = "record", *, tracks: list[dict[str, object]] | None = None,
+           repos: list[str] | None = None, **aliases: object) -> list[dict[str, object]]:
     """Alias for `apply_writes`."""
-    return apply_writes(*args, **kwargs)  # type: ignore[arg-type]
+    return apply_writes(folder, agent, config_source=config_source, bot=bot, ask=ask, apply=apply, tracks=tracks,
+                        repos=repos, **aliases)
 
 
 apply_write = writes
