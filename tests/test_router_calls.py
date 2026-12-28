@@ -94,7 +94,7 @@ def test_the_nightly_backup_makes_the_copy_fail(router, run):
     serve(router, "a")
     assert run()[0] == 0
     serve(router, "b")
-    with closing(pytest.importorskip("psycopg2").connect(router.dsn)) as backup:
+    with closing(pytest.importorskip("psycopg2").connect(os.environ["KREPIS_TEST_DSN"])) as backup:
         backup.cursor().execute("LOCK TABLE calls.call IN ACCESS SHARE MODE")  # What pg_dump holds until it ends
         assert run()[0] == 0
     assert ours(router) == [("a",), ("b",)]
