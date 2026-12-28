@@ -25,6 +25,4 @@ CREATE TABLE IF NOT EXISTS {table} (
     scan_failed boolean,              -- true when the scan could not finish
     PRIMARY KEY (request_id, started_at)
 );
-ALTER TABLE {table} ADD COLUMN IF NOT EXISTS scan_seconds double precision;
-ALTER TABLE {table} ADD COLUMN IF NOT EXISTS scan_failed boolean;
 CREATE INDEX IF NOT EXISTS {name}_started_at ON {table} (started_at);

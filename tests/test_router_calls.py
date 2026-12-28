@@ -30,7 +30,7 @@ def router(monkeypatch):
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
     psycopg2 = pytest.importorskip("psycopg2")
     monkeypatch.setattr(cli, "connect_store", lambda *_, **__: psycopg2.connect(
-        dsn, options="-c timezone=Asia/Tokyo"))
+        dsn, options="-c timezone=Asia/Tokyo -c lock_timeout=2s"))
     with closing(psycopg2.connect(dsn)) as conn:
         conn.autocommit = True
         # One database for every pytest worker: a test waits here until the one before it has closed.
@@ -88,6 +88,16 @@ def test_a_call_is_skipped_or_sent_twice_where_one_batch_ends(router, run, monke
     assert run() == (0, None, f"sent 5; {counts}")
     assert run() == (0, None, f"sent 0; {counts}")
     assert ours(router) == [(name,) for name in "abcde"]
+
+
+def test_the_nightly_backup_makes_the_copy_fail(router, run):
+    serve(router, "a")
+    assert run()[0] == 0
+    serve(router, "b")
+    with closing(pytest.importorskip("psycopg2").connect(router.dsn)) as backup:
+        backup.cursor().execute("LOCK TABLE calls.call IN ACCESS SHARE MODE")  # What pg_dump holds until it ends
+        assert run()[0] == 0
+    assert ours(router) == [("a",), ("b",)]
 
 
 def test_a_call_that_is_written_late_with_an_old_start_is_never_sent(router, run):
