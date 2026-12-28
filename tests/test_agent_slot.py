@@ -1523,12 +1523,13 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
                         build=build, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
                         mounts=str(mounts), identity=lambda _: (os.getuid(), os.getgid()))
 
-    # A manual fire before the first check records the item time reported by the fire itself.
-    fired = {"event": "lead_fired", "track": "acme/widgets#42", "newest_item_at": "2026-12-23T00:00:00Z"}
+    # A manual fire before the first check has no item time.
+    fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "3f9a1c0b7d2e4a65",
+             "track": "acme/widgets#42", "runner": "api"}
     calls, seen, command = command_for(0, json.dumps(fired))
     status, line = run(command)
     assert json.loads(ledger.read_text()) == {"acme/widgets#42": {
-        "newest_item_at": fired["newest_item_at"], "fired_at": "2026-12-24T00:00:00Z"}}
+        "newest_item_at": None, "fired_at": "2026-12-24T00:00:00Z"}}
     assert target.read_text() == "untouched"
     assert (status, line["outcome"], published[-1]["status"]) == (0, "ok", "ok")
     assert seen == ["value-of-/example/routine-token"] and not (credentials / AGENT / "fire-42").exists()
@@ -1573,7 +1574,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
     tracks = {"event": "lead_tracks", "idle": 1, "tracks": [
         {"track": "acme/widgets#7", "live": True, "open_items": 2, "newest_item_at": "2026-12-24T00:00:00Z"},
-        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T00:00:00Z"},
         {"track": "acme/widgets#9", "live": False, "open_items": 0, "newest_item_at": None}]}
 
     def unavailable(*args):
@@ -1594,22 +1595,31 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
     # Reporting idle, a refusal and a failed fire all leave the finding for the next check.
-    fired = {"event": "lead_fired", "track": "acme/widgets#8"}
-    assert run(command_for(0)[2], op="fire-8")[0] == 1
+    fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "0123456789abcdef",
+             "track": "acme/widgets#8"}
+    refused = json.dumps({"level": 40, "time": 1798070400000, "event": "lead_running", "track": "acme/widgets#8"})
+    assert run(command_for(1, refused)[2], op="fire-8")[0] == 1
+    # Neither a zero exit alone nor the event alone confirms a start.
+    assert run(command_for(0, refused)[2], op="fire-8")[0] == 1
     assert run(command_for(1, json.dumps(fired))[2], op="fire-8")[0] == 1
     status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
     assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
     assert run(command_for(0, json.dumps(fired))[2], op="fire-8")[0] == 0
     assert json.loads(ledger.read_text()) == {
-        "acme/widgets#42": {"newest_item_at": "2026-12-23T00:00:00Z", "fired_at": "2026-12-24T00:00:00Z"},
-        "acme/widgets#8": {"newest_item_at": None, "fired_at": "2026-12-24T00:00:00Z"}}
+        "acme/widgets#42": {"newest_item_at": None, "fired_at": "2026-12-24T00:00:00Z"},
+        "acme/widgets#8": {"newest_item_at": "2026-12-23T00:00:00Z", "fired_at": "2026-12-24T00:00:00Z"}}
     # An unchanged fired track is skipped and counted; a never-fired track is still woken.
     unchanged = {"event": "lead_tracks", "tracks": [
-        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T00:00:00Z"},
         {"track": "acme/widgets#10", "live": False, "open_items": 1, "newest_item_at": "2026-12-25T00:00:00Z"}]}
     status, line = run(command_for(0, json.dumps(unchanged) + "\n")[2], op="check")
     assert (status, line["tracks_idle"]) == (0, ["acme/widgets#10"])
     assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (2, 1, 1)
+    # An update between the check and the fire was not covered by that fire.
+    changed = {"event": "lead_tracks", "tracks": [
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T12:00:00Z"}]}
+    status, line = run(command_for(0, json.dumps(changed))[2], op="check")
+    assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
     status, line = run(command_for(0)[2], op="check")
     assert (status, line["reason"]) == (1, "lead_tracks_unread")
 

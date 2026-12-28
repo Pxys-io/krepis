@@ -43,6 +43,8 @@ OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
 RUN_TIMEOUT_S = 4 * 60
 #: Per track, the newest open item time and fired_at at the track's last fire, under the agent's state folder.
 FIRES = "lead-fires.json"
+#: Item times for the latest check's track_idle findings, passed to the separate fire units.
+IDLE_ITEMS = "lead-idle-items.json"
 
 
 #: A run's own envelope is written only when a run ends, which may be days apart: it is never stale before then.
@@ -166,6 +168,10 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)
         return _published(s3, settings, build, agent, op, cadence(op, leads.check_minutes), now, event, failed, done)
+    # Snapshot before starting the fire: another check may see the new lead live or a later item update.
+    pending = _fires(state_root / IDLE_ITEMS if args[0] == "fire" else None)
+    if pending is None:
+        return failed("lead_idle_items_unread")
     uid, gid = (identity or account)(deployment.account)
     # One ramfs per unit instance: systemd never runs two copies of one instance, so a check and a fire can never
     # unmount each other's credentials mid-write, and the instance's own stop hook empties only its own.
@@ -232,6 +238,13 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         if fires is None:
             return failed("lead_fire_ledger_unread", runs_started=started)
         idle, skipped = _select_idle(rows, fires)
+        wake = set(idle)
+        try:
+            _write_times(state_root / IDLE_ITEMS, {
+                track: newest for track, _, _, newest, _ in rows if track in wake
+            })
+        except OSError as error:
+            return failed("lead_idle_items_write_failed", error_type=type(error).__name__, runs_started=started)
         fields["tracks_idle"] = idle
         fields["tracks_seen"] = len(rows)
         fields["tracks_woken"] = len(idle)
@@ -249,9 +262,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         track = line.get("track")
         if not isinstance(track, str) or not track.endswith(f"#{args[2]}"):
             return failed("lead_fire_unread")
-        ok, newest = _time_value(line.get("newest_item_at"))
-        if not ok:
-            return failed("lead_fire_unread")
+        newest, _ = pending.get(track, (None, None))
         try:
             if not _record_fire(state_root, track, newest, _time_text(now)):
                 return failed("lead_fire_ledger_unread")
