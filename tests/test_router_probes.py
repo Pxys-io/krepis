@@ -1537,6 +1537,76 @@ def _alpha(**over):
     return {**REGISTRY["models"][0], **over}
 
 
+def _cache_registry(prompt_caching=True, cache_min_tokens=1000):
+    capabilities = {"prompt_caching": prompt_caching, "cache_min_tokens": cache_min_tokens}
+    models = [{**m, "capabilities": capabilities} if m["id"] == "alpha" else m for m in REGISTRY["models"]]
+    return {**REGISTRY, "models": models}
+
+
+def _cached_call(**over):
+    return _spend(**{"app": "caller", "input_tokens": 4000, "cached_tokens": 0, **over})
+
+
+def test_answered_calls_that_never_hit_the_prompt_cache_are_found(tmp_path):
+    calls = [_cached_call()] * 31
+    payload, code, found, rec = _export(tmp_path, calls, registry=_cache_registry())
+    detail = "31 calls, 124,000 input tokens, none from the cache"
+    assert (code, found) == (EXIT_FINDING, {"uncached:caller:openai/m-alpha:2026-12-20": detail})
+    assert payload["days"][0]["cached_share"] == {"caller": {"openai/m-alpha": 0.0}}
+    assert [kw["condition"] for _, kw in rec.alerts] == ["router-spend-export:WARNING:uncached:caller:openai/m-alpha"]
+
+
+@pytest.mark.parametrize(("calls", "cached", "minimum", "prompt_caching", "expected"), [
+    (31, 1000, 1000, True, {}),
+    (19, 0, 1000, True, {}),
+    (31, 0, 5000, True, {}),
+    (31, 0, 1000, False, {}),
+])
+def test_cached_calls_too_few_or_below_the_minimum_are_not_found(
+        tmp_path, calls, cached, minimum, prompt_caching, expected):
+    registry = _cache_registry(prompt_caching=prompt_caching, cache_min_tokens=minimum)
+    rows = [_cached_call(cached_tokens=cached)] * calls
+    payload, code, found, _ = _export(tmp_path, rows, registry=registry)
+    assert (code, found) == (0, expected)
+    shares = payload["days"][0]["cached_share"]
+    if prompt_caching and cached and minimum <= 4000:
+        assert shares == {"caller": {"openai/m-alpha": cached / 4000}}
+    elif prompt_caching and minimum <= 4000:
+        assert shares == {"caller": {"openai/m-alpha": 0.0}}
+    else:
+        assert shares == {}
+
+
+@pytest.mark.parametrize("capabilities", [
+    {"prompt_caching": True},
+    {"prompt_caching": True, "cache_min_tokens": None},
+])
+def test_a_prompt_caching_model_with_no_known_cache_minimum_is_not_found_uncached(tmp_path, capabilities):
+    registry = _cache_registry()
+    registry["models"] = [
+        {**m, "capabilities": capabilities} if m["id"] == "alpha" else m
+        for m in REGISTRY["models"]
+    ]
+    rows = [_cached_call(input_tokens=100, cached_tokens=0)] * 20
+    payload, code, found, _ = _export(tmp_path, rows, registry=registry)
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {}
+
+
+def test_a_cache_share_the_provider_did_not_report_is_null_and_no_finding(tmp_path):
+    rows = [_cached_call(cached_tokens=None)] * 31
+    payload, code, found, _ = _export(tmp_path, rows, registry=_cache_registry())
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {"caller": {"openai/m-alpha": None}}
+
+
+def test_probe_calls_are_left_out_of_the_cache_share_and_finding(tmp_path):
+    rows = [_cached_call(app="probe")] * 31
+    payload, code, found, _ = _export(tmp_path, rows, registry=_cache_registry(), probe_consumer="probe")
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {}
+
+
 @pytest.mark.parametrize(("models", "code"), [
     ([_alpha(status="deprecated")], EXIT_FINDING),  # it served yesterday, so its price still counts
     ([_alpha(), _alpha(id="alpha2")], EXIT_FINDING),
