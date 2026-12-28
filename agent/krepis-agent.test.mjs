@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -21,8 +24,21 @@ const events = [
   { type: 'message_stop' },
 ];
 
-async function fixture(t, status = 200) {
+/** An answer that uses one of Claude Code's own tools. */
+const uses = ({ name, input }) => [
+  events[0],
+  { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_example', name, input: {} } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } },
+  events[3],
+  { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage },
+  events[5],
+];
+
+/** `statuses`: one for each request, and the last one for all that follow. */
+async function fixture(t, { statuses = [200], tool, mode = 'write', externalTools = true } = {}) {
   const requests = [];
+  const asked = [];
+  const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (request.url === '/v1/models') return json({ data: [{ id: model, mode: 'claude-plan' }] });
@@ -33,15 +49,17 @@ async function fixture(t, status = 200) {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
+      const status = statuses[Math.min(requests.length, statuses.length - 1)];
       requests.push({ path: request.url, headers: request.headers, body });
       if (status !== 200) {
         response.writeHead(status, { 'content-type': 'application/json', 'retry-after': '60' });
         response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key } }));
       } else if (body.stream) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
-        response.end(events.map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
+        const used = JSON.stringify(body.messages).includes('"tool_result"');
+        response.end((tool && !used ? uses(tool) : events).map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
       } else {
-        json({ ...reply, content: [{ type: 'text', text: 'Hello from the fake router' }], stop_reason: 'end_turn' });
+        json({ ...reply, content: [{ type: 'text', text: tool ? '<block>no</block>' : 'Hello from the fake router' }], stop_reason: 'end_turn' });
       }
       return;
     }
@@ -56,6 +74,7 @@ async function fixture(t, status = 200) {
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
       KREPIS_ROUTER_KEY: key, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
+      DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
     },
   });
   const closed = once(child, 'close');
@@ -75,6 +94,12 @@ async function fixture(t, status = 200) {
         assert.ok(!line.done, 'Connector ended while waiting for ' + method + ': ' + stderr);
         seen.push(line.value);
         const message = JSON.parse(line.value);
+        if (message.method === 'session/request_permission') {
+          asked.push(message.params.toolCall);
+          const no = message.params.options.find(({ kind }) => kind.startsWith('reject'));
+          const outcome = { outcome: 'selected', optionId: no.optionId };
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome } }) + '\n');
+        }
         if (!message.method && message.id === id) return message;
       }
     } finally {
@@ -84,17 +109,18 @@ async function fixture(t, status = 200) {
   t.after(async () => {
     child.stdin.end();
     await closed;
+    rmSync(cwd, { recursive: true, force: true });
     assert.doesNotMatch(seen.join('\n') + stderr, new RegExp(key + '|' + signIn + '|unwanted-'));
   });
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
   const session = await call('session/new', {
-    cwd: process.cwd(), mcpServers: [], _meta: { krepis: { mode: 'write', externalTools: true } },
+    cwd, mcpServers: [], _meta: { krepis: { mode, externalTools } },
   });
   assert.ok(session.result?.sessionId, JSON.stringify(session));
   const sessionId = session.result.sessionId;
   const prompt = () => call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Say hello' }] });
-  return { child, closed, call, prompt, seen, requests, session };
+  return { child, closed, call, prompt, seen, requests, session, asked, cwd };
 }
 
 test('runs the pinned adapter with both modes, a fixed model and only caller tools', async (t) => {
@@ -133,9 +159,9 @@ test('runs the pinned adapter with both modes, a fixed model and only caller too
   assert.deepEqual(live(), [], 'no process in the adapter group survives EOF');
 });
 
-for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503, -32005, 2]]) {
+for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503, -32005, 3]]) {
   test('maps HTTP ' + status + ' to ACP ' + code + ' without switching models', async (t) => {
-    const { prompt, requests } = await fixture(t, status);
+    const { prompt, requests } = await fixture(t, { statuses: [status] });
     const answer = await prompt();
     assert.equal(answer.error?.code, code, JSON.stringify(answer));
     assert.deepEqual(answer.error.data._meta.workedBy, [{ model, family: 'claude' }]);
@@ -144,3 +170,34 @@ for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503
     assert.ok(requests.every(({ body }) => body.model === version));
   });
 }
+
+test('runs a shell command in write mode without a question, and with the variables of the product', async (t) => {
+  const command = 'echo "cargo=$CARGO_HOME telemetry=$DISABLE_TELEMETRY" > made.txt; cat made.txt';
+  const { prompt, seen, requests, asked } = await fixture(t, {
+    externalTools: false, tool: { name: 'Bash', input: { command, description: 'Make a file' } },
+  });
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
+  assert.deepEqual(asked, [], 'a product that says no to every question gets no work done');
+  assert.match(seen.join('\n'), /cargo=\/example\/cargo telemetry=[^1]/);
+  // The judge of auto mode is another Claude model, which has no tools.
+  assert.ok(requests.some(({ body }) => body.model !== version), 'the judge was asked');
+  assert.ok(requests.every(({ body }) => body.model === version || !body.tools?.length));
+});
+
+test('does not write a file in a session that starts as a review', async (t) => {
+  const input = { file_path: 'made.txt', content: 'x' };
+  const { prompt, session, asked, cwd } = await fixture(t, {
+    externalTools: false, mode: 'review', tool: { name: 'Write', input },
+  });
+  assert.equal(session.result.modes.currentModeId, 'review');
+  input.file_path = join(cwd, 'made.txt');
+  await prompt();
+  assert.equal(asked.length, 1);
+  assert.equal(existsSync(input.file_path), false);
+});
+
+test('tries again when the model is overloaded for a moment', async (t) => {
+  const { prompt, requests } = await fixture(t, { statuses: [529, 200] });
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
+  assert.equal(requests.length, 2);
+});
