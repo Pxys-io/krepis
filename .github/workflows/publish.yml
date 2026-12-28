@@ -1,7 +1,7 @@
 name: Publish to PyPI
 
 # The one release step. A push to main that changed the package since the last release builds it as the next
-# patch version, tags that commit, publishes it and attaches the host locks. The Git tag is the version's only home
+# patch version, tags that commit, publishes it and attaches the host locks and agent package. The Git tag is the version's only home
 # (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
@@ -40,7 +40,7 @@ jobs:
         id: next
         with:
           package: krepis
-          paths: src pyproject.toml locks
+          paths: src pyproject.toml locks agent
 
   tag:
     name: Tag the release
@@ -82,7 +82,7 @@ jobs:
           skip-existing: true  # a second attempt after an upload that did succeed
 
   locks:
-    name: Attach the host locks to the release
+    name: Attach the host locks and agent package to the release
     needs: [build, tag, publish]
     # Each recent version in a job of its own, whatever happened to the others or to this run's upload: any earlier run
     # may have stopped before its locks. A version that has them is done in seconds.
@@ -101,6 +101,48 @@ jobs:
           package: krepis
           version: ${{ matrix.version }}
           verify: router/bin/litellm --version
+      - name: Check for the agent package
+        id: agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}  # this job has no checkout for gh to read it from
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          assets="$(gh release view "v$VERSION" --json assets --jq '.assets[].name')"
+          if ! grep -Fxq krepis-agent.tgz <<< "$assets"; then
+            echo "missing=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.agent.outputs.missing
+        with:
+          ref: refs/tags/v${{ matrix.version }}
+          path: agent-release
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
+        if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test and pack the agent from its release tag
+        if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
+        working-directory: agent-release/agent
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm version "$VERSION" --allow-same-version --no-git-tag-version
+          archive="$(npm pack --pack-destination "$RUNNER_TEMP" --json | jq -r '.[0].filename')"
+          mv "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/krepis-agent.tgz"
+      - name: Attach the agent package
+        if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}  # this job has no checkout for gh to read it from
+          VERSION: ${{ matrix.version }}
+        run: gh release upload "v$VERSION" "$RUNNER_TEMP/krepis-agent.tgz"
 
   notify-main-failure:
     needs: [build, tag, publish, locks]

@@ -164,7 +164,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 container=deployment.container_name, entrypoint=command_line,
                 config_target=deployment.config_target, config_source=Path(sources[deployment.config_target]),
                 folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
-                ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot))
+                ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot),
+                apply=leads.apply)
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)
         return _published(s3, settings, build, agent, op, cadence(op, leads.check_minutes), now, event, failed, done)
@@ -482,7 +483,8 @@ def _published(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, a
                          findings=[{"key": "op", "detail": op}, *(findings or [])], now=now)
         publish_envelope(s3, settings, check_id(agent, op), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
-        return failed("publish_failed", error_type=type(error).__name__)
+        # What the run did stays on the line: the bot may already have changed issues.
+        return failed("publish_failed", error_type=type(error).__name__, **fields)
     return 0, {**event, "outcome": "ok", "published": True, **fields}
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from krepis.agent_slot import failure_page, fetch_inputs, live
@@ -117,7 +118,6 @@ def test_a_page_redirect_is_refused_never_followed(monkeypatch) -> None:
     import threading
     import urllib.error
 
-    import pytest
 
     class Redirect(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - the server's hook name
@@ -141,13 +141,19 @@ def test_a_page_redirect_is_refused_never_followed(monkeypatch) -> None:
 
 
 def test_a_page_index_must_be_a_plain_loopback_url_and_its_folder_no_file_name() -> None:
-    import pytest
     from pydantic import ValidationError
 
     for index in ("http://localhost:5190.example.com/next", "http://user@127.0.0.1:5190/next",
                   "https://127.0.0.1:5190/next", "http://127.0.0.1:5190/next?x=1", "http://example.com:5190/next"):
         with pytest.raises(ValidationError):
             PageSource(index=index, folder="console")
-    with pytest.raises(ValidationError):
-        InputSettings(check_id="sample_inputs", label="Sample agent records", bucket="b", files={"console": "k"},
+    with pytest.raises(ValidationError, match="must not be a file name"):
+        InputSettings(check_id="sample_inputs", label="Sample agent records", bucket="example-records",
+                      files={"console": "k"},
                       pages=PageSource(index="http://127.0.0.1:5190/next/text", folder="console"))
+
+
+def test_a_copied_record_can_not_take_the_name_of_a_file_a_job_writes():
+    with pytest.raises(ValueError, match="the jobs write those"):
+        InputSettings(check_id="sample_inputs", label="Sample agent records", bucket="example-records",
+                      files={"sweep.new.json": "k"})

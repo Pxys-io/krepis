@@ -5,23 +5,35 @@ runs this. The job runs as `<image entrypoint> job --config <config target> --jo
 <job>-<UTC date>` by `podman exec` in the running live container, so it uses the live release's
 pinned prompt, config and credentials. Agens claims the run id before it posts, so a second start
 on one UTC day never posts twice; release staging refuses a calendar with two starts on one date.
+
+A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
+file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
+start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
+called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows]}`,
+which its prompt tells it to read. Each such start has a run id of its own, and its rows are new again until a run with
+them ended well.
+
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
 prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
 stop hook publishes the error envelope and pages."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from krepis.safe_arguments import ArgumentParser
 
-from .context import JOB
+from . import agent_folder
+from .context import JOB, LiveJob
 
 if TYPE_CHECKING:
     from . import slot
@@ -102,14 +114,15 @@ def timer_name(agent: str, job: str) -> str:
     return f"agent-job-{agent}@{job}.timer"
 
 
-def timer(agent: str, job: str, calendar: str) -> str:
-    """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start
-    missed while the host was down; the run id is the UTC date, so the job posts once a day."""
+def timer(agent: str, job: str, entry: LiveJob) -> str:
+    """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start missed while the host
+    was down; the run id keeps that from posting twice. systemd ignores `X-Rows`, which this module reads back."""
+    rows = f"X-Rows={entry.rows}\n" if entry.rows else ""
     return f"""[Unit]
 Description={label(agent, job)}
-
+{rows}
 [Timer]
-OnCalendar={calendar}
+OnCalendar={entry.calendar}
 Persistent=true
 
 [Install]
@@ -134,28 +147,109 @@ def starts(command: Runner, calendar: str, count: int) -> list[datetime] | None:
     return found[:count] if code == 0 and len(found) >= count else None
 
 
-def calendar_refusal(command: Runner, calendar: str) -> str | None:
+def calendar_refusal(command: Runner, calendar: str, *, daily: bool) -> str | None:
     """Why a job calendar cannot be installed: systemd refuses it, its output shows fewer starts than
-    asked for (a calendar that ends, or output this module cannot read), or two starts share a UTC
-    date (the second would reuse the first's run id and post nothing)."""
+    asked for (a calendar that ends, or output this module cannot read), or two starts of a `daily` job, one without
+    `rows`, share a UTC date (the second would reuse the first's run id and post nothing)."""
     code, found = analyze(command, calendar, CHECKED_STARTS)
     if code != 0:
         return f"job calendar refused by systemd (exit {code})"
     if len(found) < CHECKED_STARTS:
         return f"job calendar shows {len(found)} of {CHECKED_STARTS} starts"
-    if len({start.date() for start in found[:CHECKED_STARTS]}) != CHECKED_STARTS:
+    if daily and len({start.date() for start in found[:CHECKED_STARTS]}) != CHECKED_STARTS:
         return "job calendar starts more than once on one UTC date"
     return None
 
 
-def installed_calendar(deployment: LiveSettings, agent: str, job: str) -> str | None:
-    """The `OnCalendar=` of the job's installed timer, which activation wrote from the release."""
+def installed(deployment: LiveSettings, agent: str, job: str) -> tuple[str | None, str | None]:
+    """The `OnCalendar=` and `X-Rows=` of the job's installed timer, which activation wrote from the release."""
     try:
         text = (Path(deployment.job_timer_dir) / timer_name(agent, job)).read_text()
     except OSError:
-        return None
-    found = [line.removeprefix("OnCalendar=") for line in text.splitlines() if line.startswith("OnCalendar=")]
-    return found[0] if len(found) == 1 else None
+        return None, None
+    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return values.get("OnCalendar"), values.get("X-Rows")
+
+
+def local_date(calendar: str, now: datetime) -> str:
+    """Today where the calendar's times are: systemd takes a time zone as its last word, and else this host's, UTC."""
+    try:
+        zone = ZoneInfo(calendar.split()[-1])
+    except (ValueError, OSError, ZoneInfoNotFoundError):
+        return now.date().isoformat()
+    return now.astimezone(zone).date().isoformat()
+
+
+def listed(data: bytes, name: str, kind: type) -> tuple[dict[str, object], list[object]]:
+    """A JSON object and its list `name`, whose entries are all of `kind`; ValueError for anything else."""
+    try:
+        document = cast(object, json.loads(data))
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+    entries = cast(dict[str, object], document).get(name) if isinstance(document, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(entry, kind) for entry in cast(list[object], entries)):
+        raise ValueError(f"needs a list named {name}")
+    return cast(dict[str, object], document), cast(list[object], entries)
+
+
+@dataclass(frozen=True)
+class Rows:
+    """What the file names now, split by what the job was given before on the same day.
+
+    `<job>.given.json` holds the keys of the rows that runs were given today, and is written once a run ended well. So
+    a row reaches the reader at least once a day. When the end of a run is unknown, a second post is the price of never
+    dropping a row in silence."""
+
+    deployment: LiveSettings
+    job: str
+    day: str
+    new: list[dict[str, object]]
+    known: list[dict[str, object]]
+    #: Today's record once this run has ended well.
+    record: bytes
+    #: False when today's record could not be read: the container can change it, and it is begun anew.
+    history: bool
+
+    @staticmethod
+    def key(row: dict[str, object]) -> str:
+        kind, item = row["kind"], row["item"]
+        if not isinstance(kind, str) or not isinstance(item, str):
+            raise ValueError("a row needs a kind and an item")
+        return hashlib.sha256(json.dumps([kind, item]).encode()).hexdigest()[:16]
+
+    @classmethod
+    def read(cls, deployment: LiveSettings, name: str, job: str, day: str) -> Rows:
+        from .fetch_inputs import MAX_BYTES, opened
+
+        given: list[str] = []
+        history = True
+        with opened(deployment) as folder:
+            rows = cast(list[dict[str, object]], listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)[1])
+            try:
+                last, keys = listed(agent_folder.read(folder, f"{job}.given.json", MAX_BYTES), "keys", str)
+                given = cast(list[str], keys) if last.get("day") == day else []
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                history = False
+        before = set(given)
+        new = [row for row in rows if cls.key(row) not in before]
+        record = json.dumps({"day": day, "keys": [*given, *map(cls.key, new)]}).encode()
+        if len(record) > MAX_BYTES:
+            raise ValueError("more rows in one day than the next start can read")
+        return cls(deployment, job, day, new, [row for row in rows if cls.key(row) in before], record, history)
+
+    def _write(self, name: str, data: bytes) -> None:
+        from .fetch_inputs import opened
+
+        with opened(self.deployment) as folder:
+            agent_folder.write(folder, name, data)
+
+    def give(self) -> None:
+        self._write(f"{self.job}.new.json", json.dumps({"new": self.new, "known": self.known}).encode())
+
+    def given(self) -> None:
+        self._write(f"{self.job}.given.json", self.record)
 
 
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
@@ -172,10 +266,33 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
         return 1, {**event, "outcome": "error", "reason": reason, **detail}
 
     # The next start bounds this run's freshness; read first, so a job with no timer posts nothing.
-    calendar = installed_calendar(deployment, agent, job)
+    calendar, name = installed(deployment, agent, job)
     upcoming = starts(command, calendar, 1) if calendar is not None else None
-    if not upcoming:
+    if calendar is None or not upcoming:
         return failed("job_timer_missing")
+
+    def done(summary: str) -> tuple[int, dict[str, object]]:
+        cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
+        try:
+            envelope = build(check_id=identity, label=label(agent, job), status="ok",
+                             summary=f"{label(agent, job)}: {summary}", cadence_minutes=cadence,
+                             findings=[{"key": "run_id", "detail": run_id}], now=now)
+            publish_envelope(s3, settings, identity, envelope)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            return failed("publish_failed", error_type=type(error).__name__)
+        return 0, {**event, "outcome": "ok", "published": True}
+
+    rows: Rows | None = None
+    if name is not None:
+        try:
+            rows = Rows.read(deployment, name, job, local_date(calendar, now))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return failed("rows_failed", error_type=type(error).__name__)
+        run_id = event["run_id"] = f"{job}-{now.strftime('%Y-%m-%d-%H%M%S.%f')}"
+        event.update(new=len(rows.new), known=len(rows.known), history=rows.history)
+        if not rows.new:
+            return done(f"nothing new, {len(rows.known)} known")
+
     inspected = command([settings.podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}",
                          deployment.container_name], timeout=60)
     try:
@@ -185,24 +302,29 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     argv = cast(list[object], entrypoint) if isinstance(entrypoint, list) else []
     if not argv or not all(isinstance(part, str) for part in argv):
         return failed("container_not_running")
+
+    try:
+        if rows is not None:
+            rows.give()
+    except OSError as error:
+        return failed("rows_failed", error_type=type(error).__name__)
     try:
         result = command([settings.podman, "exec", deployment.container_name, *cast(list[str], argv),
                           "job", "--config", deployment.config_target, "--job", job, "--run-id", run_id],
                          timeout=EXEC_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return failed("job_timeout")
+    except OSError as error:
+        return failed("job_not_started", error_type=type(error).__name__)
     if result.returncode != 0:
         return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout))
-    cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
     try:
-        envelope = build(check_id=identity, label=label(agent, job), status="ok",
-                         summary=f"{label(agent, job)}: run {run_id} done", cadence_minutes=cadence,
-                         findings=[{"key": "run_id", "detail": run_id}], now=now)
-        publish_envelope(s3, settings, identity, envelope)
-    except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
-        return failed("publish_failed", error_type=type(error).__name__)
-    return 0, {**event, "outcome": "ok", "published": True}
+        if rows is not None:
+            rows.given()
+    except OSError as error:
+        return failed("rows_not_recorded", error_type=type(error).__name__)
+    return done(f"run {run_id} done" + (f", {len(rows.new)} new" if rows is not None else ""))
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:

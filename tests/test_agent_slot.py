@@ -5,6 +5,7 @@ import io
 import re
 from types import SimpleNamespace
 import json
+import os
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -1271,12 +1272,12 @@ def test_job_calendar_reads_systemd_252_output_as_well_as_255():
     def command_for(analyzed, code=0):
         return lambda argv, *, timeout: subprocess.CompletedProcess(argv, code, analyzed, "")
     for analyzed in (ANALYZED, ANALYZED_252):
-        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC") is None
+        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC", daily=True) is None
         assert job.starts(command_for(analyzed), "Mon..Fri 13:00 UTC", 8)[-1].day == 8
     # Output it cannot read is named as such, never as systemd's refusal.
     unread = ANALYZED.replace("Iteration #", "Iteración #")
-    assert job.calendar_refusal(command_for(unread), "x") == "job calendar shows 1 of 8 starts"
-    assert job.calendar_refusal(command_for("", 1), "9am") == "job calendar refused by systemd (exit 1)"
+    assert job.calendar_refusal(command_for(unread), "x", daily=True) == "job calendar shows 1 of 8 starts"
+    assert job.calendar_refusal(command_for("", 1), "9am", daily=True) == "job calendar refused by systemd (exit 1)"
 
 
 def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
@@ -1392,7 +1393,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
 
     calls, command = command_for(ANALYZED)
     assert run(command)[1]["reason"] == "job_timer_missing" and calls == []
-    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", "Mon..Fri 13:00 UTC"))
+    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", context.LiveJob("p.md", "Mon..Fri 13:00 UTC", None)))
     next_day = ANALYZED.replace("Thu 2026-12-24", "Fri 2026-12-25")
     calls, command = command_for(next_day, exit_code=3)
     status, line = run(command)
@@ -1406,12 +1407,113 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
     # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
-    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd (exit 1)"
+    assert job.calendar_refusal(command_for("")[1], "9am", daily=True) == "job calendar refused by systemd (exit 1)"
     twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
-    assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
+    assert job.calendar_refusal(command_for(twice)[1], "x", daily=True) == "job calendar starts more than once on one UTC date"
+    assert job.calendar_refusal(command_for(twice)[1], "x", daily=False) is None
     # A failed or killed run pages and publishes under the same check.
     from krepis.agent_slot import failure_page
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
+
+
+def test_a_link_that_the_container_leaves_in_its_folder_is_never_followed(tmp_path):
+    from krepis.agent_slot import agent_folder
+
+    state, outside = tmp_path / "state", tmp_path / "outside"
+    state.mkdir()
+    outside.mkdir()
+    (outside / "secret").write_text("x")
+    (state / "inputs").symlink_to(outside)
+    with pytest.raises(OSError):
+        agent_folder.open_folder(state, "inputs", create=True)
+    (state / "inputs").unlink()
+    folder = agent_folder.open_folder(state, "inputs", create=True)
+    (state / "inputs" / "rows.json").symlink_to(outside / "secret")
+    (state / "inputs" / ".rows.json.tmp").symlink_to(outside / "secret")
+    with pytest.raises(OSError):
+        agent_folder.read(folder, "rows.json", 9)
+    agent_folder.write(folder, "rows.json", b"{}")
+    os.close(folder)
+    assert (outside / "secret").read_text() == "x" and list(outside.iterdir()) == [outside / "secret"]
+    assert (state / "inputs" / "rows.json").read_text() == "{}"
+
+
+def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_day(tmp_path, settings, deployment):
+    """A quiet start calls no model. Rows whose run failed are new again; rows given yesterday are new today, by the
+    calendar's own time zone."""
+    from datetime import datetime, timedelta, timezone
+
+    from krepis.agent_slot import job
+
+    timers, inputs = tmp_path / "systemd", Path(deployment.state).parent / "inputs"
+    timers.mkdir()
+    inputs.mkdir(parents=True)
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    timer = timers / job.timer_name(AGENT, "sweep")
+    timer.write_text(job.timer(AGENT, "sweep", context.LiveJob("p.md", "07/2:00 America/Los_Angeles", "stuck.json")))
+    asked, code = [], 0
+
+    def command(argv, *, timeout):
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED.replace("2026-12-24", "2027-12-24"), "")
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
+        given = json.loads((inputs / "sweep.new.json").read_text())
+        asked.append((argv[-1], [r["item"] for r in given["new"]], [r["item"] for r in given["known"]]))
+        if code is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, code, "", "")
+
+    class Store:
+        def put_object(self, **kwargs):
+            pass
+
+    def run(now, *items):
+        (inputs / "stuck.json").write_text(json.dumps({"rows": [{"kind": "review", "item": item} for item in items]}))
+        asked.clear()
+        status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                               s3=Store(), build=lambda **kwargs: {}, now=now)
+        return status, line.get("reason"), [(new, known) for _, new, known in asked]
+
+    morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+    assert run(morning) == (0, None, [])
+    # A run that failed, or whose end is unknown, was not given its rows: they come again.
+    code = 3
+    assert run(morning, "a") == (1, "job_failed", [(["a"], [])])
+    code = None
+    assert run(morning, "a") == (1, "job_timeout", [(["a"], [])])
+    code = 0
+    assert run(morning, "a") == (0, None, [(["a"], [])])
+    assert run(morning, "a") == (0, None, [])
+    assert run(morning, "a", "b") == (0, None, [(["b"], ["a"])])
+    # 7 PM in Los Angeles is the next day in UTC, and still the same day for the job.
+    assert run(morning + timedelta(hours=12), "a", "b") == (0, None, [])
+    # "a" is gone for one run and comes back the same day: it was given before.
+    assert run(morning, "b", "c") == (0, None, [(["c"], ["b"])])
+    assert run(morning, "a", "d") == (0, None, [(["d"], ["a"])])
+    assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
+    # A history that the container broke is started anew, and not a reason to stop for good.
+    (inputs / "sweep.given.json").write_text("[" * 200_000)
+    assert run(morning, "a") == (0, None, [(["a"], [])])
+    assert run(morning, "a") == (0, None, [])
+    # A record of another shape is not a quiet day, and neither is none.
+    for body in ('{"rows": {}}', '{"rows": ""}', '{"rows": ["x"]}', '[]', '{"rows": [{"item": "a"}]}',
+                 '{"rows": [{"kind": "review", "item": {"a": 1}}]}', None):
+        (inputs / "stuck.json").unlink()
+        if body is not None:
+            (inputs / "stuck.json").write_text(body)
+        status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                               s3=Store(), build=lambda **kwargs: {}, now=morning)
+        assert (status, line["reason"]) == (1, "rows_failed"), body
+
+    def watched(rows):
+        entry = {"prompt": "p.md", "calendar": "*-*-* 07,09:35 America/Los_Angeles", "rows": rows}
+        return context.live_jobs({"live": {"jobs": {"sweep": entry}}})["sweep"].rows
+
+    assert watched("review_queue.v1.json") == "review_queue.v1.json"
+    for refused in ("../x.json", "x.txt", "sweep.given.json"):
+        with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):
+            watched(refused)
 
 
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
@@ -1613,7 +1715,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     with monkeypatch.context() as patch:
         patch.setattr("krepis.agent_slot.publish_agens_health.publish_envelope", unavailable)
         status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
-        assert (status, line["reason"]) == (1, "publish_failed")
+        # What the command did is not lost with the health record.
+        assert (status, line["reason"], line["tracks_idle"]) == (1, "publish_failed", ["acme/widgets#8"])
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
     assert (status, line["tracks_idle"], published[-1]["status"]) == (0, ["acme/widgets#8"], "ok")
