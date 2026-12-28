@@ -1613,7 +1613,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     with monkeypatch.context() as patch:
         patch.setattr("krepis.agent_slot.publish_agens_health.publish_envelope", unavailable)
         status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
-        assert (status, line["reason"]) == (1, "publish_failed")
+        # What the command did is not lost with the health record.
+        assert (status, line["reason"], line["tracks_idle"]) == (1, "publish_failed", ["acme/widgets#8"])
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
     assert (status, line["tracks_idle"], published[-1]["status"]) == (0, ["acme/widgets#8"], "ok")
