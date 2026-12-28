@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const model = 'example-plan';
 const version = 'claude-opus-4-6';
-const key = 'invented-router-key';
+const key = 'invented.router~key+one/x==';
 const signIn = 'sk-ant-oat01-invented-sign-in';
 const usage = { input_tokens: 12, output_tokens: 4, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
 const reply = { type: 'message', id: 'msg_example', role: 'assistant', model: version, content: [], usage };
@@ -247,8 +247,9 @@ test('tries again when the model is overloaded for a moment', async (t) => {
 });
 
 test('a model whose answers always stop halfway is down', async (t) => {
-  const { prompt } = await fixture(t, { statuses: ['lost'] });
+  const { prompt, requests } = await fixture(t, { statuses: ['lost'] });
   assert.equal((await prompt()).error?.code, -32005);
+  assert.ok(requests.length > 2); // One lost answer is not enough.
 });
 
 test('a prompt that is cancelled in the middle of an answer is cancelled, however often', async (t) => {
