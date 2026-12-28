@@ -1,8 +1,7 @@
-"""The host half of an API lead run: claim each start once, prove isolation before the run, and push only the
-run's own branch of its own listed track through the bot."""
+"""The host half of an API lead run: claim each start once, prove isolation before the run, and record or apply
+only a plan for the run's own repository and listed track through the bot."""
 from __future__ import annotations
 
-import base64
 import json
 import os
 import subprocess
@@ -46,20 +45,21 @@ def isolated_probe(monkeypatch):
     monkeypatch.setattr(network, "probe", lambda *a, **k: network.Isolation((), (), {"probed": 5}))
 
 
+def plan(*actions):
+    return list(actions) or [
+        {"action": "comment", "repo": "tools", "issue": 12, "body": "Done."},
+        {"action": "label", "repo": "tools", "issue": 12, "label": "done"},
+        {"action": "close", "repo": "tools", "issue": 12},
+    ]
+
+
 def result(**fields):
-    return {"fire": FIRE, "track": "example/tools#7", "item": 12, "branch": "deepseek/lead-7/12",
-            "title": "Fix the example", "body": "What changed.", "stopped": "One item done.", **fields}
+    return {"fire": FIRE, "track": "example/tools#7", "item": 12, "plan": plan(),
+            "stopped": "One item done.", **fields}
 
 
-def bundle(*refs):
-    """A v3 bundle header with a capability, a prerequisite and these refs, then a stand-in pack."""
-    lines = [b"# v3 git bundle", b"@object-format=sha1", b"-" + b"b" * 40 + b" base"]
-    lines += [b"a" * 40 + b" " + ref.encode() for ref in refs or ["refs/heads/deepseek/lead-7/12"]]
-    return b"\n".join(lines) + b"\n\nPACK"
-
-
-def setup_run(folder, written=None, heads=None, aws=None):
-    """A claimed start, and a command that answers the AWS probe and writes the run's files."""
+def setup_run(folder, written=None, aws=None):
+    """A claimed start, and a command that answers the AWS probe and writes the run's result."""
     (folder / f"claimed-{FIRE}.json").write_text(json.dumps({"fire": FIRE, "track": "example/tools#7"}))
     calls = []
 
@@ -70,19 +70,18 @@ def setup_run(folder, written=None, heads=None, aws=None):
         if "lead" in argv and "run" in argv:
             (folder / f"{FIRE}.json").write_text(written if isinstance(written, str) else json.dumps(
                 written if written is not None else result()))
-            (folder / f"{FIRE}.bundle").write_bytes(bundle(*(heads or [])))
             return done(argv)
         raise AssertionError(argv)
     return calls, command
 
 
-def finish(folder, config, command, asked, ask=None):
+def finish(folder, config, command, asked, ask=None, apply="record"):
     def answer(request):
         asked.append(request)
-        return {"outcome": "ok", "pull": 41, "url": "https://example.com/pull/41"}
+        return {"outcome": "ok", "run_id": f"run-{len(asked)}"}
     return lead_run.finish(agent=AGENT, fire=FIRE, command=command, podman="podman", container="agent-gen",
                            entrypoint=["node", "cli.js"], config_target="/etc/agens.json", config_source=config,
-                           folder=folder, runs_target=RUNS_TARGET, bot=BOT, ask=ask or answer)
+                           folder=folder, runs_target=RUNS_TARGET, bot=BOT, ask=ask or answer, apply=apply)
 
 
 def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder: Path) -> None:
@@ -97,40 +96,79 @@ def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder: Path) ->
     assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv), swap_root=folder.parent / "swap") == ([], ["start_name_refused"])
 
 
-def test_a_run_pushes_its_own_branch_and_opens_its_pull_request_through_the_bot(folder, config):
+def test_leads_apply_defaults_to_record_and_accepts_only_record_or_apply():
+    from krepis.agent_slot.settings import LeadSettings
+
+    assert LeadSettings().apply == "record"
+    assert LeadSettings(apply="apply").apply == "apply"
+    with pytest.raises(ValueError, match="apply"):
+        LeadSettings(apply="send")
+
+
+def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder, config):
     calls, command = setup_run(folder)
     asked = []
     outcome = finish(folder, config, command, asked)
-    assert [request["action"] for request in asked] == ["push", "open"]
-    assert asked[0] == {"action": "push", "repo": "tools", "head": "deepseek/lead-7/12",
-                        "bundle": base64.b64encode(bundle()).decode()}
-    assert "Closes #12" in str(asked[1]["body"])
-    assert outcome["url"] == "https://example.com/pull/41" and outcome["aws_visible"] == 0
+    assert asked == [] and outcome["aws_visible"] == 0
+    assert (outcome["planned"], outcome["applied"], outcome["refused"]) == (3, 0, 0)
+    assert outcome["run_id"] == FIRE
     assert calls[1][:4] == ["podman", "exec", "agent-gen", "node"] and calls[1][-5:-2] == ["run", "--fire", FIRE]
     assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
-    # Agens settles the fire and posts its pull request from this file.
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
-        "fire": FIRE, "outcome": "opened", "pull": outcome["pull"], "url": "https://example.com/pull/41",
-        "item": 12, "track": "example/tools#7"}
+        "fire": FIRE, "outcome": "planned", "item": 12, "track": "example/tools#7",
+        "actions": [{**action, "outcome": "planned"} for action in plan()]}
+
+
+def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_line(folder, config):
+    comment = {**plan()[0], "body": "é" * 60000}
+    written = json.dumps(result(plan=[comment]), ensure_ascii=False)
+    assert len(json.dumps(finish(folder, config, setup_run(folder, written)[1], []))) < 1000
+    path = folder / f"outcome-{FIRE}.json"
+    assert json.loads(path.read_text())["actions"] == [{**comment, "outcome": "planned"}]
+    ended = path.stat().st_mtime
+    [row] = lead_run.ledger(folder, AGENT, ended)
+    assert (row["step"], row["item"]) == ("review", "example/tools#12")
+    assert lead_run.ledger(folder, AGENT, ended + lead_run.LEDGER_KEEP_S + 1) == []
+
+
+def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, config):
+    calls, command = setup_run(folder)
+    asked = []
+    outcome = finish(folder, config, command, asked, apply="apply")
+    assert [request["action"] for request in asked] == ["comment", "label", "close"]
+    assert [request["repo"] for request in asked] == ["tools", "tools", "tools"]
+    assert [request["issue"] for request in asked] == [12, 12, 12]
+    assert (outcome["planned"], outcome["applied"], outcome["refused"]) == (3, 3, 0)
+    assert outcome["run_id"] == FIRE
+    assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
+        "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7",
+        "actions": [{**action, "outcome": "applied"} for action in plan()]}
 
 
 @pytest.mark.parametrize(("written", "code"), [
-    (result(branch="deepseek/lead-9/12"), "lead_branch_refused"),
-    (result(branch="main"), "lead_branch_refused"),
+    (result(plan=plan({"action": "comment", "repo": "other/tools", "issue": 12, "body": "No."})),
+     "lead_repo_refused"),
+    (result(plan=plan({"action": "merge", "repo": "tools", "issue": 12})), "lead_result_refused"),
+    (result(plan=[{"action": "close", "repo": "tools", "issue": i} for i in range(lead_run.MAX_ACTIONS + 1)]),
+     "lead_result_refused"),
+    (result(plan={"action": "close", "repo": "tools", "issue": 12}), "lead_result_refused"),
     (result(track="example/library#9"), "lead_result_refused"),
     (result(fire="fedcba9876543210"), "lead_result_refused"),
     (result(item="12"), "lead_result_refused"),
     ("[1, 2]", "lead_result_refused"),
     ("not json", "lead_result_refused"),
 ])
-def test_a_run_naming_another_lead_s_branch_or_repository_pushes_nothing(folder, config, written, code):
+def test_a_run_naming_another_repository_or_an_unknown_action_sends_nothing(folder, config, written, code):
     asked = []
     with pytest.raises(lead_run.Refused) as refused:
-        finish(folder, config, setup_run(folder, written=written)[1], asked)
+        finish(folder, config, setup_run(folder, written=written)[1], asked, apply="apply")
     assert refused.value.code == code and asked == []
+    detail = refused.value.detail
+    assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
+        FIRE, FIRE, 0, 0, 0)
 
 
-def test_a_track_owned_elsewhere_or_unlisted_pushes_nothing(folder, config):
+def test_a_track_owned_elsewhere_or_unlisted_sends_nothing(folder, config):
     asked = []
     with pytest.raises(lead_run.Refused, match="lead_repo_refused"):
         lead_run.finish(agent=AGENT, fire=FIRE, command=setup_run(folder)[1], podman="podman", container="c",
@@ -139,14 +177,6 @@ def test_a_track_owned_elsewhere_or_unlisted_pushes_nothing(folder, config):
     config.write_text(json.dumps({"leads": {"tracks": TRACKS[2:], "run": {"out_path": RUNS_TARGET}}}))
     with pytest.raises(lead_run.Refused, match="track_not_listed"):
         finish(folder, config, setup_run(folder)[1], asked)
-    assert asked == []
-
-
-def test_a_bundle_carrying_any_other_ref_pushes_nothing(folder, config):
-    asked = []
-    heads = ["refs/heads/deepseek/lead-7/12", "refs/heads/main"]
-    with pytest.raises(lead_run.Refused, match="lead_bundle_refused"):
-        finish(folder, config, setup_run(folder, heads=heads)[1], asked)
     assert asked == []
 
 
@@ -223,13 +253,6 @@ def test_the_lead_brief_and_run_folder_are_pinned_by_the_host_never_named_in_the
         slot.pin_role({"state_path": "/s/state.db"}, role)
 
 
-@pytest.mark.parametrize("data", [b"# v2 git bundle\n" + b"a" * 40 + b" refs/heads/main\nno blank line",
-                                  b"not a bundle\n\n", b"# v2 git bundle\nnot-an-oid refs/heads/x\n\n"])
-def test_a_bundle_header_git_would_not_read_pushes_nothing(data):
-    with pytest.raises(lead_run.Refused, match="lead_bundle_refused"):
-        lead_run.bundle_refs(data)
-
-
 def test_the_run_folder_replaced_by_a_link_is_never_followed(folder: Path, config: Path, tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -242,19 +265,66 @@ def test_the_run_folder_replaced_by_a_link_is_never_followed(folder: Path, confi
         finish(folder, config, lambda argv, *, timeout: done(argv), [])
 
 
-def test_a_bot_call_that_raises_is_a_fixed_reason_and_opens_nothing(folder, config):
+def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, config):
     asked = []
 
     def broken(request):
         asked.append(request)
         raise TimeoutError("read timed out")
-    with pytest.raises(lead_run.Refused, match="bot_push_unanswered"):
-        finish(folder, config, setup_run(folder)[1], [], ask=broken)
-    assert [request["action"] for request in asked] == ["push"]
+    with pytest.raises(lead_run.Refused, match="bot_comment_unanswered"):
+        finish(folder, config, setup_run(folder)[1], [], ask=broken, apply="apply")
+    assert [request["action"] for request in asked] == ["comment"]
 
 
-def test_a_run_unit_outlasts_its_setup_run_and_both_bot_calls():
-    assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + 2 * lead_run.BOT_CALL_S
+def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config):
+    asked = []
+
+    def broken(request):
+        asked.append(request)
+        if len(asked) == 2:
+            raise TimeoutError("read timed out")
+        return {"outcome": "ok"}
+
+    command = setup_run(folder)[1]
+    with pytest.raises(lead_run.Refused, match="bot_label_unanswered") as failed:
+        finish(folder, config, command, asked, ask=broken, apply="apply")
+    assert asked == plan()[:2]
+    detail = failed.value.detail
+    assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
+        FIRE, FIRE, 3, 1, 0)
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_label_unanswered")
+    assert outcome["actions"] == [{**plan()[0], "outcome": "applied"},
+                                  {**plan()[1], "outcome": "unanswered"},
+                                  {**plan()[2], "outcome": "planned"}]
+
+
+@pytest.mark.parametrize("denied", [1, 3])
+def test_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, denied):
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        if len(asked) <= denied:
+            return {"outcome": "refused", "reason": "denied"}
+        return {"outcome": "ok"}
+
+    with pytest.raises(lead_run.Refused, match="bot_comment_refused") as failed:
+        finish(folder, config, setup_run(folder)[1], asked, ask=answer, apply="apply")
+    assert asked == plan()
+    detail = failed.value.detail
+    assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 3 - denied, denied)
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["outcome"] == "failed"
+    assert outcome["actions"][:denied] == [
+        {**action, "outcome": "refused", "reason": "denied"} for action in plan()[:denied]]
+    assert outcome["actions"][denied:] == [{**action, "outcome": "applied"} for action in plan()[denied:]]
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_comment_refused", "example/tools#12")
+
+
+def test_a_run_unit_outlasts_its_setup_run_and_every_bot_call():
+    assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + lead_run.MAX_ACTIONS * lead_run.BOT_CALL_S
 
 
 def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder: Path) -> None:
@@ -268,7 +338,7 @@ def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder: Path) -> No
 def test_a_run_that_stops_without_a_change_keeps_agens_s_code_in_the_failure(folder, config):
     """The run's own code reaches the journal, so the failure page's reason is there, not only an exit status."""
     calls, command = setup_run(folder)
-    settled = {"event": "lead_run_settled", "fire": FIRE, "outcome": "failed", "error": "lead_bundle_failed"}
+    settled = {"event": "lead_run_settled", "fire": FIRE, "outcome": "failed", "error": "lead_no_change"}
 
     def stopped(argv, *, timeout):
         if "lead" in argv and "run" in argv:
@@ -348,7 +418,7 @@ def test_the_leads_record_shows_each_run_s_step_from_the_host_s_own_files(tmp_pa
     _file(runs, "outcome-" + "c" * 16 + ".json", {"fire": "c" * 16, "outcome": "opened", "item": 12,
                                                     "url": "https://example.com/pull/5", "track": track})
     _file(runs, "claimed-" + "d" * 16 + ".json", {"fire": "d" * 16, "track": track})
-    _file(runs, "outcome-" + "d" * 16 + ".json", {"fire": "d" * 16, "outcome": "failed", "reason": "lead_bundle_refused"})
+    _file(runs, "outcome-" + "d" * 16 + ".json", {"fire": "d" * 16, "outcome": "failed", "reason": "lead_result_refused"})
     _file(runs, "claimed-" + "e" * 16 + ".json", {"fire": "e" * 16, "track": track})
     _file(runs, "outcome-" + "e" * 16 + ".json", {"fire": "e" * 16, "outcome": "failed", "reason": "x"},
           mtime=now - lead_run.LEDGER_KEEP_S - 60)
@@ -358,7 +428,7 @@ def test_the_leads_record_shows_each_run_s_step_from_the_host_s_own_files(tmp_pa
         "a" * 16: "waiting", "b" * 16: "working", "c" * 16: "review", "d" * 16: "stopped"}
     assert (rows["a" * 16]["run"], rows["a" * 16]["runs"], rows["a" * 16]["item"]) == (2, 3, None)
     assert (rows["c" * 16]["item"], rows["c" * 16]["pull"]) == ("acme/widgets#12", "https://example.com/pull/5")
-    assert rows["d" * 16]["reason"] == "lead_bundle_refused" and rows["d" * 16]["ended"] is not None
+    assert rows["d" * 16]["reason"] == "lead_result_refused" and rows["d" * 16]["ended"] is not None
     assert all(row["who"] == "gen" and row["track"] == track for row in rows.values())
 
 

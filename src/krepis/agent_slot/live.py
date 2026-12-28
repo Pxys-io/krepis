@@ -277,7 +277,9 @@ class BoxRuntime:
                                 "parameters": parameter_refs})
         spec = image_dir / "image.json"
         swap.atomic_json(spec, signed.ensure_spec(release.pin, podman=self.settings.podman,
-                                                  cosign=self.settings.cosign, cache=self.verified))
+                                                  cosign=self.settings.cosign, cache=self.verified,
+                                                  account=self.deployment.account,
+                                                  uid=identity.pw_uid, gid=identity.pw_gid))
         content = quadlet(image, uid=identity.pw_uid, gid=identity.pw_gid,
                           memory_max=memory_max, tasks_max=tasks_max,
                           config=image_dir / "config.json", role=role,
