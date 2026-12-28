@@ -5,23 +5,34 @@ runs this. The job runs as `<image entrypoint> job --config <config target> --jo
 <job>-<UTC date>` by `podman exec` in the running live container, so it uses the live release's
 pinned prompt, config and credentials. Agens claims the run id before it posts, so a second start
 on one UTC day never posts twice; release staging refuses a calendar with two starts on one date.
+
+A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
+file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
+start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
+called and nothing is posted. Otherwise the job finds `<job>.json` beside it, `{"new": [rows], "known": [rows]}`, which
+its prompt tells it to read, and the run id comes from the date and the new rows.
+
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
 prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
 stop hook publishes the error envelope and pages."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from krepis.safe_arguments import ArgumentParser
 
-from .context import JOB
+from .context import JOB, LiveJob
+from .fetch_inputs import folder, write
 
 if TYPE_CHECKING:
     from . import slot
@@ -102,14 +113,15 @@ def timer_name(agent: str, job: str) -> str:
     return f"agent-job-{agent}@{job}.timer"
 
 
-def timer(agent: str, job: str, calendar: str) -> str:
-    """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start
-    missed while the host was down; the run id is the UTC date, so the job posts once a day."""
+def timer(agent: str, job: str, entry: LiveJob) -> str:
+    """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start missed while the host
+    was down; the run id keeps that from posting twice. systemd ignores `X-Rows`, which this module reads back."""
+    rows = f"X-Rows={entry.rows}\n" if entry.rows else ""
     return f"""[Unit]
 Description={label(agent, job)}
-
+{rows}
 [Timer]
-OnCalendar={calendar}
+OnCalendar={entry.calendar}
 Persistent=true
 
 [Install]
@@ -134,28 +146,76 @@ def starts(command: Runner, calendar: str, count: int) -> list[datetime] | None:
     return found[:count] if code == 0 and len(found) >= count else None
 
 
-def calendar_refusal(command: Runner, calendar: str) -> str | None:
+def calendar_refusal(command: Runner, calendar: str, *, daily: bool) -> str | None:
     """Why a job calendar cannot be installed: systemd refuses it, its output shows fewer starts than
-    asked for (a calendar that ends, or output this module cannot read), or two starts share a UTC
-    date (the second would reuse the first's run id and post nothing)."""
+    asked for (a calendar that ends, or output this module cannot read), or two starts of a `daily` job, one without
+    `rows`, share a UTC date (the second would reuse the first's run id and post nothing)."""
     code, found = analyze(command, calendar, CHECKED_STARTS)
     if code != 0:
         return f"job calendar refused by systemd (exit {code})"
     if len(found) < CHECKED_STARTS:
         return f"job calendar shows {len(found)} of {CHECKED_STARTS} starts"
-    if len({start.date() for start in found[:CHECKED_STARTS]}) != CHECKED_STARTS:
+    if daily and len({start.date() for start in found[:CHECKED_STARTS]}) != CHECKED_STARTS:
         return "job calendar starts more than once on one UTC date"
     return None
 
 
-def installed_calendar(deployment: LiveSettings, agent: str, job: str) -> str | None:
-    """The `OnCalendar=` of the job's installed timer, which activation wrote from the release."""
+def installed(deployment: LiveSettings, agent: str, job: str) -> tuple[str | None, str | None]:
+    """The `OnCalendar=` and `X-Rows=` of the job's installed timer, which activation wrote from the release."""
     try:
         text = (Path(deployment.job_timer_dir) / timer_name(agent, job)).read_text()
     except OSError:
-        return None
-    found = [line.removeprefix("OnCalendar=") for line in text.splitlines() if line.startswith("OnCalendar=")]
-    return found[0] if len(found) == 1 else None
+        return None, None
+    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return values.get("OnCalendar"), values.get("X-Rows")
+
+
+def local_date(calendar: str, now: datetime) -> str:
+    """Today where the calendar's times are: systemd takes a time zone as its last word, and else this host's, UTC."""
+    try:
+        zone = ZoneInfo(calendar.split()[-1])
+    except (ValueError, OSError, ZoneInfoNotFoundError):
+        return now.date().isoformat()
+    return now.astimezone(zone).date().isoformat()
+
+
+@dataclass(frozen=True)
+class Rows:
+    """What the file names now, split by what the job was given before on the same day."""
+
+    folder: Path
+    job: str
+    day: str
+    new: list[dict[str, object]]
+    known: list[dict[str, object]]
+
+    @staticmethod
+    def key(row: dict[str, object]) -> str:
+        return json.dumps([row["kind"], row["item"]])
+
+    @classmethod
+    def read(cls, folder: Path, name: str, job: str, day: str) -> Rows:
+        rows = cast(dict[str, list[dict[str, object]]], json.loads((folder / name).read_text()))["rows"]
+        try:
+            before = cast(dict[str, object], json.loads((folder / f"{job}-given.json").read_text()))
+        except FileNotFoundError:
+            before = {}
+        given = cast(list[str], before["keys"]) if before.get("day") == day else []
+        return cls(folder, job, day, [row for row in rows if cls.key(row) not in given],
+                   [row for row in rows if cls.key(row) in given])
+
+    @property
+    def run_id(self) -> str:
+        keys = "\n".join(sorted(self.key(row) for row in self.new))
+        return f"{self.job}-{self.day}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
+
+    def give(self) -> None:
+        write(self.folder, f"{self.job}.json", json.dumps({"new": self.new, "known": self.known}, indent=1).encode())
+
+    def given(self) -> None:
+        """Kept only after the job succeeded, so that a failed run's rows are new again at the next start."""
+        keys = [self.key(row) for row in [*self.known, *self.new]]
+        write(self.folder, f"{self.job}-given.json", json.dumps({"day": self.day, "keys": keys}).encode())
 
 
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
@@ -172,10 +232,33 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
         return 1, {**event, "outcome": "error", "reason": reason, **detail}
 
     # The next start bounds this run's freshness; read first, so a job with no timer posts nothing.
-    calendar = installed_calendar(deployment, agent, job)
+    calendar, name = installed(deployment, agent, job)
     upcoming = starts(command, calendar, 1) if calendar is not None else None
-    if not upcoming:
+    if calendar is None or not upcoming:
         return failed("job_timer_missing")
+
+    def done(summary: str) -> tuple[int, dict[str, object]]:
+        cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
+        try:
+            envelope = build(check_id=identity, label=label(agent, job), status="ok",
+                             summary=f"{label(agent, job)}: {summary}", cadence_minutes=cadence,
+                             findings=[{"key": "run_id", "detail": run_id}], now=now)
+            publish_envelope(s3, settings, identity, envelope)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            return failed("publish_failed", error_type=type(error).__name__)
+        return 0, {**event, "outcome": "ok", "published": True}
+
+    rows: Rows | None = None
+    if name is not None:
+        try:
+            rows = Rows.read(folder(deployment), name, job, local_date(calendar, now))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return failed("rows_unreadable", error_type=type(error).__name__)
+        run_id = event["run_id"] = rows.run_id
+        event.update(new=len(rows.new), known=len(rows.known))
+        if not rows.new:
+            return done(f"nothing new, {len(rows.known)} known")
+        rows.give()
     inspected = command([settings.podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}",
                          deployment.container_name], timeout=60)
     try:
@@ -194,15 +277,9 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if result.returncode != 0:
         return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout))
-    cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
-    try:
-        envelope = build(check_id=identity, label=label(agent, job), status="ok",
-                         summary=f"{label(agent, job)}: run {run_id} done", cadence_minutes=cadence,
-                         findings=[{"key": "run_id", "detail": run_id}], now=now)
-        publish_envelope(s3, settings, identity, envelope)
-    except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
-        return failed("publish_failed", error_type=type(error).__name__)
-    return 0, {**event, "outcome": "ok", "published": True}
+    if rows is not None:
+        rows.given()
+    return done(f"run {run_id} done" + (f", {len(rows.new)} new" if rows is not None else ""))
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:

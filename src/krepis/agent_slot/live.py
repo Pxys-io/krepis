@@ -286,17 +286,17 @@ class BoxRuntime:
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         self._back_up(image_dir, first)
 
-    def _stage_timers(self, image_dir: Path, jobs: dict[str, str]) -> None:
+    def _stage_timers(self, image_dir: Path, jobs: dict[str, context.LiveJob]) -> None:
         """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
         timers = image_dir / "jobs"
         if timers.exists():
             shutil.rmtree(timers)
         timers.mkdir()
-        for name, calendar in jobs.items():
+        for name, entry in jobs.items():
             # Checked here, before the live unit stops: activation's `enable` would refuse it after.
-            if refusal := job.calendar_refusal(self.run, calendar):
+            if refusal := job.calendar_refusal(self.run, entry.calendar, daily=entry.rows is None):
                 raise swap.Refused(refusal)
-            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
+            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, entry))
 
     def _limits(self, first: bool) -> tuple[int, int]:
         """The declared limits, or those read from the running unit; a first install with neither is refused."""

@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass as validated_dataclass
@@ -22,6 +22,8 @@ JOB = AGENT
 #: systemd `OnCalendar=` text: letters, digits and the calendar syntax's punctuation, so it cannot
 #: end the unit line or add a directive (systemd.time(7)).
 CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+-]{1,80}")
+#: A file in the agent's inputs folder.
+ROWS = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\.json")
 
 
 @validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
@@ -156,18 +158,30 @@ def policies_paths(doc: dict[str, object]) -> list[str]:
     return [str(path) for path in paths]
 
 
-def live_jobs(doc: dict[str, object]) -> dict[str, tuple[str, str]]:
-    """agent.yaml `live.jobs`: each job's prompt, a path in the same commit, and its systemd calendar."""
+class LiveJob(NamedTuple):
+    #: A path in the same commit.
+    prompt: str
+    #: The systemd calendar of its starts.
+    calendar: str
+    #: The file in the agent's inputs folder whose new rows are what the job runs for, or None: it runs at every start.
+    rows: str | None
+
+
+def live_jobs(doc: dict[str, object]) -> dict[str, LiveJob]:
+    """agent.yaml `live.jobs`: each job's `prompt` and `calendar`, and optionally `rows` (`krepis.agent_slot.job`)."""
     live = mapping(doc.get("live") or {}, "live")
-    jobs: dict[str, tuple[str, str]] = {}
+    jobs: dict[str, LiveJob] = {}
     for name, raw in mapping(live.get("jobs") or {}, "live.jobs").items():
         row = mapping(raw, "live.jobs entry")
-        if not JOB.fullmatch(name) or set(row) != {"prompt", "calendar"}:
-            raise ValueError("live.jobs entries need a job name and exactly prompt and calendar")
+        if not JOB.fullmatch(name) or set(row) - {"rows"} != {"prompt", "calendar"}:
+            raise ValueError("live.jobs entries need a job name, prompt and calendar, and may have rows")
         calendar = text(row, "calendar", "live.jobs entry")
         if not CALENDAR.fullmatch(calendar):
             raise ValueError("live.jobs calendar refused")
-        jobs[name] = (text(row, "prompt", "live.jobs entry"), calendar)
+        rows = text(row, "rows", "live.jobs entry") if "rows" in row else None
+        if rows is not None and not ROWS.fullmatch(rows):
+            raise ValueError("live.jobs rows must be the name of a .json file")
+        jobs[name] = LiveJob(text(row, "prompt", "live.jobs entry"), calendar, rows)
     return jobs
 
 
@@ -230,8 +244,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     policies = policies_paths(doc)
     if policies:
         own["role/pinned-policies.md"] = b"\n".join(show(repo, commit, path) for path in policies)
-    for name, (prompt, _) in live_jobs(doc).items():
-        own[f"role/jobs/{name}.md"] = show(repo, commit, prompt)
+    for name, job in live_jobs(doc).items():
+        own[f"role/jobs/{name}.md"] = show(repo, commit, job.prompt)
     brief = lead_brief(doc)
     if brief:
         own[f"role/{LEAD_BRIEF}"] = show(repo, commit, brief)

@@ -1241,12 +1241,12 @@ def test_job_calendar_reads_systemd_252_output_as_well_as_255():
     def command_for(analyzed, code=0):
         return lambda argv, *, timeout: subprocess.CompletedProcess(argv, code, analyzed, "")
     for analyzed in (ANALYZED, ANALYZED_252):
-        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC") is None
+        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC", daily=True) is None
         assert job.starts(command_for(analyzed), "Mon..Fri 13:00 UTC", 8)[-1].day == 8
     # Output it cannot read is named as such, never as systemd's refusal.
     unread = ANALYZED.replace("Iteration #", "Iteración #")
-    assert job.calendar_refusal(command_for(unread), "x") == "job calendar shows 1 of 8 starts"
-    assert job.calendar_refusal(command_for("", 1), "9am") == "job calendar refused by systemd (exit 1)"
+    assert job.calendar_refusal(command_for(unread), "x", daily=True) == "job calendar shows 1 of 8 starts"
+    assert job.calendar_refusal(command_for("", 1), "9am", daily=True) == "job calendar refused by systemd (exit 1)"
 
 
 def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
@@ -1362,7 +1362,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
 
     calls, command = command_for(ANALYZED)
     assert run(command)[1]["reason"] == "job_timer_missing" and calls == []
-    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", "Mon..Fri 13:00 UTC"))
+    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", context.LiveJob("p.md", "Mon..Fri 13:00 UTC", None)))
     next_day = ANALYZED.replace("Thu 2026-12-24", "Fri 2026-12-25")
     calls, command = command_for(next_day, exit_code=3)
     status, line = run(command)
@@ -1376,12 +1376,67 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
     # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
-    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd (exit 1)"
+    assert job.calendar_refusal(command_for("")[1], "9am", daily=True) == "job calendar refused by systemd (exit 1)"
     twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
-    assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
+    assert job.calendar_refusal(command_for(twice)[1], "x", daily=True) == "job calendar starts more than once on one UTC date"
+    assert job.calendar_refusal(command_for(twice)[1], "x", daily=False) is None
     # A failed or killed run pages and publishes under the same check.
     from krepis.agent_slot import failure_page
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
+
+
+def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_day(tmp_path, settings, deployment):
+    """A quiet start calls no model. Rows whose run failed are new again; rows given yesterday are new today, by the
+    calendar's own time zone."""
+    from datetime import datetime, timedelta, timezone
+
+    from krepis.agent_slot import job
+
+    timers, inputs = tmp_path / "systemd", Path(deployment.state).parent / "inputs"
+    timers.mkdir()
+    inputs.mkdir(parents=True)
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    timer = timers / job.timer_name(AGENT, "sweep")
+    timer.write_text(job.timer(AGENT, "sweep", context.LiveJob("p.md", "07/2:00 America/Los_Angeles", "stuck.json")))
+    asked, code = [], 0
+
+    def command(argv, *, timeout):
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED.replace("2026-12-24", "2027-12-24"), "")
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
+        given = json.loads((inputs / "sweep.json").read_text())
+        asked.append((argv[-1], [r["item"] for r in given["new"]], [r["item"] for r in given["known"]]))
+        return subprocess.CompletedProcess(argv, code, "", "")
+
+    class Store:
+        def put_object(self, **kwargs):
+            pass
+
+    def run(now, *items):
+        (inputs / "stuck.json").write_text(json.dumps({"rows": [{"kind": "review", "item": item} for item in items]}))
+        asked.clear()
+        status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                               s3=Store(), build=lambda **kwargs: {}, now=now)
+        return status, line.get("reason"), [(new, known) for _, new, known in asked]
+
+    morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+    assert run(morning) == (0, None, [])
+    code = 3
+    assert run(morning, "a") == (1, "job_failed", [(["a"], [])])
+    code = 0
+    assert run(morning, "a") == (0, None, [(["a"], [])])
+    assert run(morning, "a") == (0, None, [])
+    assert run(morning, "a", "b") == (0, None, [(["b"], ["a"])])
+    # 7 PM in Los Angeles is the next day in UTC, and still the same day for the job.
+    assert run(morning + timedelta(hours=12), "a", "b") == (0, None, [])
+    assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
+    (inputs / "stuck.json").unlink()
+    status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                           s3=Store(), build=lambda **kwargs: {}, now=morning)
+    assert (status, line["reason"]) == (1, "rows_unreadable")
+    with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):
+        context.live_jobs({"live": {"jobs": {"sweep": {"prompt": "p.md", "calendar": "daily", "rows": "../x.json"}}}})
 
 
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
