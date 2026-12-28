@@ -179,7 +179,8 @@ function relay(router, version, terminal) {
       answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // Claude Code asks again.
       await pipeline(answer, outgoing);
     } catch {
-      if (signal.aborted) return;
+      // An answer that has begun and stops is Claude Code's to ask for again.
+      if (signal.aborted || outgoing.headersSent) return;
       outgoing.destroy();
       if (messagesRequest && prompt !== undefined) terminal(prompt, -32005);
     }
@@ -393,7 +394,8 @@ async function connect(router, version) {
 let setup;
 try {
   if (process.argv.length !== 3 || !model) throw -32602;
-  if (!key || !signIn || !/^[\w.-]+$/.test(key)) throw -32000;
+  // RFC 6750's token, as the router's own key list takes it. Nothing in it can end a header.
+  if (!signIn || !/^[\w.~+/-]+=*$/.test(key ?? '')) throw -32000;
   const url = new URL(process.env.KREPIS_ROUTER_URL);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
       || url.pathname.replace(/\/$/, '').endsWith('/v1')) throw -32000;
