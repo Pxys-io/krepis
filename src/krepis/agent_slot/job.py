@@ -32,7 +32,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from krepis.safe_arguments import ArgumentParser
 
 from .context import JOB, LiveJob
-from .fetch_inputs import folder, write
 
 if TYPE_CHECKING:
     from . import slot
@@ -209,18 +208,24 @@ class Rows:
         keys = "\n".join(sorted(self.key(row) for row in self.new))
         return f"{self.job}-{self.day}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
 
+    def _write(self, name: str, document: dict[str, object]) -> None:
+        from .fetch_inputs import write
+
+        write(self.folder, name, json.dumps(document, indent=1).encode())
+
     def give(self) -> None:
-        write(self.folder, f"{self.job}.json", json.dumps({"new": self.new, "known": self.known}, indent=1).encode())
+        self._write(f"{self.job}.json", {"new": self.new, "known": self.known})
 
     def given(self) -> None:
         """Kept only after the job succeeded, so that a failed run's rows are new again at the next start."""
         keys = [self.key(row) for row in [*self.known, *self.new]]
-        write(self.folder, f"{self.job}-given.json", json.dumps({"day": self.day, "keys": keys}).encode())
+        self._write(f"{self.job}-given.json", {"day": self.day, "keys": keys})
 
 
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> tuple[int, dict[str, object]]:
     """One job run: its exit status and the structured line `main` prints."""
+    from .fetch_inputs import folder
     from .publish_agens_health import publish_envelope
 
     identity = check_id(agent, job)
