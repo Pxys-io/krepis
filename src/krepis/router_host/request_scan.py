@@ -32,7 +32,6 @@ from .serve import Refused, log
 from .settings import PLAN_CALLERS, PLAN_MODE
 
 if TYPE_CHECKING:
-    from litellm import Router as LiteLLMRouter
     from litellm.caching.dual_cache import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
 
@@ -69,6 +68,14 @@ Send = Callable[[Scope], Awaitable[None]]
 App = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
+class _Registry(Protocol):
+    def group(self, name: str, *, field: str) -> object: ...
+
+
+class _Router(Protocol):
+    def registry(self) -> _Registry: ...
+
+
 class _Served(Protocol):
     middleware_stack: App
 
@@ -91,7 +98,7 @@ def _from_claude_code(headers: list[tuple[bytes, bytes]]) -> bool:
 def _on_the_plan(name: str) -> bool:
     from litellm.proxy import proxy_server
 
-    router = cast("LiteLLMRouter | None", getattr(proxy_server, "llm_router"))
+    router = cast("_Router | None", getattr(proxy_server, "llm_router"))
     return router is not None and router.registry().group(name, field="mode") == PLAN_MODE
 
 
