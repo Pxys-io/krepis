@@ -184,14 +184,14 @@ import socket
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Final, Literal, Protocol, TypedDict, cast
 
 from krepis import _dedup, alert_send, alert_tiers, fleet_events, s3_surface
+from krepis import telegram as _telegram
 from krepis.logging import redact_secrets
 from krepis.telegram import (
     BRIEF_MAX_CHARS,
     INFORMATIONAL,
-    _validate_parse_mode,
     brief_alert,
     brief_headline,
     has_auto_fix_line,
@@ -199,6 +199,11 @@ from krepis.telegram import (
     with_footer,
 )
 from krepis.telegram import PARSE_MODE as TELEGRAM_PARSE_MODE
+
+_validate_parse_mode = cast(
+    "Callable[[str | None], None]",
+    getattr(_telegram, "_validate_parse_mode"),
+)
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +363,28 @@ class _TakedownClient(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _TakedownBody]: ...
 
 
+class _CallerIdentity(TypedDict):
+    Account: str
+
+
+class _StsClient(Protocol):
+    def get_caller_identity(self) -> _CallerIdentity: ...
+
+
+class _SnsPublishResponse(TypedDict, total=False):
+    MessageId: str
+
+
+class _SnsClient(Protocol):
+    def publish(self, **kwargs: str) -> _SnsPublishResponse: ...
+
+
+class _DigestS3Client(Protocol):
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: bytes, ContentType: str
+    ) -> object: ...
+
+
 def alert_kind_key(source: str | None, alert_class: str | None) -> str:
     """The 16-hex key of an alert kind, ``(source, alert_class)``. A publish
     with no source is recorded under its origin, ``alerts.publish``."""
@@ -377,7 +404,7 @@ def _fetch_takedown_list(bucket: str) -> dict[str, object] | None:
     import json
 
     try:
-        client = cast("_TakedownClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        client = cast("_TakedownClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         doc = cast(object, json.loads(client.get_object(Bucket=bucket, Key=TAKEDOWN_KEY)["Body"].read()))
     except Exception as exc:  # noqa: BLE001 - absent, denied, network, JSON: fail-open, recorded by this log line
         absent = "NoSuchKey" in repr(exc) or "Not Found" in repr(exc)
@@ -766,10 +793,10 @@ def resolve_alert_routing() -> tuple[str, str, DigestEnvironment | None]:
     )
 
 
-def _digest_s3_client(region: str) -> Any:  # pyright: ignore[reportExplicitAny]
-    import boto3  # pyright: ignore[reportMissingTypeStubs]
+def _digest_s3_client(region: str) -> _DigestS3Client:
+    import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-    return boto3.client("s3", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    return cast("_DigestS3Client", boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
 
 
 def _write_digest_record(
@@ -956,9 +983,10 @@ def _resolve_sns_topic_arn(explicit: str | None) -> str | None:
 
     region = resolve_region()
     try:
-        import boto3
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-        account_id = boto3.client("sts", region_name=region).get_caller_identity()["Account"]
+        sts = cast("_StsClient", boto3.client("sts", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        account_id = sts.get_caller_identity()["Account"]
     except Exception as exc:  # boto3 missing, STS unreachable, creds bad
         logger.warning("alerts.publish: SNS topic ARN resolution failed: %s", exc)
         return None
@@ -1028,13 +1056,13 @@ def _format_message(
 
 def _publish_sns(arn: str, message: str, subject: str | None = None) -> ChannelResult:
     try:
-        import boto3
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
         region = arn.split(":")[3] if ":" in arn else DEFAULT_REGION
-        client = boto3.client("sns", region_name=region)
+        client = cast("_SnsClient", boto3.client("sns", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         # The SNS leg fans out to email, so it gets the same redaction pass as
         # the Telegram leg.
-        kwargs: dict = {"TopicArn": arn, "Message": redact_secrets(message)}
+        kwargs: dict[str, str] = {"TopicArn": arn, "Message": redact_secrets(message)}
         if subject:
             # SNS subject is limited to 100 chars + ASCII + no newlines.
             cleaned = redact_secrets(subject).replace("\n", " ").replace("\r", " ")[:100]
@@ -1515,7 +1543,7 @@ def publish(
         exists, the options and a recommendation. Rendered as the
         ``Resolution:`` line directly under ``Auto-fix:`` on every channel.
         ``None`` falls back to
-        :data:`krepis.telegram.RESOLUTION_NOT_NEEDED` for a recovery or an
+        :data:`krepis.telegram.AUTO_FIX_NOT_NEEDED` for a recovery or an
         info/debug message, and to :data:`krepis.telegram.DEFAULT_RESOLUTION`
         otherwise. A body that already carries a ``Resolution:`` line keeps it.
     :param impact: Why the operator should care — what breaks, for whom, by
@@ -1767,9 +1795,12 @@ def publish(
         result.tier_reason = (
             f"send={row.send} from the registry row of {row.component_id or row.kind}"
         )
-    result.registry_drift = decision.registry_drift
-    result.registry_unreadable = decision.registry_unreadable
-    if decision.registry_drift:
+    # A component row that decides delivery IS the source's declared route: the tier registry was not consulted for
+    # it, so its missing class is no gap and no fail-upward page (it would log an ERROR on every run of a declared
+    # component).
+    result.registry_drift = decision.registry_drift and not row_decides
+    result.registry_unreadable = decision.registry_unreadable and not row_decides
+    if result.registry_drift:
         # ERROR, not WARNING: an unroutable source is a REGISTRY gap, and the
         # emission paged to cover for it. A WARNING is what this class of gap
         # wore for the whole time nobody counted it.

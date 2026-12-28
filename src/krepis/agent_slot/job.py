@@ -16,6 +16,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
@@ -47,6 +48,43 @@ def agens_line(stdout: str) -> dict[str, object] | None:
     except ValueError:
         return None
     return cast(dict[str, object], row) if isinstance(row, dict) else None
+
+
+#: Agens's (pino) level numbers for a warning and worse, and the fixed fields kept from such a line: codes and ids only,
+#: never message text, so a failure's cause reaches the journal without a rerun and without anything private.
+WARN_LEVEL = 40
+#: `code`, `name` and `exit` say why a step failed: a system error code, an error class and an exit status. Each is
+#: kept only in that shape (CAUSE), so no free text enters the record; Agens's free-text lines (such as `unmatched`)
+#: stay in its own log.
+WARNING_FIELDS = ("event", "error", "reason", "track", "fire", "step", "proposal", "code", "name", "exit")
+#: A system error code or error class (`EACCES`, `TypeError`).
+TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+CAUSE: dict[str, Callable[[object], bool]] = {
+    "code": lambda v: isinstance(v, str) and TOKEN.fullmatch(v) is not None,
+    "name": lambda v: isinstance(v, str) and TOKEN.fullmatch(v) is not None,
+    "exit": lambda v: v is None or type(v) is int,
+}
+#: The last warnings kept: enough for every fire a check names, bounded so one bad run cannot flood the journal.
+MAX_WARNINGS = 8
+
+
+def agens_warnings(stdout: str) -> list[dict[str, object]]:
+    """Agens's last warning and error lines, fixed fields only. Its last line alone hides the cause of a failed run
+    whenever Agens ends with a summary line (as `lead check` ends with `lead_tracks`)."""
+    kept: list[dict[str, object]] = []
+    for text in stdout.splitlines():
+        try:
+            row = cast(object, json.loads(text))
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        entry = cast(dict[str, object], row)
+        level = entry.get("level")
+        if type(level) is int and level >= WARN_LEVEL:
+            kept.append({key: entry[key] for key in WARNING_FIELDS
+                         if key in entry and CAUSE.get(key, lambda _: True)(entry[key])})
+    return kept[-MAX_WARNINGS:]
 
 
 def check_id(agent: str, job: str) -> str:
@@ -154,7 +192,8 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     except subprocess.TimeoutExpired:
         return failed("job_timeout")
     if result.returncode != 0:
-        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
+        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
+                      agens_warnings=agens_warnings(result.stdout))
     cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
     try:
         envelope = build(check_id=identity, label=label(agent, job), status="ok",
@@ -167,7 +206,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
-    from . import slot
+    from . import failure_page, slot
     from .publish_agens_health import load_builder
     from .settings import Settings
 
@@ -180,9 +219,11 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     deployment = agents.get(args.agent)
     if deployment is None or not JOB.fullmatch(args.job):
         parser.refuse("a live agent and a job name are required")
+    store, build = s3 or slot.s3_client(settings.region), load_builder()
     status, line = run(settings=settings, agent=args.agent, job=args.job, deployment=deployment,
-                       command=slot.run_command, s3=s3 or slot.s3_client(settings.region),
-                       build=load_builder(), now=datetime.now(timezone.utc))
+                       command=slot.run_command, s3=store, build=build, now=datetime.now(timezone.utc))
+    failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
+                                     unit="job", job_name=args.job, s3=store, build=build)
     print(json.dumps(line, sort_keys=True))
     return status
 

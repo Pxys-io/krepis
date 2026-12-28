@@ -197,7 +197,7 @@ def _fetch_remote_output_tail(
         try:
             import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-            s3_client = boto3.client("s3")
+            s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         except Exception as exc:
             logger.warning(
                 "ssm_dispatcher: no S3 client for the remote-output tail "
@@ -373,7 +373,7 @@ def _ship_diagnostics(
         if boto3_client is None:
             import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-            s3 = boto3.client("s3")
+            s3 = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         else:
             s3 = boto3_client
         cast("_S3Client", s3).put_object(
@@ -417,7 +417,7 @@ def _client(
         if boto3_client is None:
             import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-            ssm = boto3.client("ssm", region_name=region)
+            ssm = cast("_SsmClient", boto3.client("ssm", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         else:
             ssm = boto3_client
     except Exception as exc:

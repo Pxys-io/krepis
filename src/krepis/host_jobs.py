@@ -59,7 +59,7 @@ class Lane(StrictModel):
 
 class Systemd(StrictModel):
     path: tuple[UnitPath, ...] = Field(default=(), description="PATH of every unit; empty keeps systemd's own.")
-    deploy_memory: Memory
+    deploy_memory: Memory | None = Field(default=None, description="Until the product sets deploy.deploy_unit.")
     jobs: dict[JobName, Job]
     lanes: dict[str, Lane] = Field(default_factory=dict, description="By agent id, one for each lane of the probes.")
 
@@ -81,6 +81,7 @@ class Deployment(StrictModel):
 
     @model_validator(mode="after")
     def _every_job_has_its_unit(self) -> Deployment:
+        self.deploy.written_once(self.systemd.deploy_memory)
         probes = self.router_probes
         jobs: set[str] = set()
         if self.llm_usage:
@@ -121,7 +122,7 @@ class _Units(Units):
 
 
 def _probes(units: _Units, probes: RouterProbeSettings) -> None:
-    host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: measured, with a finding
+    host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: delivered, with something to tell
     state, job = state_directory(probes.state_dir), units.systemd.jobs["model-probe"]
 
     def owns(folder: str) -> tuple[str, ...]:

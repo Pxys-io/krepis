@@ -28,6 +28,7 @@ from typing import cast
 import krepis as _krepis
 import yaml as _yaml  # serialisation of the OUTPUT only — the registry is never parsed here
 from krepis import model_registry as _mr
+from krepis.router import caching_flags
 
 _MIN_ADMISSIBLE_TPM = _mr.MIN_ADMISSIBLE_TPM
 
@@ -162,6 +163,7 @@ def committed_registry_blob(registry_path: Path) -> tuple[bytes, str]:
             ["git", "-C", directory, *args],  # noqa: S607 — git from PATH
             capture_output=True,
             timeout=10,
+            check=False,
         )
 
     top = _git("rev-parse", "--show-toplevel")
@@ -249,6 +251,7 @@ def registry_provenance(
             capture_output=True,
             text=True,
             timeout=10,
+            check=False,
         )
         if res.returncode == 0:
             prov["git_sha"] = res.stdout.strip()
@@ -322,6 +325,13 @@ def _params_for(
         params["tpm"] = tpm
     if "deployment_timeout" in proxy_settings:
         params["timeout"] = proxy_settings["deployment_timeout"]
+
+    if entry.get("provider") == "anthropic" and caching_flags(entry)[0]:
+        # Anthropic caches only what a request marks. LiteLLM marks for every caller, beside a caller's own marks and
+        # never more than the four that Anthropic takes. When a caller leaves one free, a chat completion spends it on
+        # the last message, and a call to /v1/messages on the system prompt: that caller marks its last message itself.
+        params["cache_control_injection_points"] = [
+            {"location": "message", "index": -1}, {"location": "message", "role": "system"}]
 
     params.update(_mr.litellm_prices(entry))
     return params

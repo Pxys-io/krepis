@@ -20,6 +20,8 @@ from krepis import trace_sink as ts
 from krepis.llm import LLMClient, SearchOptions
 from krepis.llm_config import ROUTER_EDGE_PROVIDER, ModelSpec
 from krepis.session_dlp import DLP_OK, DLPVerdict
+from tests.test_llm import FakeAnthropic
+from tests.test_llm_streaming import FakeOpenAI
 
 OPENROUTER_SPEC = ModelSpec("openrouter", "moonshotai/kimi-k2.6", max_tokens=1024)
 ANTHROPIC_SPEC = ModelSpec("anthropic", "claude-haiku-4-5", max_tokens=1024)
@@ -46,28 +48,6 @@ def _env(monkeypatch):
     ts.reset_default_trace_sink_for_tests()
     yield
     ts.reset_default_trace_sink_for_tests()
-
-
-class FakeOpenAI:
-    def __init__(self, responses):
-        self._responses = list(responses)
-        self.kwargs = []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    def _create(self, **kwargs):
-        self.kwargs.append(kwargs)
-        return self._responses.pop(0)
-
-
-class FakeAnthropic:
-    def __init__(self, responses):
-        self._responses = list(responses)
-        self.payloads = []
-        self.messages = SimpleNamespace(create=self._create)
-
-    def _create(self, **payload):
-        self.payloads.append(payload)
-        return self._responses.pop(0)
 
 
 def _usage():
@@ -186,7 +166,7 @@ class TestSourcesReachTheWire:
         sent = fake.kwargs[0]["messages"][1]["content"]
         assert sent.endswith("What happened?")
         (row,) = sink.rows
-        for citation, block in zip(row["krepis"]["citations"], _blocks()):
+        for citation, block in zip(row["krepis"]["citations"], _blocks(), strict=True):
             span = citation["span"]
             assert sent[span["char_start"]:span["char_end"]] == block.text
             assert citation["content_sha256"] == lt.sha256_hex(block.text)

@@ -380,7 +380,7 @@ class TestParseRegistry:
             "ultra": "ultra-glm-5.2",
         }
         model_names = {m["model_name"] for m in model_list}
-        for alias, target in aliases.items():
+        for target in aliases.values():
             assert target in model_names
 
     def test_no_deployment_is_named_with_a_bare_group_name(self, registry_file):
@@ -1415,7 +1415,7 @@ class TestCLIResolveShellEnv:
                 + 'echo "AUTH_TYPE=$AUTH_TYPE"\n'
             )
             proc = subprocess.run(
-                ["/bin/sh", "-c", script], capture_output=True, text=True, timeout=10
+                ["/bin/sh", "-c", script], capture_output=True, text=True, timeout=10, check=False
             )
             assert proc.returncode == 0, proc.stderr
             assert "RESOLVED_MODEL=deepseek-v4-pro" in proc.stdout
@@ -1447,7 +1447,7 @@ class TestCLIResolveShellEnv:
                     "argv",
                     ["krepis.router", "resolve-shell-env", "not-a-real-group"],
                 ):
-                    with pytest.raises(Exception):
+                    with pytest.raises(ValueError, match="'not-a-real-group' not found"):
                         _router._cli()
             captured = capsys.readouterr()
             assert captured.out == ""
@@ -2700,6 +2700,18 @@ class TestAppConfigFailureIsObservable:
             assert _router._find_registry_from_appconfig() is None
         assert "EMPTY configuration" in caplog.text
 
+    def test_a_failed_poll_crashes_instead_of_serving_the_saved_copy(self, monkeypatch, caplog, tmp_path):
+        import boto3 as _b3
+
+        self._optin(monkeypatch)
+        saved = tmp_path / "LLM_MODEL_REGISTRY.yaml"
+        saved.write_text("models: []\n")
+        monkeypatch.setattr(_router, "_appconfig_cached_path", saved)
+        monkeypatch.setattr(_b3, "client", mock.Mock(side_effect=RuntimeError("no answer")))
+        with caplog.at_level("WARNING", logger="krepis.router"):
+            assert _router._find_registry_from_appconfig() == saved
+        assert "serving stale cached registry" in caplog.text
+
     def test_no_warning_when_appconfig_was_never_opted_into(self, monkeypatch, caplog):
         """AppConfig stays quiet when the application is not configured."""
         monkeypatch.delenv("KREPIS_APPCONFIG_APPLICATION", raising=False)
@@ -3094,6 +3106,13 @@ class TestResolveModel:
         assert info["params"]["structured_outputs"] is False
         assert info["cache_pricing"]["cost_per_1m_input"] == 0.14
         assert info["automatic_prefix_caching"] is True
+
+    def test_null_params_use_default_max_tokens(self, monkeypatch, pinned_registry):
+        pinned_registry.write_text(_PINNED_REGISTRY.replace(
+            "params:\n      max_tokens: 8192\n      structured_outputs: false", "params: null", 1,
+        ))
+        info = self._resolve(monkeypatch, pinned_registry, "in-a-group")
+        assert info["params"] == {"max_tokens": 8192}
 
     def test_conforms_to_the_resolve_schema(
         self, monkeypatch, pinned_registry

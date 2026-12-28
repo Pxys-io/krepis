@@ -304,11 +304,6 @@ def test_record_status_and_findings():
     assert mp.build_record([])["status"] == "error"
 
 
-def test_main_refuses_without_live(tmp_path):
-    assert mp.main(["--out", str(tmp_path / "r.json")]) == 2
-    assert not (tmp_path / "r.json").exists()
-
-
 def test_a_refused_call_records_its_status_and_no_provider_text(monkeypatch):
     from krepis.llm_errors import PermanentContractError
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))

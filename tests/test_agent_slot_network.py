@@ -255,11 +255,11 @@ def test_breached_isolation_fails_the_health_record_and_its_unit(tmp_path: Path)
     heartbeat = tmp_path / "heartbeat.json"
     heartbeat.write_text(json.dumps({"updated": now.timestamp(), "connected": True, "inference_available": True}))
     breached = network.Isolation(failed=(network.GUARD_MISSING,))
-    record = publish_agens_health.health_record(heartbeat, now, 60, 300, "agent", isolation=breached)
+    record = publish_agens_health.health_record(heartbeat, lambda: now, 60, 300, "agent", isolation=breached)
     assert record["breached"] is True and record["down"] is False
     assert record["state"] == "degraded" and record["state_reason"] == network.GUARD_MISSING
     unverified = network.Isolation(degraded=(network.PROBE_FAILED,), details={"probed": 3})
-    record = publish_agens_health.health_record(heartbeat, now, 60, 300, "agent", isolation=unverified)
+    record = publish_agens_health.health_record(heartbeat, lambda: now, 60, 300, "agent", isolation=unverified)
     assert record["breached"] is False and record["agent"]["network"] == {"probed": 3}  # type: ignore[index]
     assert record["state_reason"] == network.PROBE_FAILED
 
@@ -321,7 +321,7 @@ def test_a_new_live_unit_template_is_a_new_release(candidate: tuple[Path, str], 
 
 #: The live unit's text, by template identity. A change to `live.quadlet` fails here until
 #: `context.LIVE_UNIT_TEMPLATE` is bumped, so a changed unit always reaches the live agent.
-LIVE_UNIT_SHA256 = {"bridge-guard-1": "9a82f7682010df3d3820b1cbdb1742a391c19fe610ea2a455f480724e86b68c0"}
+LIVE_UNIT_SHA256 = {"stop-grace-1": "57bd285755ba5394d81f8f4da993ed7fef178e9cd36af6a0919932f38faf17f4", "bridge-guard-1": "9a82f7682010df3d3820b1cbdb1742a391c19fe610ea2a455f480724e86b68c0", "log-passthrough-1": "f6d4ffc8602c03b8ca852219b9803423e304ddd719abfbabd6619de3f4b40370"}
 
 
 def test_live_unit_text_is_pinned_to_its_template_identity(deployment: live.LiveSettings) -> None:

@@ -1211,6 +1211,19 @@ def test_openai_metadata_reads_standard_cached_tokens():
     assert md.prompt_cache_miss_tokens == 0
 
 
+def test_openai_metadata_reads_standard_cached_tokens_from_a_raw_dict():
+    """A proxied provider can deliver this field as raw decoded JSON, and
+    `getattr` on a dict silently returns the default, so it would read 0."""
+    md = metadata_from_openai_completion(
+        _Completion(_Usage(prompt_tokens=1000, completion_tokens=50,
+                           prompt_tokens_details={"cached_tokens": 700})),
+        provider="openrouter",
+    )
+    assert md.input_tokens == 1000
+    assert md.cache_read_tokens == 700
+    assert md.prompt_cache_miss_tokens == 0
+
+
 def test_openai_metadata_without_cache_fields_is_zero_not_error():
     md = metadata_from_openai_completion(
         _Completion(_Usage(prompt_tokens=10, completion_tokens=5)),

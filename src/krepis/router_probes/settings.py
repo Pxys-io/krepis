@@ -21,6 +21,7 @@ from pydantic import (
 )
 
 from krepis.host_cli import section
+from krepis.llm_usage.settings import Relation
 
 #: An https origin with no path: the router's authenticated edge.
 Origin = Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$")]
@@ -57,6 +58,8 @@ class RouterProbeSettings(_Strict):
     router_url: Origin
     router_credential_secret: SecretName
     metrics_dsn_parameter: Parameter
+    #: Existing table that ``krepis.router_calls`` fills, in that database.
+    router_calls_table: Relation
     results_bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     funded_depth_prefix: Prefix
     #: How many providers must serve each group. An operator with one provider by choice says so with 1.
@@ -73,6 +76,10 @@ class RouterProbeSettings(_Strict):
     request_timeout_s: float = Field(gt=0, le=600)
     #: Console page an alert links to; omitted means alerts carry the record URI only.
     details_url: Optional[str] = None
+    #: The consumer whose calls the spend export counts in probe_calls and leaves out of caller traffic.
+    probe_consumer: Optional[str] = None
+    #: Answered calls above the cache minimum before a consumer and model with no cached tokens is a finding.
+    uncached_calls: int = Field(default=20, ge=1)
     #: Subscription CLI lanes probed under their own identity: agent id -> flags
     #: inserted after ``exec`` in the router's argv.
     cli_lanes: dict[AgentId, tuple[str, ...]] = Field(default_factory=dict)

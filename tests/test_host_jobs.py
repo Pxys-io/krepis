@@ -51,8 +51,8 @@ def document() -> Doc:
         },
         "llm_usage": {
             "region": "example-region-1",
-            "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "trace_table": "x.trace", "timezone": "UTC",
-                      "retention_days": 30, "export": {"bucket": "example", "key": "table.json"}},
+            "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "router_calls_table": "x.call", "trace_table": "x.trace",
+                      "timezone": "UTC", "retention_days": 30, "export": {"bucket": "example", "key": "table.json"}},
         },
         "router_calls": {"region": "example-region-1", "source_dsn_parameter": "/example/router", "dsn_parameter": "/example/dsn",
                          "table": "x.call"},
@@ -60,7 +60,7 @@ def document() -> Doc:
             "region": "us-east-1", "exec_context": "ec2", "registry_path": "/srv/example/current/config/models.yaml",
             "router_url": "https://example.net:8443", "router_credential_secret": "PROBE",
             "metrics_dsn_parameter": "/example/dsn", "results_bucket": "example", "funded_depth_prefix": "depth",
-            "spend_export_prefix": "spend", "state_dir": "/var/lib/router-probes", "request_timeout_s": 60,
+            "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": "/var/lib/router-probes", "request_timeout_s": 60,
             "cli_lanes": {"cli-one": ["--json"]},
             "native_lane": {"agent_id": "native-one", "client_root": "/srv/native", "client": "client:Client",
                             "socket": "/run/native.sock"},
@@ -135,6 +135,15 @@ def test_a_folder_with_one_package_gets_its_own_jobs_and_a_deployer(tmp_path: Pa
     assert bool(steps) == (section == "router_probes")
 
 
+def test_the_deploy_units_are_written_twice_when_host_deploy_writes_them(tmp_path: Path) -> None:
+    doc = changed({"every_minutes": 5}, "deploy", "deploy_unit")
+    del doc["systemd"]["deploy_memory"]
+    for folder in ("before", "after"):
+        (tmp_path / folder).mkdir()
+    before, after = render(tmp_path / "before", document()), render(tmp_path / "after", doc)
+    assert after == {name: text for name, text in before.items() if name not in DEPLOY}
+
+
 INJECTED = "x\nExecStartPre=+/bin/LEAKED"
 
 
@@ -155,7 +164,8 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
     (changed(None, "systemd", "jobs", "edge-secrets", "memory"), "jobs.<key>.memory: missing"),
     (changed(None, "systemd", "lanes", "cli-one", "memory"), "lanes.<key>.memory: missing"),
-    (changed(None, "systemd", "deploy_memory"), "systemd.deploy_memory: missing"),
+    (changed(None, "systemd", "deploy_memory"), "deployer_not_stated_once"),
+    (changed({}, "deploy", "deploy_unit"), "deployer_not_stated_once"),
     (changed(None, "systemd", "deploy_memory", "high"), "systemd.deploy_memory.high: missing"),
     (changed("infinity", "systemd", "deploy_memory", "max"), "systemd.deploy_memory.max"),
     (changed({"high": "2G", "max": "2047M"}, "systemd", "deploy_memory"), "high_above_max"),

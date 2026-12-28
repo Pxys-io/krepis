@@ -101,7 +101,7 @@ def test_unit_file_passes_systemd_analyze_verify(tmp_path):
     path = tmp_path / "krepis-self-start-test.service"
     path.write_text(_unit_file(_render(description="100% of the run")))
     proc = subprocess.run(
-        ["systemd-analyze", "verify", str(path)], capture_output=True, text=True
+        ["systemd-analyze", "verify", str(path)], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, proc.stderr
     # `verify` also scans the host's own /usr/lib/systemd units and reports
@@ -194,7 +194,7 @@ def _run_record_block(tmp_path, rendered: str, *, aws_fails: bool = False):
         f.chmod(0o755)
     env = dict(os.environ, PATH=f"{shims}:{os.environ['PATH']}")
     script = "set -euo pipefail\n" + _record_block(rendered)
-    proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     record = json.loads(out.read_text()) if out.exists() else None
     return record, proc.stderr

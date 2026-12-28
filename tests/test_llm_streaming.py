@@ -24,6 +24,7 @@ from krepis.llm import (
     StreamTotalTimeoutError,
 )
 from krepis.llm_config import ModelSpec
+from tests.test_llm import FakeAnthropic
 
 
 @pytest.fixture(autouse=True)
@@ -72,7 +73,10 @@ def _usage(prompt=100, completion=50):
     )
 
 
-def _text_stream(pieces, *, finish_reason="stop", usage=_usage()):
+USAGE = _usage()
+
+
+def _text_stream(pieces, *, finish_reason="stop", usage=USAGE):
     chunks = [_chunk(content=p) for p in pieces]
     chunks.append(_chunk(finish_reason=finish_reason))
     if usage is not None:
@@ -169,17 +173,6 @@ class FakeOpenAI:
         if isinstance(nxt, BaseException):
             raise nxt
         return nxt
-
-
-class FakeAnthropic:
-    def __init__(self, responses):
-        self._responses = list(responses)
-        self.payloads = []
-        self.messages = SimpleNamespace(create=self._create)
-
-    def _create(self, **payload):
-        self.payloads.append(payload)
-        return self._responses.pop(0)
 
 
 def _client(spec, fake, **kw):

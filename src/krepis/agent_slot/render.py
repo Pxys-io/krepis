@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, network
+from . import job, lead, lead_run, network, wiki
 
 if TYPE_CHECKING:
     from .deployment import Deployment
-    from .settings import LiveSettings, StateBackupSettings
+    from .settings import InputSettings, LiveSettings, StateBackupSettings
 
 
 class RenderRefused(ValueError):
@@ -207,8 +207,8 @@ WantedBy=timers.target
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
                 failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """One live agent's own units: its health publisher and timer, its job template and, when set, its daily state
-    backup. The slot, swap, guard and deploy units are shared by every agent."""
+    """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
+    and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
     assert health is not None  # Deployment validates every live agent.
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {name}"
@@ -260,10 +260,131 @@ StandardError=journal
 """
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
              (f"agent-job-{name}@.service", job_service)]
+    if agent.leads is not None:
+        units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
+                            failure_page=failure_page, registry=registry, limits=limits)
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
+    if agent.wiki is not None:
+        units += wiki_units(agent.wiki.minute, agent=name, python=python, config=config, path=path,
+                            failure_page=failure_page, registry=registry, limits=limits)
+    if agent.inputs is not None:
+        units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
+                             registry=registry, limits=limits)
     return units
+
+
+def input_units(inputs: InputSettings, *, agent: str, python: str, config: str, failure_page: str, registry: str,
+                limits: Memory) -> list[tuple[str, str]]:
+    """`{agent}-inputs.service` and its timer (`fetch_inputs`): the records the agent reads, copied in by the host."""
+    base = f"{agent}-inputs"
+    service = f"""[Unit]
+Description=Copy in the records {agent} reads ({inputs.label})
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.fetch_inputs {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} inputs {config} --agent {agent}
+TimeoutStartSec=5min
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Copy in the records {agent} reads every {inputs.every_minutes} minutes
+X-DeadManStaleness={duration(3 * inputs.every_minutes * 60)}
+
+[Timer]
+OnCalendar=*:0/{inputs.every_minutes}
+Persistent=true
+AccuracySec=30s
+Unit={base}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
+
+
+def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
+               registry: str, limits: Memory) -> list[tuple[str, str]]:
+    """`agent-lead-<agent>@check` on its timer, and `@fire-<track>` started by hand: each runs `agens lead` in its own
+    container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure.
+    Its stop hook removes the instance's credential ramfs, so a killed run leaves none behind."""
+    service = f"""[Unit]
+Description=Agent {agent}: track lead %i
+Wants=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i --cleanup
+ExecStopPost=-{failure_page} lead {config} --agent {agent} --op %i
+TimeoutStartSec={max(lead.RUN_TIMEOUT_S, lead_run.UNIT_LIMIT_S) + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Check agent {agent}'s track leads every {check_minutes} minutes
+X-DeadManStaleness={duration(3 * check_minutes * 60)}
+
+[Timer]
+OnCalendar=*:0/{check_minutes}
+AccuracySec=30s
+Unit=agent-lead-{agent}@check.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"agent-lead-{agent}@.service", service), (lead.check_timer(agent), timer)]
+
+
+def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
+               registry: str, limits: Memory) -> list[tuple[str, str]]:
+    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
+    in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
+    base = wiki.unit(agent)
+    service = f"""[Unit]
+Description=Agent {agent}: wiki consolidation
+Wants=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{python} -m krepis.agent_slot.wiki {config} --agent {agent} --cleanup
+ExecStopPost=-{failure_page} wiki {config} --agent {agent}
+TimeoutStartSec={wiki.UNIT_LIMIT_S}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Publish agent {agent}'s reports hourly and consolidate its wiki notes nightly
+X-DeadManStaleness={duration(2 * 24 * 3600)}
+
+[Timer]
+OnCalendar=*-*-* *:{minute:02d}:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit={base}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
 
 
 #: The daily backup's fixed off-peak start, after the overnight batch and before the US day.

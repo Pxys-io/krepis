@@ -6,11 +6,13 @@ and the prompts together, so a role-only change is a new release. A pointer writ
 re-key names a release by its image digest, `sha256:<hex>`; it is read, never written."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -19,14 +21,27 @@ from .settings import PLACEHOLDER_DIGEST, ImagePin
 
 WINDOW_S = 15 * 60
 POLL_S = 10
+#: How long a dependency reading (no fresh heartbeat, Slack disconnected, no inference) must stay bad, without one good
+#: reading between, before it condemns the candidate. Measured: a shared router restart left inference away for about
+#: 50 s (2026-12-25); the backstop is six times that. A start counts too, so a slow first heartbeat is judged the same way.
+TRANSIENT_S = 5 * 60
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 RELEASE = re.compile(r"(?:rel|sha256):[0-9a-f]{64}")
 INPUTS = re.compile(r"[0-9a-f]{64}")
 #: Reason codes for an unchanged release found stopped or without its local image: `repaired`
 #: outcomes, then the `down` one; an image that cannot be restored is `down` with image.py's code.
 LIVE_UNIT_RESTARTED = "live_unit_restarted"
+LIVE_UNIT_RESTORED = "live_unit_restored"
 LIVE_IMAGE_RESTORED = "live_image_restored"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
+#: A cutover restarts the live container, and a lead run executes inside it, so a swap defers while one runs.
+LEAD_RUNNING = "lead_running"
+DEFERRED = "deferred.json"
+
+
+class Transient(str):
+    """A health reading about a dependency the candidate shares (its heartbeat, Slack, the model router), which a
+    restart of that dependency can produce. It condemns the candidate only when it lasts TRANSIENT_S."""
 
 
 class Refused(ValueError):
@@ -46,6 +61,55 @@ class Runtime(Protocol):
     def activate(self, release: str | None) -> None: ...
     def health(self, since: float) -> str | None: ...
     def ensure_running(self, pin: ImagePin) -> str | None: ...
+    def leads_running(self) -> int: ...
+
+
+#: The lock between a cutover and the lead dispatcher: a swap holds it exclusively from its last lead check through its
+#: health watch and any rollback, and a dispatch holds it shared while it claims and starts runs, so no run can start in
+#: a container that is about to restart (flock(2), advisory, released when its holder exits).
+LEADS_LOCK = "leads.lock"
+
+
+@contextmanager
+def leads_lock(root: Path, *, shared: bool) -> Generator[bool, None, None]:
+    """Whether the lock is held. The swap waits for it; a dispatch only tries, and skips its tick when a cutover holds
+    it, so the start files stay for the next check."""
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(root / LEADS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB if shared else fcntl.LOCK_EX)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def lead_wait(root: Path, runtime: Runtime, key: str, now: float, limit_s: float) -> dict[str, object] | None:
+    """A `deferred` result while lead runs execute in the live container and this release has waited less than
+    `limit_s`, else None. The wait is counted per release from its first deferral, in DEFERRED, so back-to-back runs
+    delay a deploy by `limit_s` at most and never block it."""
+    running = runtime.leads_running()
+    path = root / DEFERRED
+    prior: dict[str, object] = {}
+    if path.exists():
+        try:
+            loaded: object = json.loads(path.read_text())
+            prior = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            prior = {}
+    since = prior.get("since") if prior.get("release") == key else None
+    since = float(since) if isinstance(since, (int, float)) else now
+    if running and now - since < limit_s:
+        if since == now:
+            atomic_json(path, {"release": key, "since": since})
+        return {"outcome": "deferred", "reason": LEAD_RUNNING, "release": key, "leads_running": running,
+                "waited_s": round(now - since, 1)}
+    if not running:
+        path.unlink(missing_ok=True)  # an earlier release's wait never carries over to a later deferral
+    return None
 
 
 def release_dir(root: Path, release: str) -> Path:
@@ -124,7 +188,8 @@ def digest_of(state: dict[str, object], which: str) -> str | None:
     return release if isinstance(release, str) and release.startswith("sha256:") else None
 
 
-def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: str) -> dict[str, object]:
+def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: str, *,
+              transient_s: float | None = None) -> dict[str, object]:
     failed, failed_digest = str(state["current"]), digest_of(state, "current")
     previous, previous_digest = cast("str | None", state.get("previous")), digest_of(state, "previous")
     # Do not clear pending until restoring the old runtime succeeds. A failed rollback is
@@ -139,6 +204,8 @@ def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: st
     result = {"outcome": "rolled_back", "reason": reason, "release": failed, "image_digest": failed_digest,
               "previous_release": previous, "previous_digest": previous_digest,
               "slot_run_id": state.get("slot_run_id")}
+    if transient_s is not None:
+        result["transient_s"] = round(transient_s, 1)
     atomic_json(root / "last-swap.json", result)
     atomic_json(root / "pointer.json", state)
     return result
@@ -165,12 +232,13 @@ def recover(*, root: Path, runtime: Runtime) -> dict[str, object] | None:
     """An interrupted transaction rolls back even if a hold arrived during its watch."""
     state = read_pointer(root)
     if state.get("pending"):
-        return _rollback(root, runtime, state, "interrupted health watch")
+        with leads_lock(root, shared=False):
+            return _rollback(root, runtime, state, "interrupted health watch")
     return None
 
 
 def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path,
-            agent: str, release: Callable[[], Release],
+            agent: str, release: Callable[[], Release], lead_wait_s: float,
             clock: Callable[[], float] = time.time,
             sleep: Callable[[float], None] = time.sleep,
             hold_check: Callable[[], bool] | None = None) -> dict[str, object]:
@@ -202,10 +270,24 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
         return {"outcome": "unchanged", "reason": "slot-passed release is already live"}
     if key in cast(list[str], state.get("rejected") or []):
         return {"outcome": "refused", "reason": "release previously rolled back; re-pin or change it"}
+    waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+    if waiting is not None:
+        return waiting
     runtime.prepare(gate, deployed)
-    # Loading can take time. A hold that arrived meanwhile must prevent the cutover.
+    # Loading can take time. A hold, or a lead run, that arrived meanwhile must prevent the cutover.
     if hold.exists() or hold.is_symlink() or (hold_check is not None and hold_check()):
         return {"outcome": "held", "reason": "hold.json arrived before cutover"}
+    # From here to the end of the watch no lead run can start: the dispatcher needs this lock to claim one.
+    with leads_lock(root, shared=False):
+        return _cut_over(root, gate, runtime, state, key, digest, lead_wait_s, clock, sleep)
+
+
+def _cut_over(root: Path, gate: dict[str, object], runtime: Runtime, state: dict[str, object], key: str, digest: str,
+              lead_wait_s: float, clock: Callable[[], float], sleep: Callable[[float], None]) -> dict[str, object]:
+    waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+    if waiting is not None:
+        return waiting
+    (root / DEFERRED).unlink(missing_ok=True)
     started = clock()
     state.update(current=key, current_digest=digest, previous=state.get("current"),
                  previous_digest=digest_of(state, "current"), pending=True,
@@ -213,20 +295,32 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     atomic_json(root / "pointer.json", state)
     try:
         runtime.activate(key)
+        bad_since: float | None = None
+        longest = 0.0
         while True:
             failure = runtime.health(started)
-            if failure:
-                return _rollback(root, runtime, state, failure)
-            if clock() - started >= WINDOW_S:
+            now = clock()
+            if isinstance(failure, Transient):
+                bad_since = now if bad_since is None else bad_since
+                longest = max(longest, now - bad_since)
+                if now - bad_since >= TRANSIENT_S:
+                    return _rollback(root, runtime, state, f"{failure} for {round(now - bad_since)} s",
+                                     transient_s=longest)
+            elif failure:
+                return _rollback(root, runtime, state, failure, transient_s=longest)
+            else:
+                bad_since = None
+            # The window ends on a good reading: an outage still open at its end is watched until it clears or lasts.
+            if now - started >= WINDOW_S and bad_since is None:
                 break
-            sleep(min(POLL_S, WINDOW_S - (clock() - started)))
+            sleep(POLL_S if bad_since is not None else min(POLL_S, WINDOW_S - (now - started)))
     except Exception as exc:  # noqa: BLE001 - every watch/start fault must restore the previous runtime
         return _rollback(root, runtime, state, f"{type(exc).__name__}: {exc}"[:300])
     state["pending"] = False
     result = {"outcome": "kept", "reason": "health watch passed", "release": key, "image_digest": digest,
               "previous_release": state.get("previous"), "previous_digest": state.get("previous_digest"),
               "slot_run_id": gate["run_id"],
-              "watch_s": round(clock() - started, 1)}
+              "watch_s": round(clock() - started, 1), "transient_s": round(longest, 1)}
     atomic_json(root / "last-swap.json", result)
     atomic_json(root / "pointer.json", state)
     return result

@@ -16,7 +16,7 @@ from typing import cast
 
 from krepis.strict_config import json_document
 
-from . import context, job, network, secret_files, slot, swap
+from . import context, job, lead_run, network, secret_files, slot, swap
 from . import image as signed
 from .image import Release, present
 from .settings import ImagePin, Settings
@@ -50,14 +50,15 @@ def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Setti
 def process_health(path: Path, *, since: float, now: float, failed_before: int, freshness: int) -> str | None:
     row = object_file(path)
     at = row.get("updated")
+    # Readings a shared dependency's restart can cause, or a slow start, are judged by how long they last (swap).
     if not isinstance(at, (float, int)) or at < since or now - at > freshness:
-        return None if now - since < 60 else "no fresh health from candidate"
+        return swap.Transient("no fresh health from candidate")
     if row.get("recovery_fenced"):
         return "candidate recovery is fenced"
     if row.get("connected") is not True:
-        return None if now - since < 60 else "candidate disconnected"
+        return swap.Transient("candidate disconnected")
     if row.get("inference_available") is not True:
-        return None if now - since < 60 else "candidate inference unavailable"
+        return swap.Transient("candidate inference unavailable")
     jobs = cast(dict[str, object], row.get("jobs") or {})
     failed = jobs.get("failed")
     if not isinstance(failed, int):
@@ -74,6 +75,11 @@ def hook_command(python: str, module: str, *args: str) -> str:
 #: The image hook's worst case (verify, then pull, by their own timeouts) plus the container's start.
 # cosign version, two cosign checks, the pull, two presence checks, then the container start.
 START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
+#: How long the agent has after SIGTERM to end its running requests with a notice before podman kills it, and
+#: systemd's own stop bound above that plus the secret cleanup. 12-27: systemd's 5 s fell under podman's default 10 s,
+#: so every promotion recorded the old unit as failed ("State 'stop-sigterm' timed out") and could page.
+STOP_TIMEOUT_S = 30
+UNIT_STOP_TIMEOUT_S = STOP_TIMEOUT_S + 15
 
 
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
@@ -122,6 +128,10 @@ ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
 {unmask}Network={network.BRIDGE}
+# The container's output is the unit's own (systemd's journal), whatever the host's default log driver: a file driver
+# would keep it from the journal and from any shipper that reads it. Passthrough needs no podman build tag.
+LogDriver=passthrough
+StopTimeout={STOP_TIMEOUT_S}
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
@@ -130,7 +140,7 @@ Volume={role}:{slot.ROLE_DIR}:ro
 {stage}Restart=always
 RestartSec=30
 TimeoutStartSec={START_TIMEOUT_S}
-TimeoutStopSec=5
+TimeoutStopSec={UNIT_STOP_TIMEOUT_S}
 MemoryMax={memory_max}
 TasksMax={tasks_max}
 UMask=0077
@@ -366,7 +376,8 @@ class BoxRuntime:
 
     def _stop(self) -> None:
         # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
-        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=30)
+        # Above the unit's own stop bound, so a slow but normal stop is never cut off here.
+        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=UNIT_STOP_TIMEOUT_S + 15)
         if proc.returncode not in (0, 5):
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 
@@ -395,6 +406,21 @@ class BoxRuntime:
     def _active(self) -> bool:
         return self.run(["systemctl", "is-active", "--quiet", self.deployment.unit], timeout=60).returncode == 0
 
+    def leads_running(self) -> int:
+        """This agent's lead run units that are starting, running or stopping: each runs inside the live container.
+        Refused when systemd cannot list them, so an unknown never counts as idle."""
+        pattern = lead_run.unit(self.agent, "*")
+        try:
+            listed = _checked(self.run, ["systemctl", "list-units", "--all", "--plain", "--no-legend",
+                                         "--state=activating,active,deactivating", pattern])
+            # A run the dispatcher just started with --no-block can still be a queued start job, not yet activating.
+            queued = _checked(self.run, ["systemctl", "list-jobs", "--plain", "--no-legend", pattern])
+        except subprocess.TimeoutExpired:
+            raise swap.Refused("lead_units_unread") from None
+        units = {line.split()[0] for line in listed.splitlines() if line.strip()}
+        units |= {line.split()[1] for line in queued.splitlines() if len(line.split()) > 1}
+        return len(units)
+
     def ensure_running(self, pin: ImagePin) -> str | None:
         """The repair made to keep the live release running (a reason code), or None when its image
         is local and its unit active. Refused with a reason code when it cannot be repaired."""
@@ -405,13 +431,19 @@ class BoxRuntime:
             raise swap.Refused(refused.code) from None
         if self._active():
             return swap.LIVE_IMAGE_RESTORED if restored else None
+        # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
+        release = cast("str | None", swap.read_pointer(self.root).get("current"))
+        lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
         try:
-            self._start()
+            if lost:
+                self.activate(release)
+            else:
+                self._start()
         except (swap.Refused, subprocess.TimeoutExpired):
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
         if not self._active():
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
-        return swap.LIVE_UNIT_RESTARTED
+        return swap.LIVE_UNIT_RESTORED if lost else swap.LIVE_UNIT_RESTARTED
 
     def health(self, since: float) -> str | None:
         status = _checked(self.run, ["systemctl", "show", self.deployment.unit,

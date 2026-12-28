@@ -94,14 +94,14 @@ router-tools = ["psutil>=6", "nousergon-lib>=0.124.150"]
 # Runtime dependencies for the systemd agent-slot host, `krepis.llm_usage` and `krepis.router_calls`. The deployment
 # file's `deploy` section is nousergon_lib.host_deploy's, and [github_app] provides the deploy's
 # git credential helper.
-agent-slot-host = ["nousergon-lib[github_app]>=0.124.286", "psycopg2-binary>=2.9.10"]
+agent-slot-host = ["nousergon-lib[github_app]>=0.124.460", "psycopg2-binary>=2.9.10"]
 dev = [
     # The router probes' tests call a local server through the real Messages client.
     "krepis[anthropic]",
     "pytest>=7.0",
     # krepis.agent_slot.deployment types its deploy section with nousergon_lib.host_deploy, so
     # typing and the agent-slot render tests need it.
-    "nousergon-lib[github_app]>=0.124.286",
+    "nousergon-lib[github_app]>=0.124.460",
     "pytest-cov>=4.0",
     "pytest-xdist>=3.6",
     "pytest-impacted>=0.47.3",
@@ -135,6 +135,9 @@ dev = [
     # full runtime swap was rejected (pulls numpy/pandas onto every consumer,
     # including Lambdas that install krepis for unrelated primitives).
     "exchange_calendars>=4.0",
+    # Types of the boto3 EC2 client, read by the type checker only. Not
+    # `boto3-stubs`, which would type every other boto3 client in the package.
+    "mypy-boto3-ec2>=1.43",
 ]
 
 [tool.setuptools_scm]
@@ -206,11 +209,15 @@ extend-exclude = [".fleet"]  # other repositories' files that CI checks out
 [tool.ruff.lint]
 # The one home of the lint rules: CI and every other caller run plain `ruff check`.
 # ANN is here because a missing return annotation is not a type error to basedpyright.
-select = ["E4", "E7", "E9", "F", "ANN"]
-ignore = ["ANN401", "E731"]  # basedpyright's reportExplicitAny owns `Any`; a named lambda is fine
+# B finds likely bugs, DTZ a date or time without a zone, PLW1510 a `subprocess.run` that ignores a failure silently.
+select = ["E4", "E7", "E9", "F", "ANN", "B", "DTZ", "PLW1510"]
+# basedpyright's reportExplicitAny owns `Any`; a named lambda is fine; `getattr` and `setattr` with a constant name
+# (B009, B010) are how untyped objects are read here.
+ignore = ["ANN401", "E731", "B009", "B010"]
 
 [tool.ruff.lint.per-file-ignores]
 "!src/**" = ["ANN"]
+"tests/**" = ["DTZ"]
 
 [tool.basedpyright]
 # Strict typing gate. CI runs it as a BLOCKING step in the existing test job.

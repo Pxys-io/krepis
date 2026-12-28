@@ -121,10 +121,22 @@ def expected_last_close(run_date: date | str) -> date:
 
     The anchor is 23:00 UTC, past the close in both summer and winter time, so a
     trading day resolves to itself and a weekend or holiday to the session before
-    it. ``run_date`` is a date or an ISO string.
+    it. ``run_date`` is a date or a canonical ``YYYY-MM-DD`` ISO string; any other
+    string raises ``ValueError``.
     """
     if isinstance(run_date, str):
-        run_date = datetime.strptime(run_date, "%Y-%m-%d").date()
+        try:
+            parsed = date.fromisoformat(run_date)
+        except ValueError as exc:
+            raise ValueError(
+                "expected_last_close: run_date is not a valid ISO date "
+                "(expected yyyy-mm-dd)"
+            ) from exc
+        if parsed.isoformat() != run_date:
+            raise ValueError(
+                "expected_last_close: run_date must be a canonical yyyy-mm-dd date"
+            )
+        run_date = parsed
     anchor = datetime.combine(run_date, time(23, 0), tzinfo=timezone.utc)
     return last_closed_trading_day(anchor)
 
@@ -158,13 +170,3 @@ def is_fresh_in_trading_days(
     writing. 1 also accepts data from a provider that publishes a day later.
     """
     return trading_days_stale(last_date, reference) <= max_stale
-
-
-def session_for_timestamp(ts: datetime) -> str:
-    """Return the newest NYSE session that had closed at ``ts``, as an ISO string.
-
-    For rows that have only a timestamp. A naive ``ts`` is taken as UTC.
-    """
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return last_closed_trading_day(ts).isoformat()

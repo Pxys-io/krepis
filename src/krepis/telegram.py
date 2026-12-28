@@ -12,9 +12,6 @@ never drifts silently.
 - :func:`send_message` — primitive single-message send. Returns ``bool``,
   never raises. Misconfigured secrets resolve to a logged warning + ``False``,
   not an exception, so caller code can be fire-and-forget at every site.
-- :func:`send_rollup` — convenience wrapper that joins a list of findings
-  into a single bulleted message, defaulting to ``disable_notification=True``
-  (in-channel surveillance digest without push buzz).
 
 **Severity tiering via ``disable_notification``.** Telegram's
 ``disable_notification`` flag delivers the message into the chat silently —
@@ -22,7 +19,7 @@ visible in-channel but no phone-buzz notification. Use this to send a single
 channel both loud (critical alerts: daemon-down, position drawdown) and
 silent (surveillance digests: untouched buy-candidates). Critical alerts:
 ``send_message(text)`` (defaults to push). Informational digests:
-``send_rollup(findings)`` (defaults to silent). The alert-event severity is
+``send_message(text, disable_notification=True)``. The alert-event severity is
 declared explicitly with ``send_message(..., severity=..., source=...)``;
 omitting it keeps the one-release fallback derived from
 ``disable_notification`` and logs a deprecation line.
@@ -60,6 +57,7 @@ import requests
 
 from krepis import alert_send, fleet_events
 from krepis.logging import redact_secrets
+from krepis.safe_errors import failure
 from krepis.secrets import get_secret
 
 #: Markers :func:`redact_secrets` writes (`<REDACTED>`, `<AWS_ACCESS_KEY_REDACTED>`...).
@@ -182,21 +180,6 @@ def auto_fix_line(auto_fix: str | None = None, parse_mode: str | None = PARSE_MO
     return f"{AUTO_FIX_LABEL} {detail}"
 
 
-def with_auto_fix(
-    text: str,
-    auto_fix: str | None = None,
-    parse_mode: str | None = PARSE_MODE,
-) -> str:
-    """Return ``text`` with an ``Auto-fix:`` line, appending one if absent.
-
-    A line the caller already wrote wins over ``auto_fix``: the body is the
-    caller's, and two contradictory lines are worse than one.
-    """
-    if has_auto_fix_line(text):
-        return text
-    return f"{text}\n\n{auto_fix_line(auto_fix, parse_mode)}"
-
-
 #: The second footer label. All errors and alerts must be paired with an
 #: issue or a method for resolution. ``Auto-fix:`` says what runs by itself;
 #: ``Resolution:`` names the tracked issue or in-flight PR that will END the
@@ -210,17 +193,10 @@ RESOLUTION_LABEL: Final[str] = "Resolution:"
 DEFAULT_RESOLUTION: Final[str] = (
     "none tracked yet; tonight's sweep (7pm PT) files one with options."
 )
-#: What an informational message says when its sender declared nothing.
-RESOLUTION_NOT_NEEDED: Final[str] = AUTO_FIX_NOT_NEEDED
 _RESOLUTION_RE = re.compile(
     r"(?im)^[ \t]*(?:[-•*_]|[^\w\s<]{1,2})?[ \t]*(?:<b>|<strong>)?[*_]?"
     r"resolution[*_]?[ \t]*:"
 )
-
-
-def has_resolution_line(text: str) -> bool:
-    """True when ``text`` already carries a ``Resolution:`` line."""
-    return bool(_RESOLUTION_RE.search(text or ""))
 
 
 def resolution_line(
@@ -237,20 +213,6 @@ def resolution_line(
     if parse_mode == PARSE_MODE:
         return f"*{RESOLUTION_LABEL}* {detail}"
     return f"{RESOLUTION_LABEL} {detail}"
-
-
-def with_resolution(
-    text: str,
-    resolution: str | None = None,
-    parse_mode: str | None = PARSE_MODE,
-) -> str:
-    """Return ``text`` with a ``Resolution:`` line, appending one if absent.
-
-    A line the caller already wrote wins over ``resolution``.
-    """
-    if has_resolution_line(text):
-        return text
-    return f"{text}\n{resolution_line(resolution, parse_mode)}"
 
 
 _IMPACT_RE = re.compile(
@@ -816,8 +778,9 @@ def _post(token: str, body: dict[str, str | int | bool]) -> "tuple[bool, str | N
             json=body,
             timeout=TELEGRAM_TIMEOUT_SEC,
         )
-    except requests.RequestException:
-        logger.warning("Telegram send failed (request exception)", exc_info=True)
+    except requests.RequestException as error:
+        # Its text and its traceback quote the address, and the address holds the token.
+        logger.warning("Telegram send failed: %s", failure(error))
         return False, None
     if resp.status_code == 200:
         return True, None
@@ -1088,62 +1051,3 @@ def send_message(
         )
 
     return ok
-
-
-def send_rollup(
-    findings: list[str],
-    *,
-    header: str | None = None,
-    disable_notification: bool = True,
-    severity: str | None = None,
-    source: str | None = None,
-    auto_fix: str | None = None,
-    resolution: str | None = None,
-    impact: str | None = None,
-    action: str | None = None,
-) -> bool:
-    """Send a bulleted rollup of N findings as a single message.
-
-    Convenience wrapper for surveillance digest traffic — a list of findings
-    becomes a single message with each finding rendered as a ``-``-prefixed
-    bullet. Defaults to ``disable_notification=True`` (silent in-channel) so
-    digests don't buzz the phone; pass ``False`` to override for high-severity
-    rollups.
-
-    Empty ``findings`` is a no-op that returns ``True`` without an API call —
-    callers can pass output of a filter directly without an emptiness check.
-
-    :param findings: List of finding strings (one per bullet).
-    :param header: Optional bold header rendered above the bullets.
-    :param disable_notification: Default ``True`` (silent). Pass ``False`` to
-        push.
-    :param severity: The alert-event severity; see :func:`send_message`.
-    :param source: Stable identifier for the sending component; see
-        :func:`send_message`.
-    :param auto_fix: What is being fixed automatically; see
-        :func:`send_message`. ``None`` lets the transport append its default.
-    :param resolution: The tracked item that resolves the findings; see
-        :func:`send_message`.
-    :returns: ``True`` if no findings (no-op) or Telegram returned 200,
-        ``False`` on send failure.
-    """
-    _validate_severity(severity)
-    if not findings:
-        return True
-
-    lines: list[str] = []
-    if header:
-        lines.append(f"*{header}*")
-    lines.extend(f"- {item}" for item in findings)
-    text = "\n".join(lines)
-
-    return send_message(
-        text,
-        disable_notification=disable_notification,
-        severity=severity,
-        source=source,
-        auto_fix=auto_fix,
-        resolution=resolution,
-        impact=impact,
-        action=action,
-    )

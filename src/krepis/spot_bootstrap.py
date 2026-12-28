@@ -1276,11 +1276,14 @@ def spec_from_mapping(mapping: "dict[str, object]") -> SpotBootstrapSpec:
     return _build(SpotBootstrapSpec, mapping)
 
 
-def _merge(base: dict, over: dict) -> dict:
+def _merge(base: dict[str, object], over: dict[str, object]) -> dict[str, object]:
     out = dict(base)
     for key, value in over.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _merge(out[key], value)
+            out[key] = _merge(
+                cast("dict[str, object]", out[key]),
+                cast("dict[str, object]", value),
+            )
         else:
             out[key] = value
     return out
@@ -1306,6 +1309,7 @@ def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
     """
     path = Path(source)
     text = path.read_text(encoding="utf-8")
+    doc: object
     if path.suffix in (".yaml", ".yml"):
         import yaml  # noqa: PLC0415 — optional at import time, required here
 
@@ -1314,11 +1318,15 @@ def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
         doc = json.loads(text)
     if not isinstance(doc, dict) or "workloads" not in doc:
         raise ValueError(f"{path}: expected a mapping with a 'workloads' key")
-    defaults = doc.get("defaults") or {}
+    table = cast("dict[str, object]", doc)
+    defaults = cast("dict[str, object]", table.get("defaults") or {})
     out: dict[str, SpotBootstrapSpec] = {}
-    for name, row in doc["workloads"].items():
+    workloads = cast("dict[str, object]", table["workloads"])
+    for name, row in workloads.items():
         try:
-            out[name] = spec_from_mapping(_merge(defaults, row or {}))
+            out[name] = spec_from_mapping(
+                _merge(defaults, cast("dict[str, object]", row or {}))
+            )
         except (ValueError, TypeError) as exc:
             raise ValueError(f"workload {name!r}: {exc}") from exc
     return out
@@ -1326,7 +1334,7 @@ def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
 
 def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
     copies: list[ConfigCopy] = []
-    for raw in args.config_copy or []:
+    for raw in cast("list[str] | None", args.config_copy) or []:
         # source:dest[:chown]
         parts = raw.split(":")
         if len(parts) not in (2, 3):
@@ -1340,7 +1348,7 @@ def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
                 chown=parts[2] if len(parts) == 3 else None,
             )
         )
-    for raw in getattr(args, "config_copy_if", None) or []:
+    for raw in cast("list[str] | None", getattr(args, "config_copy_if", None)) or []:
         # condition:source:dest[:chown]
         parts = raw.split(":")
         if len(parts) not in (3, 4):
@@ -1356,7 +1364,7 @@ def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
             )
         )
     clones: list[Clone] = []
-    for raw in getattr(args, "extra_clone", None) or []:
+    for raw in cast("list[str] | None", getattr(args, "extra_clone", None)) or []:
         # checkout=url[@branch] — keyed on the checkout because a URL contains
         # colons and a path does not contain '='.
         if "=" not in raw:
@@ -1373,7 +1381,7 @@ def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
                 url, branch = head, tail
         clones.append(Clone(repo_url=url, checkout=checkout, branch=branch))
     pins: dict[str, str] = {}
-    for raw in getattr(args, "pin_sha", None) or []:
+    for raw in cast("list[str] | None", getattr(args, "pin_sha", None)) or []:
         if "=" not in raw:
             raise SystemExit(f"--pin-sha expects CHECKOUT=SHA, got {raw!r}")
         checkout, sha = raw.split("=", 1)
@@ -1393,7 +1401,7 @@ def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
         for c in clones
     ]
     exports: dict[str, str] = {}
-    for raw in args.export or []:
+    for raw in cast("list[str] | None", args.export) or []:
         if "=" not in raw:
             raise SystemExit(f"--export expects KEY=value, got {raw!r}")
         key, value = raw.split("=", 1)
