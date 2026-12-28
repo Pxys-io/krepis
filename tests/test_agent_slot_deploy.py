@@ -251,7 +251,6 @@ def test_config_check_refuses_leads_without_the_github_app_credentials_their_che
     document = test_agent_slot.config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
     document["deploy"]["source"]["config"] = "host/config.yaml"
-    document["deploy"]["enable"].append(f"agent-lead-{agent}-check.timer")
     document["live"][agent]["leads"] = {"secrets": secrets}
     folder = tmp_path / "host"
     (folder / agent).mkdir(parents=True)
