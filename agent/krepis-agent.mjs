@@ -1,0 +1,335 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+const model = process.argv[2];
+const key = process.env.KREPIS_ROUTER_KEY;
+const signIn = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+const workedBy = [{ model: model ?? '', family: 'claude' }];
+const modes = { write: 'auto', review: 'plan' };
+const messages = {
+  [-32000]: 'Model sign-in or setup failed',
+  [-32003]: 'Model limit reached',
+  [-32004]: 'Model is out of credit',
+  [-32005]: 'Model is unavailable',
+  [-32602]: 'Invalid request',
+};
+const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 };
+const pending = new Map();
+
+function send(message) {
+  // Child diagnostics and upstream error bodies can contain credentials.
+  const wire = JSON.stringify(message, (_name, value) => {
+    if (typeof value !== 'string') return value;
+    for (const secret of [signIn, key && 'sk-' + key, key]) {
+      if (secret) value = value.replaceAll(secret, '[redacted]');
+    }
+    return value;
+  });
+  process.stdout.write(wire + '\n');
+}
+
+function fail(id, code, resetsAt) {
+  send({
+    jsonrpc: '2.0', id,
+    error: {
+      code, message: messages[code],
+      data: { ...(resetsAt ? { resetsAt } : {}), _meta: { workedBy } },
+    },
+  });
+}
+
+function resetTime(headers) {
+  const reset = headers['anthropic-ratelimit-unified-reset'] ?? headers['anthropic-ratelimit-requests-reset'];
+  const retry = headers['retry-after'];
+  const time = reset
+    ? (/^\d+$/.test(reset) ? Number(reset) * 1000 : Date.parse(reset))
+    : (/^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry));
+  return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined;
+}
+
+async function discover(router) {
+  const headers = { authorization: 'Bearer sk-' + key };
+  async function read(path) {
+    const response = await fetch(router + path, {
+      headers, redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw codes[response.status] ?? -32005;
+    return (await response.json()).data;
+  }
+  let listed;
+  let info;
+  try {
+    listed = await read('/v1/models');
+    if (!listed?.some((row) => row.id === model && row.mode === 'claude-plan')) throw -32602;
+    info = await read('/v1/model/info');
+  } catch (error) {
+    throw typeof error === 'number' ? error : -32005;
+  }
+  const versions = new Set(info?.filter((row) => row.model_name === model)
+    .map((row) => row.litellm_params?.model));
+  const [entry] = versions;
+  const version = /^anthropic\/claude-plan\/(claude-[\w.-]+)$/.exec(entry ?? '')?.[1];
+  if (versions.size !== 1 || !version) throw -32000;
+  return version;
+}
+
+function forward(target, headers, method, body) {
+  return new Promise((resolve, reject) => {
+    const request = (target.protocol === 'https:' ? httpsRequest : httpRequest)(
+      target, { headers, method }, resolve,
+    );
+    request.once('error', reject);
+    request.setTimeout(30_000, () => request.destroy());
+    request.end(body);
+  });
+}
+
+// Observe the router's status before Claude Code can wait or retry on its own.
+// Forward the original Claude Code request to the fixed router, including its native sign-in.
+function relay(router, version, terminal) {
+  return createServer(async (incoming, outgoing) => {
+    const path = incoming.url;
+    if (incoming.headers['x-litellm-api-key'] !== 'sk-' + key
+        || !/^\/anthropic\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?|$)/.test(path)) {
+      outgoing.writeHead(403).end();
+      return;
+    }
+    const target = new URL(router + path);
+    const headers = { ...incoming.headers, host: target.host };
+    const prompt = [...pending].find(([, method]) => method === 'session/prompt')?.[0];
+    const messagesRequest = incoming.method === 'POST' && /^\/anthropic\/v1\/messages(?:\?|$)/.test(path);
+    try {
+      const chunks = [];
+      for await (const chunk of incoming) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      if (messagesRequest && JSON.parse(body).model !== version) {
+        outgoing.writeHead(400).end();
+        if (prompt !== undefined) terminal(prompt, -32602);
+        return;
+      }
+      let answer;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          answer = await forward(target, headers, incoming.method, body);
+        } catch (error) {
+          if (!messagesRequest || attempt === 1) throw error;
+        }
+        if (!messagesRequest || (answer && answer.statusCode !== 503) || attempt === 1) break;
+        answer?.destroy();
+        await delay(200);
+      }
+      const code = codes[answer.statusCode] ?? (answer.statusCode >= 500 ? -32005 : undefined);
+      if (messagesRequest && code && prompt !== undefined) {
+        answer.destroy();
+        outgoing.writeHead(answer.statusCode).end();
+        terminal(prompt, code, code === -32003 ? resetTime(answer.headers) : undefined);
+        return;
+      }
+      outgoing.writeHead(answer.statusCode, answer.headers);
+      await pipeline(answer, outgoing);
+    } catch {
+      outgoing.destroy();
+      if (messagesRequest && prompt !== undefined) terminal(prompt, -32005);
+    }
+  });
+}
+
+function publicModes(payload) {
+  if (payload.modes) {
+    const availableModes = Object.entries(modes)
+      .filter(([, id]) => payload.modes.availableModes.some((mode) => mode.id === id))
+      .map(([id]) => ({ id, name: id === 'write' ? 'Write' : 'Review' }));
+    const currentModeId = Object.keys(modes).find((name) => modes[name] === payload.modes.currentModeId);
+    if (currentModeId) payload.modes = { currentModeId, availableModes };
+    else delete payload.modes;
+  }
+  if (payload.currentModeId) {
+    payload.currentModeId = Object.keys(modes).find((name) => modes[name] === payload.currentModeId);
+    if (!payload.currentModeId) return false;
+  }
+  if (payload.configOptions) {
+    // ACP configuration can offer model changes. The CLI argument is the only model selector.
+    payload.configOptions = payload.configOptions.filter((option) =>
+      !['model', 'mode'].includes(option.id) && !['model', 'mode'].includes(option.category));
+  }
+  delete payload.models;
+  return true;
+}
+
+async function connect(router, version) {
+  const home = await mkdtemp(join(tmpdir(), 'krepis-agent-'));
+  let child;
+  let stopping = false;
+  let stopped;
+  function killGroup(signal) {
+    if (!child?.pid) return;
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
+  }
+  const server = relay(router, version, (id, code, reset) => {
+    if (!stopping && pending.delete(id)) {
+      fail(id, code, reset);
+      stop();
+    }
+  });
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    server.close();
+    server.closeAllConnections();
+    child?.stdin.end();
+    killGroup('SIGTERM');
+    stopped = (async () => {
+      await delay(300);
+      killGroup('SIGKILL');
+      await rm(home, { recursive: true, force: true });
+      process.stdin.destroy();
+    })();
+  }
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const adapter = fileURLToPath(import.meta.resolve('@agentclientprotocol/claude-agent-acp/package.json'));
+    child = spawn(process.execPath, [join(adapter, '..', 'dist', 'index.js')], {
+      detached: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: {
+        PATH: process.env.PATH, HOME: home, TMPDIR: tmpdir(), CLAUDE_CODE_TMPDIR: tmpdir(),
+        CLAUDE_CODE_OAUTH_TOKEN: signIn,
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/anthropic',
+        ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: sk-' + key,
+        ANTHROPIC_MODEL: version,
+        CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+      },
+    });
+    const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    child.stdin.on('error', () => stop());
+    child.on('error', () => stop());
+    child.on('exit', () => {
+      if (!stopping) {
+        for (const id of pending.keys()) fail(id, -32000);
+      }
+      stop();
+    });
+    output.on('line', (line) => {
+      if (stopping) return;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        return; // The adapter may write diagnostics during startup.
+      }
+      if (!message.method) {
+        const method = pending.get(message.id);
+        if (!pending.delete(message.id)) return;
+        if (message.error) {
+          const code = message.error.code;
+          fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602 : -32000);
+          return;
+        }
+        if (message.result) {
+          publicModes(message.result);
+          if (method === 'session/prompt') {
+            message.result._meta = { workedBy };
+            if (message.result.usage) delete message.result.usage.cost;
+          }
+        }
+      }
+      const update = message.method === 'session/update' && message.params?.update;
+      if (update) {
+        if (!publicModes(update)) return;
+        delete update.cost;
+        if (update.usage) delete update.usage.cost;
+      }
+      send(message);
+    });
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      if (stopping) break;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        fail(null, -32602);
+        continue;
+      }
+      const { id, method } = message;
+      if (method === 'session/new') {
+        const params = message.params;
+        const meta = params?._meta?.krepis;
+        if (!params || (meta?.mode !== undefined && !Object.hasOwn(modes, meta.mode))) {
+          fail(id, -32602);
+          continue;
+        }
+        const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
+        params._meta = {
+          claudeCode: {
+            options: {
+              model: version, settingSources: [], persistSession: false,
+              permissionMode: modes[meta?.mode ?? 'write'],
+              ...(meta?.systemPrompt ? { systemPrompt: meta.systemPrompt } : {}),
+              ...(Number.isInteger(meta?.maxTurns) ? { maxTurns: meta.maxTurns } : {}),
+              ...(tools ? { tools: [], allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
+            },
+          },
+        };
+      } else if (method === 'session/set_mode') {
+        if (!Object.hasOwn(modes, message.params?.modeId)) {
+          fail(id, -32602);
+          continue;
+        }
+        message.params.modeId = modes[message.params.modeId];
+      } else if (method === 'session/prompt' && [...pending.values()].includes(method)) {
+        fail(id, -32602);
+        continue;
+      } else if (method && !['initialize', 'session/prompt', 'session/cancel'].includes(method)) {
+        if (id !== undefined) fail(id, -32602);
+        continue;
+      }
+      if (method && id !== undefined) pending.set(id, method);
+      child.stdin.write(JSON.stringify(message) + '\n');
+    }
+  } finally {
+    stop();
+    await stopped;
+  }
+}
+
+let setup;
+try {
+  if (process.argv.length !== 3 || !model) throw -32602;
+  if (!key || !signIn || !/^[\w.-]+$/.test(key)) throw -32000;
+  const url = new URL(process.env.KREPIS_ROUTER_URL);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
+      || url.pathname.replace(/\/$/, '').endsWith('/v1')) throw -32000;
+  const router = url.href.replace(/\/$/, '');
+  setup = { router, version: await discover(router) };
+} catch (error) {
+  const code = typeof error === 'number' ? error : -32000;
+  // A client must be able to distinguish a failed setup from a crashed transport.
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    try {
+      const { id } = JSON.parse(line);
+      if (id !== undefined) fail(id, code);
+    } catch {
+      fail(null, -32602);
+    }
+  }
+  process.exitCode = 1;
+}
+if (setup) await connect(setup.router, setup.version);
