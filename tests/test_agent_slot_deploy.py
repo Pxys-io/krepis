@@ -94,10 +94,10 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
     assert sorted(deploy.enable) == sorted([
         "assistant-deploy.timer",
         "agent-slot@assistant.timer", "agent-swap@assistant.timer", "agent-wiki-assistant.timer",
-        "agent-state-backup@assistant.timer", "agent-inputs@assistant.timer", "agent-health@assistant.timer",
+        "assistant-state-backup.timer", "assistant-inputs.timer", "assistant-health.timer",
         "agent-lead-assistant-check.timer",
         "agent-slot@second.timer", "agent-swap@second.timer", "agent-wiki-second.timer",
-        "agent-state-backup@second.timer", "agent-inputs@second.timer", "agent-health@second.timer",
+        "second-state-backup.timer", "second-inputs.timer", "second-health.timer",
     ])
     host_release.Units(deploy.workers, deploy.enable).check(output)
     assert not (output / "agent-lead-second-check.timer").exists()
@@ -143,8 +143,8 @@ def test_second_agent_renders_and_upserts_with_its_configured_identity(
     output = tmp_path / "units"
     render(config, output)
     units = {path.name: path.read_text() for path in output.iterdir()}
-    assert "--agent %i" in units["agent-health@.service"]
-    assert "Unit=agent-health@%i.service" in units["agent-health@.timer"].splitlines()
+    assert "--agent worker" in units["worker-health.service"]
+    assert "Unit=worker-health.service" in units["worker-health.timer"].splitlines()
     writes: list[tuple[str, tuple[object, ...]]] = []
 
     class Connection:
@@ -196,9 +196,8 @@ def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
     render(Deployment.model_validate(document), output)
     names = {path.name for path in output.iterdir()}
     for agent in (test_agent_slot.AGENT, "second"):
-        assert {"agent-health@.service", "agent-health@.timer", f"agent-job-{agent}@.service"} <= names
-    assert "--agent second" in (output / "agent-job-second@.service").read_text()
-    assert "--agent %i" in (output / "agent-health@.service").read_text()
+        assert {f"{agent}-health.service", f"{agent}-health.timer", f"agent-job-{agent}@.service"} <= names
+    assert "--agent second" in (output / "second-health.service").read_text()
     assert "StateDirectory=example-agent/%i\n" in (output / "agent-swap@.service").read_text()
     second["root"] = "/var/lib/elsewhere/second"
     with pytest.raises(ValueError, match="<one folder>/<its name>"):
@@ -252,7 +251,6 @@ def test_config_check_refuses_leads_without_the_github_app_credentials_their_che
     document = test_agent_slot.config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
     document["deploy"]["source"]["config"] = "host/config.yaml"
-    document["deploy"]["enable"].append(f"agent-lead-{agent}-check.timer")
     document["live"][agent]["leads"] = {"secrets": secrets}
     folder = tmp_path / "host"
     (folder / agent).mkdir(parents=True)

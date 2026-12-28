@@ -474,34 +474,6 @@ def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_f
         runtime.ensure_running(PIN)
 
 
-def test_swap_retires_old_per_agent_unit_names_once(tmp_path, settings, deployment):
-    release = "rel:" + "b" * 64
-    timers = tmp_path / "units"
-    timers.mkdir()
-    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
-    swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
-    staged = swap.release_dir(tmp_path, release)
-    (staged / "jobs").mkdir(parents=True)
-    (staged / Path(deployment.quadlet_path).name).write_text("[Container]\n")
-    old = sorted(swap.legacy_units(AGENT))
-    for name in old:
-        (timers / name).write_text("[Unit]\n")
-    wants = timers / "timers.target.wants"
-    wants.mkdir()
-    (wants / "assistant-health.timer").symlink_to(timers / "assistant-health.timer")
-    calls = []
-
-    def run(argv, *, timeout):
-        calls.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run).activate(release)
-    assert ["systemctl", "disable", "--now", *old] in calls
-    assert all(not (timers / name).exists() for name in old)
-    assert not (wants / "assistant-health.timer").exists()
-    assert not any(name in calls[-1] for name in old)
-
-
 def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, settings, deployment):
     systemd = Systemd()
     assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
@@ -928,7 +900,7 @@ def config_document(settings, deployment, *, agent=AGENT):
             "lock_path": "agent/host.lock",
             "render": ["{release}/venv/bin/python", "-I", "-m", "krepis.agent_slot", "deploy",
                        "--config", "{release}/config/agent.yaml", "--render", "{units}"],
-            "enable": [f"agent-slot@{agent}.timer", f"agent-health@{agent}.timer", f"{agent}-deploy.timer"],
+            "enable": [f"{agent}-deploy.timer"],
         },
         "systemd": {
             "path": ["/usr/bin", "/bin"],
@@ -942,36 +914,6 @@ def config_document(settings, deployment, *, agent=AGENT):
             "deploy_memory": {"high": "384M", "max": "512M"},
         },
     }
-
-
-def test_per_agent_units_are_templates_instanced_by_their_agent(tmp_path, settings, deployment):
-    from krepis.agent_slot import render
-    from krepis.agent_slot.deployment import Deployment
-
-    document = config_document(settings, deployment)
-    document["slot"]["state_root"] = "/var/lib/example-slot"
-    document["live"][AGENT]["root"] = "/var/lib/example-agent/assistant"
-    document["live"][AGENT]["state_backup"] = {
-        "bucket": "example-backups", "key_prefix": "example/state", "check_id": "sample_state_backup",
-        "label": "Sample agent state", "stale_after_s": 129600,
-    }
-    document["live"][AGENT]["inputs"] = {
-        "bucket": "example-records", "every_minutes": 15, "check_id": "sample_inputs",
-        "label": "Sample agent records", "files": {"tool-a.json": "a.json"},
-    }
-    output = tmp_path / "units"
-    config = Deployment.model_validate(document)
-    render.render(config, output)
-    names = {path.name for path in output.iterdir()}
-    assert {"agent-health@.service", "agent-health@.timer", "agent-inputs@.service", "agent-inputs@.timer",
-            "agent-state-backup@.service", "agent-state-backup@.timer"} <= names
-    assert {f"agent-health@{AGENT}.timer", f"agent-inputs@{AGENT}.timer",
-            f"agent-state-backup@{AGENT}.timer"} <= set(config.deploy.enable)
-    assert not {f"{AGENT}-health.service", f"{AGENT}-health.timer", f"{AGENT}-inputs.service",
-                f"{AGENT}-inputs.timer", f"{AGENT}-state-backup.service", f"{AGENT}-state-backup.timer"} & names
-    assert "Unit=agent-inputs@%i.service" in (output / "agent-inputs@.timer").read_text().splitlines()
-    assert "Unit=agent-state-backup@%i.service" in (output / "agent-state-backup@.timer").read_text().splitlines()
-    assert "Unit=agent-health@%i.service" in (output / "agent-health@.timer").read_text().splitlines()
 
 
 def test_host_cli_prints_the_renderers_fixed_refusal_and_no_config_value(
@@ -1886,11 +1828,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     root = "/run/agent-lead"
     assert lead.check_timer(AGENT) in Deployment.model_validate(doc).deploy.enable
     doc["deploy"]["enable"].append(lead.check_timer(AGENT))
-    assert Deployment.model_validate(doc).deploy.enable.count(lead.check_timer(AGENT)) == 1
+    with pytest.raises(ValidationError, match="per-agent"):
+        Deployment.model_validate(doc)
+    doc["deploy"]["enable"].remove(lead.check_timer(AGENT))
     timer_only = json.loads(json.dumps(doc))
     del timer_only["live"][AGENT]["leads"]
-    with pytest.raises(ValidationError, match="requires its live settings"):
-        Deployment.model_validate(timer_only)
+    assert lead.check_timer(AGENT) not in Deployment.model_validate(timer_only).deploy.enable
     # The state file's own folder is what the container binds: a state file directly in /run binds all of /run.
     for field, overlapping in (("state", f"{root}/gen/state.db"), ("state", "/run/state.db"),
                                ("credential_dir", root), ("credential_dir", "/run"),

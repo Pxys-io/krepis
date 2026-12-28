@@ -208,10 +208,6 @@ WantedBy=timers.target
         ("agent-swap@.service", swap_service),
         ("agent-swap@.timer", swap_timer),
     ]
-    units += shared_agent_units(deployment.live, python=python, config=config, calendar=calendar,
-                                cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-                                registry=unit.failure_registry, limits=unit.health_memory)
-    shared_names = {name for name, _ in units}
     # host_release accepts only unit files in systemd/. The drop-ins sit alongside it.
     sysusers = directory.parent / "sysusers.d"
     tmpfiles = directory.parent / "tmpfiles.d"
@@ -229,10 +225,9 @@ WantedBy=timers.target
             f"d {agent.root} 0700 root root -\n"
             f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
 
-        units += [(unit_name, body) for unit_name, body in agent_units(
-            name, agent, python=python, config=config, path=path, calendar=calendar,
-            cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-            registry=unit.failure_registry, limits=unit.health_memory) if unit_name not in shared_names]
+        units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
+                             cadence=deployment.slot.slot_cadence, failure_page=failure_page,
+                             registry=unit.failure_registry, limits=unit.health_memory)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -241,69 +236,43 @@ WantedBy=timers.target
         deployment.write_staged_enable(directory.parent / "config" / release.source.config.name)
 
 
-def shared_agent_units(agents: dict[str, LiveSettings], *, python: str, config: str, calendar: str, cadence: int,
-                       failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """The agent templates shared by every live agent, instantiated as `agent-<kind>@<agent>`."""
-    ordered = [agent for _, agent in sorted(agents.items())]
-    health = [agent.health_publish for agent in ordered if agent.health_publish is not None]
-    units: list[tuple[str, str]] = []
-    if health:
-        units += health_units(max(item.stale_after_s for item in health), python=python, config=config,
-                              calendar=calendar, cadence=cadence, failure_page=failure_page, registry=registry,
-                              limits=limits)
-    backups = [agent.state_backup for agent in ordered if agent.state_backup is not None]
-    if backups:
-        units += state_backup_units(max(backups, key=lambda item: item.stale_after_s), python=python, config=config,
-                                    failure_page=failure_page, registry=registry, limits=limits)
-    inputs = [agent.inputs for agent in ordered if agent.inputs is not None]
-    if inputs:
-        units += input_units(min(inputs, key=lambda item: item.every_minutes), python=python, config=config,
-                             failure_page=failure_page, registry=registry, limits=limits)
-    return units
-
-
-def health_units(stale_after_s: int, *, python: str, config: str, calendar: str, cadence: int, failure_page: str,
-                 registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-health@<agent>.service` and its timer: publish the agent's heartbeat."""
-    service = f"""[Unit]
-Description=Publish agent %i health
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart={python} -m krepis.agent_slot.publish_agens_health {config} --agent %i
-Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
-ExecStopPost=-{failure_page} health {config} --agent %i
-TimeoutStartSec={HEALTH_PUBLISH_S + network.PROBE_BUDGET_S}
-{memory(limits)}
-StandardOutput=journal
-StandardError=journal
-"""
-    timer = f"""[Unit]
-X-RouterWriteWindow=hourly-utc
-Description=Republish agent %i health every {cadence} minutes
-X-DeadManStaleness={duration(stale_after_s)}
-
-[Timer]
-OnCalendar={calendar}
-AccuracySec=30s
-Unit=agent-health@%i.service
-
-[Install]
-WantedBy=timers.target
-"""
-    return [("agent-health@.service", service), ("agent-health@.timer", timer)]
-
-
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
                 failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
     assert health is not None  # Deployment validates every live agent.
-    units = health_units(health.stale_after_s, python=python, config=config, calendar=calendar, cadence=cadence,
-                         failure_page=failure_page, registry=registry, limits=limits)
+    publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {name}"
+    health_base = f"{name}-health"
+    health_service_name = f"{health_base}.service"
+    health_service = f"""[Unit]
+Description=Publish {health.label}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={publish}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} health {config} --agent {name}
+TimeoutStartSec={HEALTH_PUBLISH_S + network.PROBE_BUDGET_S}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    health_timer = f"""[Unit]
+X-RouterWriteWindow=hourly-utc
+Description=Republish {health.label} every {cadence} minutes
+X-DeadManStaleness={duration(health.stale_after_s)}
+
+[Timer]
+OnCalendar={calendar}
+AccuracySec=30s
+Unit={health_service_name}
+
+[Install]
+WantedBy=timers.target
+"""
     # Started by the live release's own timers (agent.yaml `live.jobs`, installed on activation).
     job_service = f"""[Unit]
 Description=Agent {name}: scheduled job %i in the live container
@@ -320,55 +289,56 @@ TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
 StandardOutput=journal
 StandardError=journal
 """
-    units += [(f"agent-job-{name}@.service", job_service)]
+    units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
+             (f"agent-job-{name}@.service", job_service)]
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
     if agent.state_backup is not None:
-        units += state_backup_units(agent.state_backup, python=python, config=config,
+        units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
     if agent.wiki is not None:
         units += wiki_units(agent.wiki.minute, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
     if agent.inputs is not None:
-        units += input_units(agent.inputs, python=python, config=config, failure_page=failure_page,
+        units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
                              registry=registry, limits=limits)
     return units
 
 
-def input_units(inputs: InputSettings, *, python: str, config: str, failure_page: str, registry: str,
+def input_units(inputs: InputSettings, *, agent: str, python: str, config: str, failure_page: str, registry: str,
                 limits: Memory) -> list[tuple[str, str]]:
-    """`agent-inputs@<agent>.service` and its timer (`fetch_inputs`): the records the agent reads, copied in by the
-    host."""
+    """`{agent}-inputs.service` and its timer (`fetch_inputs`): the records the agent reads, copied in by the host."""
+    base = f"{agent}-inputs"
     service = f"""[Unit]
-Description=Copy in the records agent %i reads
+Description=Copy in the records {agent} reads ({inputs.label})
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={python} -m krepis.agent_slot.fetch_inputs {config} --agent %i
+ExecStart={python} -m krepis.agent_slot.fetch_inputs {config} --agent {agent}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
-ExecStopPost=-{failure_page} inputs {config} --agent %i
+ExecStopPost=-{failure_page} inputs {config} --agent {agent}
 TimeoutStartSec=5min
 {memory(limits)}
 StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Copy in the records agent %i reads every {inputs.every_minutes} minutes
+Description=Copy in the records {agent} reads every {inputs.every_minutes} minutes
 X-DeadManStaleness={duration(3 * inputs.every_minutes * 60)}
 
 [Timer]
 OnCalendar=*:0/{inputs.every_minutes}
 Persistent=true
 AccuracySec=30s
-Unit=agent-inputs@%i.service
+Unit={base}.service
 
 [Install]
 WantedBy=timers.target
 """
-    return [("agent-inputs@.service", service), ("agent-inputs@.timer", timer)]
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
 
 
 def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
@@ -452,19 +422,20 @@ WantedBy=timers.target
 STATE_BACKUP_CALENDAR = "*-*-* 04:17:00 UTC"
 
 
-def state_backup_units(backup: StateBackupSettings, *, python: str, config: str, failure_page: str,
+def state_backup_units(backup: StateBackupSettings, *, agent: str, python: str, config: str, failure_page: str,
                        registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-state-backup@<agent>.service` and its daily timer (`backup_state`)."""
+    """`{agent}-state-backup.service` and its daily timer (`backup_state`)."""
+    base = f"{agent}-state-backup"
     service = f"""[Unit]
-Description=Back up agent %i state database
+Description=Back up {backup.label}
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={python} -m krepis.agent_slot.backup_state {config} --agent %i
+ExecStart={python} -m krepis.agent_slot.backup_state {config} --agent {agent}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
-ExecStopPost=-{failure_page} state-backup {config} --agent %i
+ExecStopPost=-{failure_page} state-backup {config} --agent {agent}
 PrivateTmp=yes
 UMask=0077
 Nice=10
@@ -475,16 +446,16 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Back up agent %i state database daily
+Description=Back up {backup.label} daily
 X-DeadManStaleness={duration(backup.stale_after_s)}
 
 [Timer]
 OnCalendar={STATE_BACKUP_CALENDAR}
 Persistent=true
 AccuracySec=1min
-Unit=agent-state-backup@%i.service
+Unit={base}.service
 
 [Install]
 WantedBy=timers.target
 """
-    return [("agent-state-backup@.service", service), ("agent-state-backup@.timer", timer)]
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
