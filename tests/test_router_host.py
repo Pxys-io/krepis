@@ -282,12 +282,12 @@ def test_the_request_scan_alert_inside_litellm_keeps_the_hosts_send_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
-    monkeypatch.setenv("KREPIS_ALERT_SEND_INDEX", "s3://example-bucket/send.json")
+    monkeypatch.setenv("KREPIS_ALERT_SEND_INDEX", "/etc/example/alert-send.json")
     calls: Calls = []
     with pytest.raises(Exec):
         host.serve(*loaded(release(tmp_path)), fetch=lambda _name: f"{MASTER_KEY}\n", execve=capture_exec(calls))
     [(_path, _argv, env)] = calls
-    assert env["KREPIS_ALERT_SEND_INDEX"] == "s3://example-bucket/send.json"
+    assert env["KREPIS_ALERT_SEND_INDEX"] == "/etc/example/alert-send.json"
 
 
 def test_serve_refuses_an_empty_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
