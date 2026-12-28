@@ -211,9 +211,14 @@ def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router
 @pytest.mark.parametrize(("kind", "change", "metadata", "provider"), [
     ("claude_plan_served", {}, {"used_client_oauth_token": False}, "anthropic"),
     ("claude_plan_served", {"custom_llm_provider": "other"}, {"used_client_oauth_token": None}, "other"),
-    ("claude_plan_refused", {"api_base": "https://example.com/v1/responses"}, {}, "")],
-    ids=["with a key of ours", "another provider", "refused by another provider"])
-def test_a_call_passed_on_without_a_plan_drops_out_of_the_spend(router, run, kind, change, metadata, provider):
+    ("claude_plan_refused", {"api_base": "https://example.com/v1/responses"}, {}, ""),
+    ("claude_plan_claimed", {"custom_llm_provider": "claude-plan"}, {}, None),
+    ("claude_plan_claimed", {"custom_llm_provider": "chatgpt"}, {}, None),
+    ("name_not_offered", {"custom_llm_provider": "claude-plan"}, {}, None),
+    ("name_not_offered", {"custom_llm_provider": "chatgpt"}, {}, None)],
+    ids=["with a key of ours", "another provider", "refused by another provider", "claimed twice", "claimed for ChatGPT",
+         "only named", "only named for ChatGPT"])
+def test_a_call_without_a_plan_drops_out_of_the_spend(router, run, kind, change, metadata, provider):
     serve(router, "a", row={**CAPTURED[kind], **change}, **metadata)
     assert run()[0] == 0
     assert ours(router, "provider") == [(provider,)]
