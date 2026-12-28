@@ -2,11 +2,12 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,11 +16,9 @@ import { fileURLToPath } from 'node:url';
 const model = process.argv[2];
 const key = process.env.KREPIS_ROUTER_KEY;
 const signIn = process.env.CLAUDE_CODE_OAUTH_TOKEN;
-// Claude Code's tools can read its variables, so it gets this in place of the router's key. Only the relay takes it.
+// The program's tools can read its variables, so it gets this in place of the router's key. Only the relay takes it.
 const pass = randomBytes(24).toString('hex');
-const workedBy = [{ model: model ?? '', family: 'claude' }];
 const INSTRUCTIONS = 'Before you start, read the instructions of the project in CLAUDE.md or AGENTS.md, if there are any.';
-const modes = { write: 'auto', review: 'plan' };
 const messages = {
   [-32000]: 'Model sign-in or setup failed',
   [-32003]: 'Model limit reached',
@@ -28,14 +27,130 @@ const messages = {
   [-32602]: 'Invalid request',
 };
 const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 };
-// What the adapter calls an error that Claude Code did not get over. The rest are the sign-in or the setup.
-const kinds = {
-  rate_limit: -32003, billing_error: -32004, overloaded: -32005, server_error: -32005, transport_lost: -32005,
-  invalid_request: -32602,
+
+/**
+ * A plan pays only for its maker's own program, so each plan has one: the row's `mode` in the router's list names it here.
+ *
+ * - `path`: what the program may ask the router for, and `work`: what of that is work, whose refusal ends the prompt.
+ * - `modes`: the adapter's name for each of ours. Neither limits the program by itself: that is the product's sandbox.
+ *   The sandbox also keeps the sign-in from the tools: what a tool can read, the model and the client can see.
+ * - `allows`: whether a request for work names a model that it may.
+ * - `errors`: the code for an error that the program did not get over. The rest are the sign-in or the setup.
+ */
+const plans = {
+  'claude-plan': {
+    family: 'claude',
+    adapter: '@agentclientprotocol/claude-agent-acp',
+    version: /^anthropic\/claude-plan\/(claude-[\w.-]+)$/,
+    path: /^\/anthropic\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?|$)/,
+    work: /^\/anthropic\/v1\/messages(?:\?|$)/,
+    modes: { write: 'auto', review: 'plan' },
+    signedIn: () => Boolean(signIn),
+    // A request without tools is a helper of Claude Code's own: its auto mode has another Claude model judge each command.
+    allows: (asked, version) => !asked.tools?.length || asked.model === version,
+    errors(data) {
+      return {
+        rate_limit: -32003, billing_error: -32004, overloaded: -32005, server_error: -32005, transport_lost: -32005,
+        invalid_request: -32602,
+      }[data?.errorKind];
+    },
+    environment({ home, address, version }) {
+      return {
+        CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_TMPDIR: tmpdir(),
+        CLAUDE_CODE_OAUTH_TOKEN: signIn,
+        ANTHROPIC_BASE_URL: address + '/anthropic',
+        ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: ' + pass,
+        ANTHROPIC_MODEL: version, CLAUDE_CODE_SUBAGENT_MODEL: version,
+        CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
+        CLAUDE_CODE_MAX_RETRIES: '2', // For an answer that stops halfway. The relay tries again for the rest.
+        // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with either, auto mode has no judge and
+        // asks for each command.
+        DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+      };
+    },
+    session(params, { version, tools, mode, systemPrompt, maxTurns }) {
+      params._meta = {
+        claudeCode: {
+          options: {
+            // None of the project's settings: they can send the sign-in elsewhere, run commands and allow tools.
+            // They would bring the project's instructions too, so Claude is told to read those.
+            model: version, settingSources: [], persistSession: false,
+            // A review asks for each command. Auto mode's judge would let some of them write.
+            settings: { useAutoModeDuringPlan: false },
+            ...(systemPrompt ? { systemPrompt: tools ? systemPrompt : systemPrompt + '\n\n' + INSTRUCTIONS }
+              : tools ? {} : { systemPrompt: { type: 'preset', preset: 'claude_code', append: INSTRUCTIONS } }),
+            ...(Number.isInteger(maxTurns) ? { maxTurns } : {}),
+            ...(tools ? { tools: [] } : {}),
+            // Allowed for as long as the session lasts, so a review asks for these too, and can't follow in this session.
+            ...(tools && mode === 'write' ? { allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
+          },
+        },
+      };
+    },
+  },
+  'chatgpt-plan': {
+    family: 'openai',
+    adapter: '@agentclientprotocol/codex-acp',
+    version: /^openai\/chatgpt-plan\/([\w.-]+)$/,
+    path: /^\/backend-api\/codex\/(?:responses|models)(?:\?|$)/,
+    work: /^\/backend-api\/codex\/responses(?:\?|$)/,
+    // For now a process answers one prompt, with only the product's own tools. Codex can't be without apply_patch: in this
+    // mode it asks for each change, and only the product's tools get a yes.
+    onePrompt: true,
+    modes: { write: 'external-sandbox' },
+    // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is, and this
+    // program never reads out what is in it. The product's sandbox keeps the product's tools from it.
+    signedIn: () => Boolean(JSON.parse(readFileSync(codexSignIn(), 'utf8')).tokens?.refresh_token),
+    renews: true, // On a 401 Codex renews its sign-in and asks again.
+    allows: (asked, version) => asked.model === version,
+    errors(data) {
+      const info = data?.codexErrorInfo;
+      const status = Object.values(Object(info)).find((value) => value?.httpStatusCode)?.httpStatusCode;
+      return {
+        usageLimitExceeded: -32003, rateLimitExceeded: -32003, serverOverloaded: -32005, internalServerError: -32005, badRequest: -32602,
+        contextWindowExceeded: -32602, cyberPolicy: -32602,
+        other: -32005, // One prompt that failed. A sign-in that ended is `unauthorized`.
+      }[info] ?? (typeof info === 'object' && info ? codes[status] ?? -32005 : undefined);
+    },
+    environment({ home, address, version }) {
+      symlinkSync(codexSignIn(), join(home, 'auth.json'));
+      return {
+        CODEX_HOME: home, MODEL_PROVIDER: 'krepis', NO_BROWSER: '1', CODEX_ACP_EXTERNAL_SANDBOX: 'true',
+        CODEX_CONFIG: JSON.stringify({
+          model: version, model_provider: 'krepis',
+          model_providers: {
+            krepis: {
+              name: 'krepis', base_url: address + '/backend-api/codex', wire_api: 'responses', requires_openai_auth: true,
+              http_headers: { 'x-litellm-api-key': pass },
+              request_max_retries: 0, // The relay tries again.
+            },
+          },
+          features: { apps: false, plugins: false },
+          analytics: { enabled: false }, check_for_update_on_startup: false,
+        }),
+      };
+    },
+    session(params, { home, systemPrompt, maxTurns }) {
+      if (params._meta?.krepis?.externalTools !== true || opened) throw -32602;
+      opened = true;
+      if (Number.isInteger(maxTurns)) turnsLeft = maxTurns;
+      // The adapter trusts a project that no file speaks of, and then its .codex may run commands and allow tools.
+      // Off is all that reads, runs or spends beside the product's tools. What stays can only talk, or ask for a yes.
+      writeFileSync(join(home, 'config.toml'), ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false', 'view_image = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', '[skills]', 'include_instructions = false',
+        '[projects.' + JSON.stringify(resolve(params.cwd)) + ']', 'trust_level = "untrusted"', ''].join('\n'));
+      params._meta = { codex: { ephemeral: true } };
+      if (systemPrompt) params.systemPrompt = { mode: 'append', content: [{ type: 'text', text: systemPrompt }] };
+    },
+  },
 };
+const codexSignIn = () => resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
+let plan = plans['claude-plan']; // Until the router's list says which.
 const pending = new Map();
 const wantedModes = new Map();
 const productTools = new Set(); // The sessions that have only the product's own tools.
+let opened = false;
+let prompted = false;
+let turnsLeft = Infinity; // Only for Codex, which has no limit of its own: how often it may still ask its model.
 const reportedModes = new Map(); // By session: the mode that the adapter named last.
 
 /** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
@@ -55,13 +170,15 @@ function send(message) {
   process.stdout.write(wire + '\n');
 }
 
+const workedBy = () => ({ workedBy: [{ model: model ?? '', family: plan.family }] });
+
 function fail(id, code, resetsAt) {
   note('failed', { code, meaning: messages[code] });
   send({
     jsonrpc: '2.0', id,
     error: {
       code, message: messages[code],
-      data: { ...(resetsAt ? { resetsAt } : {}), _meta: { workedBy } },
+      data: { ...(resetsAt ? { resetsAt } : {}), _meta: workedBy() },
     },
   });
 }
@@ -94,34 +211,35 @@ async function patiently(call, signal) {
   }
 }
 
-async function discover(router) {
+async function read(router, path) {
   const headers = { authorization: 'Bearer sk-' + key };
-  async function read(path) {
+  try {
     const response = await patiently(() => fetch(router + path, {
       headers, redirect: 'error', signal: AbortSignal.timeout(5000),
     }));
     // The table of codes is for a model's answers. A router without this list is a wrong address.
     if (!response.ok) throw codes[response.status] ?? (isDown(response.status) ? -32005 : -32000);
     return (await response.json()).data;
-  }
-  let listed;
-  let info;
-  try {
-    listed = await read('/v1/models');
-    if (!listed?.some((row) => row.id === model && row.mode === 'claude-plan')) throw -32602;
-    info = await read('/v1/model/info');
   } catch (error) {
     throw typeof error === 'number' ? error : error instanceof SyntaxError ? -32000 : -32005;
   }
+}
+
+async function discover(router) {
+  const listed = await read(router, '/v1/models');
+  const { mode } = listed?.find((row) => row.id === model) ?? {};
+  if (!Object.hasOwn(plans, mode)) throw -32602;
+  plan = plans[mode];
+  const info = await read(router, '/v1/model/info');
   const versions = new Set(info?.filter((row) => row.model_name === model)
     .map((row) => row.litellm_params?.model));
   const [entry] = versions;
-  const version = /^anthropic\/claude-plan\/(claude-[\w.-]+)$/.exec(entry ?? '')?.[1];
+  const version = plan.version.exec(entry ?? '')?.[1];
   if (versions.size !== 1 || !version) throw -32000;
   return version;
 }
 
-/** Has no time limit: a long request can take minutes to its first word. Claude Code has one and then hangs up. */
+/** Has no time limit: a long request can take minutes to its first word. The program has one and then hangs up. */
 function forward(target, headers, method, body, signal) {
   return new Promise((resolve, reject) => {
     const request = (target.protocol === 'https:' ? httpsRequest : httpRequest)(
@@ -132,21 +250,20 @@ function forward(target, headers, method, body, signal) {
   });
 }
 
-// Observe the router's status before Claude Code can wait or retry on its own.
-// Forward the original Claude Code request to the fixed router, including its native sign-in.
+// Observe the router's status before the program can wait or retry on its own.
+// Forward the program's original request to the fixed router, including its native sign-in.
 function relay(router, version, terminal) {
   return createServer(async (incoming, outgoing) => {
     const path = incoming.url;
-    if (incoming.headers['x-litellm-api-key'] !== pass
-        || !/^\/anthropic\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?|$)/.test(path)) {
+    if (incoming.headers['x-litellm-api-key'] !== pass || !plan.path.test(path)) {
       outgoing.writeHead(403).end();
       return;
     }
     const target = new URL(router + path);
     const headers = { ...incoming.headers, host: target.host, 'x-litellm-api-key': 'sk-' + key };
     const prompt = [...pending].find(([, method]) => method === 'session/prompt')?.[0];
-    const messagesRequest = incoming.method === 'POST' && /^\/anthropic\/v1\/messages(?:\?|$)/.test(path);
-    // Claude Code hangs up when a prompt is cancelled. Then nothing has failed.
+    const work = incoming.method === 'POST' && plan.work.test(path);
+    // The program hangs up when a prompt is cancelled. Then nothing has failed.
     const hungUp = new AbortController();
     outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
     const { signal } = hungUp;
@@ -154,40 +271,47 @@ function relay(router, version, terminal) {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
       const body = Buffer.concat(chunks);
-      if (messagesRequest) {
+      if (work) {
         const asked = JSON.parse(body);
-        // Work is done by the one model that was asked for. A request without tools is a helper of Claude Code's own:
-        // its auto mode has another Claude model judge each command.
-        if (asked.tools?.length && asked.model !== version) {
+        // Work is done by the one model that was asked for.
+        if (!plan.allows(asked, version)) {
           note('another model', { asked: asked.model }); // A subagent. Only its own request fails.
           const error = { type: 'invalid_request_error', message: 'Only the model ' + version + ' is served here' };
           outgoing.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'error', error }));
           return;
         }
+        if (turnsLeft <= 0) {
+          terminal(prompt);
+          return;
+        }
+        turnsLeft--;
       }
       const once = () => forward(target, headers, incoming.method, body, signal);
-      const answer = await (messagesRequest ? patiently(once, signal) : once());
+      const answer = await (work ? patiently(once, signal) : once());
       const code = codes[answer.statusCode] ?? (isDown(answer.statusCode) ? -32005 : undefined);
-      if (messagesRequest && code && prompt !== undefined) {
-        note('refused', { status: answer.statusCode });
+      if (work && code) note('refused', { status: answer.statusCode });
+      if (work && code && prompt !== undefined && !(plan.renews && code === -32000)) {
+        const resetsAt = code === -32003 ? resetTime(answer.headers) : undefined;
         answer.destroy();
         outgoing.writeHead(answer.statusCode).end();
-        terminal(prompt, code, code === -32003 ? resetTime(answer.headers) : undefined);
+        terminal(prompt, code, resetsAt);
         return;
       }
+      if (work && code) turnsLeft++; // It asks again with a new sign-in.
       outgoing.writeHead(answer.statusCode, answer.headers);
-      answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // Claude Code asks again.
+      answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // The program asks again.
       await pipeline(answer, outgoing);
     } catch {
-      // An answer that has begun and stops is Claude Code's to ask for again.
+      // An answer that has begun and stops is the program's to ask for again.
       if (signal.aborted || outgoing.headersSent) return;
       outgoing.destroy();
-      if (messagesRequest && prompt !== undefined) terminal(prompt, -32005);
+      if (work && prompt !== undefined) terminal(prompt, -32005);
     }
   });
 }
 
 function publicModes(payload) {
+  const { modes } = plan;
   if (payload.modes) {
     const availableModes = Object.entries(modes)
       .filter(([, id]) => payload.modes.availableModes.some((mode) => mode.id === id))
@@ -214,7 +338,7 @@ async function connect(router, version) {
   let child;
   let stopping = false;
   let stopped;
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let input;
   function killGroup(signal) {
     if (!child?.pid) return;
     try {
@@ -223,12 +347,17 @@ async function connect(router, version) {
       if (error.code !== 'ESRCH') throw error;
     }
   }
-  const server = relay(router, version, (id, code, reset) => {
-    if (!stopping && pending.has(id)) {
-      for (const open of pending.keys()) fail(open, code, reset);
-      stop();
+  // Ends everything with one prompt: with an error, or without a *code* because it had all its turns.
+  const terminal = (id, code, reset) => {
+    if (stopping || !pending.has(id)) return;
+    if (code === undefined) {
+      pending.delete(id);
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'max_turn_requests', _meta: workedBy() } });
     }
-  });
+    for (const open of pending.keys()) fail(open, code ?? -32005, reset);
+    stop();
+  };
+  const server = relay(router, version, terminal);
   function stop() {
     if (stopping) return;
     stopping = true;
@@ -242,33 +371,25 @@ async function connect(router, version) {
       await delay(300);
       killGroup('SIGKILL');
       await rm(home, { recursive: true, force: true });
-      input.close(); // Ends the loop over it below.
+      input?.close(); // Ends the loop over it below.
       process.stdin.destroy();
     })();
   }
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    const adapter = fileURLToPath(import.meta.resolve('@agentclientprotocol/claude-agent-acp/package.json'));
+    const adapter = fileURLToPath(import.meta.resolve(plan.adapter + '/package.json'));
     const noProxy = [process.env.NO_PROXY || process.env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
     child = spawn(process.execPath, [join(adapter, '..', 'dist', 'index.js')], {
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {
-        // The product's own variables: its tools need them. None of those that steer Claude Code get through.
-        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|DISABLE_TELEMETRY$)/.test(name))),
+        // The product's own variables: its tools need them. None of those that steer the program get
+        // through, but for the address where Codex renews its sign-in: the tests set it.
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|CODEX_(?!REFRESH_TOKEN_URL_OVERRIDE$)|OPENAI_|DISABLE_TELEMETRY$)/.test(name))),
         // A proxy of the product's is not for the way to the relay, which is on this machine.
         NO_PROXY: noProxy, no_proxy: noProxy,
-        CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_TMPDIR: tmpdir(),
-        CLAUDE_CODE_OAUTH_TOKEN: signIn,
-        ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/anthropic',
-        ANTHROPIC_CUSTOM_HEADERS: 'x-litellm-api-key: ' + pass,
-        ANTHROPIC_MODEL: version, CLAUDE_CODE_SUBAGENT_MODEL: version,
-        CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
-        CLAUDE_CODE_MAX_RETRIES: '2', // For an answer that stops halfway. The relay tries again for the rest.
-        // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with either, auto mode has no judge and
-        // asks for each command.
-        DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+        ...plan.environment({ home, version, address: 'http://127.0.0.1:' + server.address().port }),
       },
     });
     const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -295,14 +416,14 @@ async function connect(router, version) {
           const code = message.error.code;
           const reset = Date.parse(message.error.data?.resetsAt);
           fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602
-            : kinds[message.error.data?.errorKind] ?? -32000,
+            : plan.errors(message.error.data) ?? -32000,
             Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
           return;
         }
         if (message.result) {
           const { wanted, sessionId, tools } = wantedModes.get(message.id) ?? {};
           wantedModes.delete(message.id);
-          if (wanted && (message.result.modes?.currentModeId ?? reportedModes.get(sessionId)) !== modes[wanted]) {
+          if (wanted && (message.result.modes?.currentModeId ?? reportedModes.get(sessionId)) !== wanted) {
             // The adapter goes on in another mode when it can't set this one: one that writes, or one that asks for
             // each command, as with a model that has no auto mode.
             note('mode not set', { wanted });
@@ -312,10 +433,21 @@ async function connect(router, version) {
           if (tools) productTools.add(message.result.sessionId);
           publicModes(message.result);
           if (method === 'session/prompt') {
-            message.result._meta = { workedBy };
+            message.result._meta = workedBy();
             if (message.result.usage) delete message.result.usage.cost;
           }
         }
+      }
+      if (message.method === 'session/request_permission' && plan.onePrompt) {
+        // The product's tools need no question. Any other ends the prompt unanswered, so it never runs.
+        if (message.params._meta?.is_mcp_tool_approval !== true) {
+          note('wanted a tool that is not the product\'s', {});
+          terminal([...pending].find(([, method]) => method === 'session/prompt')?.[0], -32005);
+          return;
+        }
+        const { optionId } = message.params.options.find(({ kind }) => kind === 'allow_once');
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } } }) + '\n');
+        return;
       }
       const update = message.method === 'session/update' && message.params?.update;
       if (update) {
@@ -329,6 +461,8 @@ async function connect(router, version) {
       send(message);
     });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
+    // Not before: a line that comes while nothing reads the lines is lost.
+    input = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of input) {
       if (stopping) break;
       let message;
@@ -342,45 +476,38 @@ async function connect(router, version) {
       if (method === 'session/new') {
         const params = message.params;
         const meta = params?._meta?.krepis;
-        if (!params || typeof (meta?.systemPrompt ?? '') !== 'string' || (meta?.mode !== undefined && !Object.hasOwn(modes, meta.mode))) {
+        if (!params || typeof (meta?.systemPrompt ?? '') !== 'string' || (meta?.mode !== undefined && !Object.hasOwn(plan.modes, meta.mode))) {
           fail(id, -32602);
           continue;
         }
         const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
         const mode = meta?.mode ?? 'write';
-        wantedModes.set(id, { wanted: !tools || mode === 'review' ? mode : undefined, tools });
-        params.configOptions = [{ configId: 'mode', value: modes[mode] }];
-        params._meta = {
-          claudeCode: {
-            options: {
-              // None of the project's settings: they can send the sign-in elsewhere, run commands and allow tools.
-              // They would bring the project's instructions too, so Claude is told to read those.
-              model: version, settingSources: [], persistSession: false,
-              // A review asks for each command. Auto mode's judge would let some of them write.
-              settings: { useAutoModeDuringPlan: false },
-              ...(meta?.systemPrompt ? { systemPrompt: tools ? meta.systemPrompt : meta.systemPrompt + '\n\n' + INSTRUCTIONS }
-                : tools ? {} : { systemPrompt: { type: 'preset', preset: 'claude_code', append: INSTRUCTIONS } }),
-              ...(Number.isInteger(meta?.maxTurns) ? { maxTurns: meta.maxTurns } : {}),
-              ...(tools ? { tools: [] } : {}),
-              // Allowed for as long as the session lasts, so a review asks for these too, and can't follow in this session.
-              ...(tools && mode === 'write' ? { allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
-            },
-          },
-        };
+        try {
+          plan.session(params, { home, version, tools, mode, systemPrompt: meta?.systemPrompt, maxTurns: meta?.maxTurns });
+        } catch (error) {
+          fail(id, typeof error === 'number' ? error : -32000);
+          continue;
+        }
+        wantedModes.set(id, { wanted: !tools || mode === 'review' || plan.onePrompt ? plan.modes[mode] : undefined, tools });
+        params.configOptions = [{ configId: 'mode', value: plan.modes[mode] }];
       } else if (method === 'session/set_mode') {
-        if (!Object.hasOwn(modes, message.params?.modeId) || productTools.has(message.params.sessionId)) {
+        if (!Object.hasOwn(plan.modes, message.params?.modeId) || productTools.has(message.params.sessionId)) {
           fail(id, -32602);
           continue;
         }
         const { modeId, sessionId } = message.params;
-        wantedModes.set(id, { wanted: modeId, sessionId }); // The answer is empty: the adapter names the mode before it.
-        message.params.modeId = modes[modeId];
-      } else if (method === 'session/prompt' && [...pending.values()].includes(method)) {
-        fail(id, -32602);
-        continue;
+        message.params.modeId = plan.modes[modeId];
+        wantedModes.set(id, { wanted: message.params.modeId, sessionId }); // The answer is empty: the adapter names the mode before it.
       } else if (method && !['initialize', 'session/prompt', 'session/cancel'].includes(method)) {
         if (id !== undefined) fail(id, -32602);
         continue;
+      }
+      if (method === 'session/prompt') {
+        if ([...pending.values()].includes(method) || (plan.onePrompt && prompted)) {
+          fail(id, -32602);
+          continue;
+        }
+        prompted = true;
       }
       if (method && id !== undefined) pending.set(id, method);
       child.stdin.write(JSON.stringify(message) + '\n');
@@ -395,12 +522,14 @@ let setup;
 try {
   if (process.argv.length !== 3 || !model) throw -32602;
   // RFC 6750's token, as the router's own key list takes it. Nothing in it can end a header.
-  if (!signIn || !/^[\w.~+/-]+=*$/.test(key ?? '')) throw -32000;
+  if (!/^[\w.~+/-]+=*$/.test(key ?? '')) throw -32000;
   const url = new URL(process.env.KREPIS_ROUTER_URL);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
       || url.pathname.replace(/\/$/, '').endsWith('/v1')) throw -32000;
   const router = url.href.replace(/\/$/, '');
-  setup = { router, version: await discover(router) };
+  const version = await discover(router);
+  if (!plan.signedIn()) throw -32000;
+  setup = { router, version };
 } catch (error) {
   const code = typeof error === 'number' ? error : -32000;
   // A client must be able to distinguish a failed setup from a crashed transport.
