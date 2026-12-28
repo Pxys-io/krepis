@@ -218,16 +218,16 @@ def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router
     ("name_not_offered", {"custom_llm_provider": "chatgpt"}, {}, None)],
     ids=["with a key of ours", "another provider", "refused by another provider", "claimed twice", "claimed for ChatGPT",
          "only named", "only named for ChatGPT"])
-def test_a_call_without_a_plan_drops_out_of_the_spend(router, run, kind, change, metadata, provider):
+def test_a_call_without_a_plan_is_filed_under_one(router, run, kind, change, metadata, provider):
     serve(router, "a", row={**CAPTURED[kind], **change}, **metadata)
     assert run()[0] == 0
     assert ours(router, "provider") == [(provider,)]
 
 
-def test_extra_usage_past_the_claude_plan_is_still_seen_as_spend(router, run):
+def test_the_price_of_extra_usage_past_the_claude_plan_is_lost(router, run):
     serve(router, "a", row={**CAPTURED["claude_plan_served"], "spend": 0.25})
     assert run()[0] == 0
-    assert ours(router, "provider, spend_usd") == [("anthropic", 0.25)]
+    assert ours(router, "provider, spend_usd") == [("claude-plan", 0.25)]
 
 
 def test_a_time_price_or_count_is_changed_on_the_way(router, run):

@@ -718,6 +718,14 @@ def test_a_plan_session_is_not_counted_again_for_each_call_it_makes_through_the_
     assert (calls(rows), total(rows)["calls_unpriced"], error) == (1, 0, None)
 
 
+def test_extra_usage_billed_past_a_plan_is_missing_from_the_spend(connection, settings):
+    history(connection)
+    router(connection, "in the plan", provider="claude-plan", spend=0)
+    router(connection, "past the plan", provider="claude-plan", spend=0.5)
+    rows, error = run(connection, settings)
+    assert (calls(rows), total(rows)["spend_usd"], error) == (1, 0.5, None)
+
+
 def test_incomplete_trace_usage_is_unknown_not_zero(connection, settings):
     history(connection)
     trace(connection, "a", usage={"usage_unknown": True}, cost=None)

@@ -26,7 +26,8 @@ calls, graded or not, a finding when callers got errors or mostly a fallback's
 answer, and unmeasured when a call does not say which it got; a smaller one is
 listed in ``low_traffic``, neither owed nor healthy. A call with a plan's sign-in,
 such as Codex and Claude Code make, asks for no model of ours and has no bill: it is only counted, in
-``chatgpt_calls`` or ``claude_plan_calls``. One that used tokens but has no model is a finding. A model
+``chatgpt_calls`` or ``claude_plan_calls``. One that used tokens but has no model is a finding, and so is one
+that was billed all the same, as extra usage past the plan. A model
 is a finding when calls were priced $0 against a non-zero card. A day with at least
 :data:`TRAFFIC_MIN_CALLS` calls that recorded a scan time owes ``scans:<day>``,
 a finding when more than one in 100 scans failed, and its ``scans`` record keeps
@@ -122,7 +123,7 @@ MAX_DAYS = 7
 #: LiteLLM's own ``model`` for a request it refused because it named none or one it does not offer.
 NOT_OFFERED = "unknown-model"
 #: The provider of a call that the router passed on with the caller's own sign-in, as router_calls names it.
-CHATGPT, CLAUDE_PLAN = "chatgpt", "claude-plan"
+CHATGPT, CLAUDE_PLAN = PLANS = "chatgpt", "claude-plan"
 #: LiteLLM's name for the model of a request that named none. Codex asks for its list of models that way, at no tokens.
 NO_MODEL = "unknown"
 
@@ -248,7 +249,7 @@ def known_names(r: Record, routes: Mapping[str, Route], models: ServedModels) ->
         group, served = served, ""
     r["model_group_requested"] = group if not group or group in routes else NOT_OFFERED
     r["model_served"] = served if not served or models.match(served) else NOT_OFFERED
-    r["provider"] = r["provider"] if r["provider"] in models.providers | {CHATGPT, CLAUDE_PLAN} else None
+    r["provider"] = r["provider"] if r["provider"] in models.providers | {*PLANS} else None
     r["call_type"] = r["cache_hit"] = None
 
 
@@ -272,6 +273,7 @@ class Day:
         self.probe_consumer = probe_consumer
         self.read = self.graded = self.rejected = self.nameless = self.probe_calls = 0
         self.plans: Counter[str] = Counter()
+        self.extra_usage: list[float] = []
         self.reasons: Counter[str] = Counter()
         #: Calls that could be graded, but asked for a name the config does not have; by that name.
         self.unrouted: Counter[str] = Counter()
@@ -288,8 +290,10 @@ class Day:
             self.scan_times.append(seconds)
             if r.get("scan_failed") is True:
                 self.scan_failed += 1
-        if r["provider"] in {CHATGPT, CLAUDE_PLAN}:
+        if r["provider"] in PLANS:
             self.plans[str(r["provider"])] += 1
+            if isinstance(spend := r["spend_usd"], (int, float)) and spend > 0:
+                self.extra_usage.append(spend)
             self.nameless += r["status"] == "success" and r["model_served"] in {NO_MODEL, "", None} and bool(r["tokens_total"])
             return
         self.read += 1
@@ -369,6 +373,10 @@ def grade_day(account: Account, d: Day) -> Record:
         account.owe(f"no_model:{day}")
         account.find(f"no_model:{day}", f"{d.nameless} calls of a plan used tokens, and the router kept no model for them",
                      condition="no_model")
+    if d.extra_usage:
+        account.owe(f"extra_usage:{day}")
+        account.find(f"extra_usage:{day}", f"{len(d.extra_usage)} calls of a plan were billed as extra usage: ${sum(d.extra_usage):.2f}",
+                     condition="extra_usage")
     low = {g: dict(seen) for g, seen in sorted(groups.items()) if seen["calls"] < TRAFFIC_MIN_CALLS}
     for group, seen in sorted(groups.items()):
         if group in low:
@@ -392,7 +400,7 @@ def grade_day(account: Account, d: Day) -> Record:
                      condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
             "calls_of_removed_names": d.removed, "rejected_requests": d.rejected, "chatgpt_calls": d.plans[CHATGPT],
-            "claude_plan_calls": d.plans[CLAUDE_PLAN],
+            "claude_plan_calls": d.plans[CLAUDE_PLAN], "plan_calls_billed": len(d.extra_usage),
             "probe_calls": d.probe_calls, "scans": scans,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
@@ -434,7 +442,7 @@ class Grades:
     def add(self, r: Mapping[str, object]) -> None:
         day = datetime.fromisoformat(str(r["started_at"])).date()
         name = str(r["model_group_requested"])
-        if r["status"] == "success" and name not in self.routes:
+        if r["status"] == "success" and name not in self.routes and r["provider"] not in PLANS:
             self.last_served[name] = max(day, self.last_served.get(name, day))
         if day in self.days:
             self.days[day].add(r, self.routes, self.models)

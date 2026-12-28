@@ -1428,6 +1428,14 @@ def test_a_claude_plan_that_is_used_up_does_not_read_as_refused_or_unpriced_call
     assert (code, found, day["claude_plan_calls"], day["calls_read"], day["rejected_requests"]) == (0, {}, 20, 1, 0)
 
 
+def test_extra_usage_billed_past_a_plan_goes_unseen_or_leaves_the_day_unmeasured(tmp_path):
+    billed = _spend("claude_plan_served", spend_usd=0.25)
+    payload, code, found, _ = _export(tmp_path, [_spend(), billed, billed, _spend("claude_plan_served")])
+    day = payload["days"][0]
+    assert (code, found) == (EXIT_FINDING, {"extra_usage:2026-12-20": "2 calls of a plan were billed as extra usage: $0.50"})
+    assert (day["claude_plan_calls"], day["plan_calls_billed"], day["calls_read"], day["calls_graded"]) == (3, 2, 1, 1)
+
+
 def test_a_chatgpt_call_that_used_tokens_and_has_no_model_is_a_finding(tmp_path):
     lost = {**_spend("chatgpt_served"), "model": se.NO_MODEL, "total_tokens": 9}
     _, code, found, _ = _export(tmp_path, [_spend(), lost, _spend("chatgpt_models")])

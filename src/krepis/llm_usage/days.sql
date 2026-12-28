@@ -19,7 +19,7 @@ WITH closed AS (
 ), seen AS (
     SELECT source, width_bucket(at, (SELECT array_agg(day_start ORDER BY day) FROM closed)) AS nth, count(*) AS seen
     FROM (SELECT 'router' AS source, started_at AS at FROM {router_calls_table}
-          WHERE coalesce(provider, '') NOT IN ('chatgpt', 'claude-plan')
+          WHERE coalesce(provider, '') NOT IN ('chatgpt', 'claude-plan') OR spend_usd > 0
           UNION ALL SELECT 'trace', started_at FROM {trace_table}) starts
     GROUP BY 1, 2
 ), grown AS MATERIALIZED (
@@ -43,12 +43,12 @@ WHERE due OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.
 -- one that did not fail was answered at least once. Both sources store 0 for a figure they lack, so tokens count as
 -- reported only when some are not zero, and a zero price only on a cache hit or beside reported tokens in a trace. A call
 -- with a plan's sign-in, such as Codex and Claude Code make, is left out of the router's: it has no price, and the
--- program that ran the session traces the session.
+-- program that ran the session traces the session. One that was billed past the plan has a price and counts.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 WITH router AS MATERIALIZED (
     SELECT * FROM {router_calls_table}
     WHERE started_at >= (SELECT min(read_from) FROM usage_days) AND started_at < (SELECT max(read_to) FROM usage_days)
-      AND coalesce(provider, '') NOT IN ('chatgpt', 'claude-plan')
+      AND (coalesce(provider, '') NOT IN ('chatgpt', 'claude-plan') OR spend_usd > 0)
 ), calls AS (
     SELECT 'router' AS source, started_at, true AS counted, false AS unrecorded, coalesce(callsite, app) AS callsite,
            app AS key_name, model,

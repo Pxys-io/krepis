@@ -6,9 +6,9 @@ SELECT json_agg(call)::text FROM (
            call_type,
            -- A call that LiteLLM passed on with a Claude plan's sign-in: it notes that, and names the provider as if the call were
            -- billed to our key. A refusal keeps only the address asked, no provider and no note. LiteLLM prices such a call only
-           -- when Anthropic says that it bills extra usage past the plan: that is spend, so it stays among the billed calls.
+           -- when Anthropic says that it bills extra usage past the plan.
            -- The caller of a refused call can write its provider too: the two plans' names count only where LiteLLM gave them.
-           CASE WHEN passed_on AND spend = 0
+           CASE WHEN passed_on
                      AND (plan_noted = 'true' OR status = 'failure' AND nullif(custom_llm_provider, '') IS NULL
                                                  AND api_base LIKE '%%/v1/messages%%') THEN 'claude-plan'
                 WHEN custom_llm_provider = 'claude-plan' OR custom_llm_provider = 'chatgpt' AND NOT passed_on THEN NULL
