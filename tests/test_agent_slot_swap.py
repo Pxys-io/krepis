@@ -213,6 +213,23 @@ def test_unchanged_release_whose_unit_stopped_is_reported_repaired(tmp_path: Pat
     assert pointer(tmp_path)["current"] == OLD and not runtime.prepared
 
 
+def test_a_repair_of_the_unchanged_release_never_restarts_a_lead_dispatched_after_its_check(tmp_path: Path) -> None:
+    """A lead claimed between the repair's leads check and its restart was killed by the restart: the repair ran
+    without the lock that keeps the dispatcher out of a cutover."""
+    seed(tmp_path)
+    claimed: list[bool] = []
+
+    class Repairing(Runtime):
+        def ensure_running(self, pin: object) -> str | None:
+            with swap.leads_lock(tmp_path, shared=True) as got:  # what the dispatcher tries before it claims a run
+                claimed.append(got)
+            return swap.LIVE_ACCOUNT_REBOUND
+
+    record = gate(image_digest=OLD_DIGEST, image=f"{REF}@{OLD_DIGEST}", inputs_sha256=OLD.removeprefix("rel:"))
+    assert run(tmp_path, Repairing(), record, pinned=OLD_DIGEST)["outcome"] == "repaired"
+    assert claimed == [False]
+
+
 def test_unchanged_release_that_cannot_run_is_reported_down(tmp_path: Path) -> None:
     seed(tmp_path)
     runtime = Runtime()

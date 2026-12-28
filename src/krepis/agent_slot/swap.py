@@ -264,9 +264,11 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     key = f"rel:{gate['inputs_sha256']}"
     if key == state.get("current"):
         # A matching pointer proves only what was promoted; since then a reboot can stop the unit
-        # and an image prune can delete its image.
+        # and an image prune can delete its image. A repair can restart the live container, so it holds the lock a
+        # dispatcher needs to claim a lead run, as a cutover does: no lead starts between its check and the restart.
         try:
-            repaired = runtime.ensure_running(deployed.pin)
+            with leads_lock(root, shared=False):
+                repaired = runtime.ensure_running(deployed.pin)
         except Refused as error:
             return {"outcome": "down", "reason": str(error), "release": key}
         if repaired:
