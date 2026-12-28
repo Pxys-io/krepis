@@ -232,7 +232,9 @@ def _plan_models(registry: Path) -> list[dict[str, object]]:
              "litellm_params": {"model": f"anthropic/claude-plan/{keyword.versions[0].model}",
                                 "api_base": "http://127.0.0.1:1",  # where nothing listens
                                 "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}}
-            for name, keyword in keywords.items() if live.get(name, {}).get("provider") == "anthropic"]
+            for name, keyword in keywords.items()
+            # A model that a reseller serves has the reseller's name for it, which Claude Code can't ask Anthropic for.
+            if live.get(name, {}).get("provider") == "anthropic" and "/" not in keyword.versions[0].model]
 
 
 def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:

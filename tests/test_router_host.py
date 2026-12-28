@@ -457,17 +457,19 @@ def test_a_plan_model_never_takes_the_name_of_another_model(tmp_path: Path) -> N
         host.proxy_config(*loaded(config))
 
 
-def test_a_switched_off_model_is_not_offered_on_the_plan(tmp_path: Path) -> None:
+def test_only_a_live_model_that_anthropic_itself_serves_is_offered_on_the_plan(tmp_path: Path) -> None:
+    rows = (("claude-on", "v", "active"), ("claude-off", "v", "unavailable"), ("claude-resold", "anthropic/v", "active"))
+
     def named(doc: Any, _: Path) -> None:
-        version = {"model": "v", "offered_as": "a/v", "since": date(2026, 1, 1)}
-        doc["models"] += [{"id": name, "model": "v", "provider": "anthropic", "route": "egress_proxy", "status": status}
-                          for name, status in (("claude-on", "active"), ("claude-off", "unavailable"))]
-        doc["keywords"] = {name: {"offers": "a/v", "versions": [version]} for name in ("claude-on", "claude-off")}
+        doc["models"] += [{"id": name, "model": model, "provider": "anthropic", "route": "egress_proxy", "status": status}
+                          for name, model, status in rows]
+        doc["keywords"] = {name: {"offers": "a/v", "versions": [{"model": model, "offered_as": "a/v", "since": date(2026, 1, 1)}]}
+                           for name, model, _status in rows}
 
     config = release(tmp_path, _set("router", claude_plan_callers=["builder"]))
     _registry(named)(config.parent)
     names = {row["model_name"] for row in yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]}
-    assert "claude-on-plan" in names and not names & {"claude-off", "claude-off-plan"}
+    assert {name for name in names if name.startswith("claude-")} == {"claude-on", "claude-on-plan", "claude-resold"}
 
 
 PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-fake"),
