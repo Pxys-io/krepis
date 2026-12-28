@@ -75,6 +75,11 @@ def hook_command(python: str, module: str, *args: str) -> str:
 #: The image hook's worst case (verify, then pull, by their own timeouts) plus the container's start.
 # cosign version, two cosign checks, the pull, two presence checks, then the container start.
 START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
+#: How long the agent has after SIGTERM to end its running requests with a notice before podman kills it, and
+#: systemd's own stop bound above that plus the secret cleanup. 12-27: systemd's 5 s fell under podman's default 10 s,
+#: so every promotion recorded the old unit as failed ("State 'stop-sigterm' timed out") and could page.
+STOP_TIMEOUT_S = 30
+UNIT_STOP_TIMEOUT_S = STOP_TIMEOUT_S + 15
 
 
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
@@ -126,6 +131,7 @@ DropCapability=all
 # The container's output is the unit's own (systemd's journal), whatever the host's default log driver: a file driver
 # would keep it from the journal and from any shipper that reads it. Passthrough needs no podman build tag.
 LogDriver=passthrough
+StopTimeout={STOP_TIMEOUT_S}
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
@@ -134,7 +140,7 @@ Volume={role}:{slot.ROLE_DIR}:ro
 {stage}Restart=always
 RestartSec=30
 TimeoutStartSec={START_TIMEOUT_S}
-TimeoutStopSec=5
+TimeoutStopSec={UNIT_STOP_TIMEOUT_S}
 MemoryMax={memory_max}
 TasksMax={tasks_max}
 UMask=0077
@@ -370,7 +376,8 @@ class BoxRuntime:
 
     def _stop(self) -> None:
         # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
-        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=30)
+        # Above the unit's own stop bound, so a slow but normal stop is never cut off here.
+        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=UNIT_STOP_TIMEOUT_S + 15)
         if proc.returncode not in (0, 5):
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 

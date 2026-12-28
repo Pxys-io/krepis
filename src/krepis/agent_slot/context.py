@@ -121,7 +121,7 @@ def show(repo: Path, commit: str, path: str) -> bytes:
 #: The live unit's template (`live.quadlet`). It is part of every release id, so a krepis release that
 #: changes the unit's text is benched and promoted again on its own, with no input changed. Bump it
 #: with any change to that text: `test_live_unit_text_is_pinned_to_its_template_identity` fails until then.
-LIVE_UNIT_TEMPLATE = "log-passthrough-1"
+LIVE_UNIT_TEMPLATE = "stop-grace-1"
 
 
 def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) -> str:
