@@ -487,10 +487,9 @@ def _allowed_repos(bot: LeadBot | None, tracks: list[dict[str, object]], loaded:
         else:
             allowed.add(f"{owner}/{name}" if owner else name)
 
-    names: list[str] = [name for name in (extra or []) if isinstance(name, str) and name.strip()]
+    names = [name for name in (extra or []) if name.strip()]
     if bot is not None:
-        names.extend(name for name in (*bot.repos, *bot.repositories)
-                     if isinstance(name, str) and name.strip())
+        names.extend(name for name in (*bot.repos, *bot.repositories) if name.strip())
     explicit = False
     for name in names:
         explicit = True
@@ -819,16 +818,16 @@ def apply_writes(folder: Path, agent: str, config_source: Path | None = None, bo
                         if ask is None:
                             raise Refused("lead_bot_not_configured")
                         try:
-                            answer = ask(request)
+                            raw_answer = cast(object, ask(request))
                         except Exception:  # noqa: BLE001 - STS, Lambda and transport errors are one failure
                             outcome_name = "failed"
                             reason = f"bot_{name_action}_unanswered"
                         else:
-                            if not isinstance(answer, dict):
+                            if not isinstance(raw_answer, dict):
                                 outcome_name = "failed"
                                 reason = f"bot_{name_action}_refused"
                             else:
-                                answer = cast(dict[str, object], answer)
+                                answer = cast(dict[str, object], raw_answer)
                                 answer_run = _answer_run_id(answer)
                                 if answer_run:
                                     run_id = answer_run
@@ -856,12 +855,12 @@ def apply_writes(folder: Path, agent: str, config_source: Path | None = None, bo
                 if outcome_name == "done" and url is not None:
                     outcome["url"] = url
                 if outcome_name == "failed":
-                    outcome["reason"] = reason or "write_refused"
+                    reason = reason or "write_refused"
+                    outcome["reason"] = reason
                 with contextlib.suppress(OSError):
                     _write_outcome(fd, proposal, outcome)
                 _discard(fd, claimed)
-                record = _log_write(agent, proposal, repo_log, outcome_name, run_id,
-                                    outcome.get("reason") if outcome_name == "failed" else None)
+                record = _log_write(agent, proposal, repo_log, outcome_name, run_id, reason)
                 records.append(record)
         finally:
             os.close(fd)
