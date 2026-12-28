@@ -62,7 +62,7 @@ from typing import Annotated, Literal, NamedTuple, Optional, Protocol, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from krepis.agent_slot.live import atomic_text
-from krepis.model_registry import Registry, entry_transport, litellm_model
+from krepis.model_registry import Registry, RegistryMapping, entry_transport, litellm_model
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
 
@@ -236,12 +236,11 @@ class ServedModels:
                 price = row.get("cost_per_1m_input"), row.get("cost_per_1m_output")
                 prices.setdefault(model, set()).add(
                     None if None in price else cast("tuple[float, float]", price))
-                caps = row.get("capabilities")
-                caps = caps if isinstance(caps, Mapping) else {}
+                caps: RegistryMapping = row.get("capabilities") or {}
                 minimum = caps.get("cache_min_tokens")
                 minimum = minimum if isinstance(minimum, int) and not isinstance(minimum, bool) and minimum > 0 else 0
                 caching.setdefault(model, []).append((caps.get("prompt_caching") is True, minimum))
-        self._cards = {}
+        self._cards: dict[str, Card] = {}
         for model, price in prices.items():
             cap_rows = caching.get(model, [])
             prompt_caching = bool(cap_rows) and all(flag for flag, _ in cap_rows)
