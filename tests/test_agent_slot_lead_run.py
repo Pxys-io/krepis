@@ -46,16 +46,25 @@ def isolated_probe(monkeypatch):
 
 
 def plan(*actions):
+    """A plan as Agens writes it: each action named by `kind` or `action`, its repository optional."""
     return list(actions) or [
-        {"action": "comment", "repo": "tools", "issue": 12, "body": "Done."},
-        {"action": "label", "repo": "tools", "issue": 12, "label": "done"},
-        {"action": "close", "repo": "tools", "issue": 12},
+        {"kind": "comment", "number": 12, "body": "Done."},
+        {"kind": "edit_issue", "number": 12, "labels_add": ["done"]},
+        {"action": "blocked_by", "repo": "example/tools", "number": 12, "by": 3},
+    ]
+
+
+def sent():
+    """The bot requests the default plan becomes."""
+    return [
+        {"action": "issue-comment", "repo": "tools", "number": 12, "body": "Done."},
+        {"action": "issue-edit", "repo": "tools", "number": 12, "labels_add": ["done"]},
+        {"action": "issue-blocked-by", "repo": "tools", "number": 12, "by": 3},
     ]
 
 
 def result(**fields):
-    return {"fire": FIRE, "track": "example/tools#7", "item": 12, "plan": plan(),
-            "stopped": "One item done.", **fields}
+    return {"fire": FIRE, "track": "example/tools#7", "actions": plan(), "stopped": "Planned #12.", **fields}
 
 
 def setup_run(folder, written=None, aws=None):
@@ -116,15 +125,15 @@ def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder
     assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
         "fire": FIRE, "outcome": "planned", "item": 12, "track": "example/tools#7",
-        "actions": [{**action, "outcome": "planned"} for action in plan()]}
+        "actions": [{**action, "outcome": "planned"} for action in sent()]}
 
 
 def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_line(folder, config):
     comment = {**plan()[0], "body": "é" * 60000}
-    written = json.dumps(result(plan=[comment]), ensure_ascii=False)
+    written = json.dumps(result(actions=[comment]), ensure_ascii=False)
     assert len(json.dumps(finish(folder, config, setup_run(folder, written)[1], []))) < 1000
     path = folder / f"outcome-{FIRE}.json"
-    assert json.loads(path.read_text())["actions"] == [{**comment, "outcome": "planned"}]
+    assert json.loads(path.read_text())["actions"] == [{**sent()[0], "body": "é" * 60000, "outcome": "planned"}]
     ended = path.stat().st_mtime
     [row] = lead_run.ledger(folder, AGENT, ended)
     assert (row["step"], row["item"]) == ("review", "example/tools#12")
@@ -135,26 +144,27 @@ def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, conf
     calls, command = setup_run(folder)
     asked = []
     outcome = finish(folder, config, command, asked, apply="apply")
-    assert [request["action"] for request in asked] == ["comment", "label", "close"]
-    assert [request["repo"] for request in asked] == ["tools", "tools", "tools"]
-    assert [request["issue"] for request in asked] == [12, 12, 12]
+    assert asked == sent()
     assert (outcome["planned"], outcome["applied"], outcome["refused"]) == (3, 3, 0)
     assert outcome["run_id"] == FIRE
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
         "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7",
-        "actions": [{**action, "outcome": "applied"} for action in plan()]}
+        "actions": [{**action, "outcome": "applied"} for action in sent()]}
 
 
 @pytest.mark.parametrize(("written", "code"), [
-    (result(plan=plan({"action": "comment", "repo": "other/tools", "issue": 12, "body": "No."})),
+    (result(actions=plan({"kind": "comment", "repo": "other/tools", "number": 12, "body": "No."})),
      "lead_repo_refused"),
-    (result(plan=plan({"action": "merge", "repo": "tools", "issue": 12})), "lead_result_refused"),
-    (result(plan=[{"action": "close", "repo": "tools", "issue": i} for i in range(lead_run.MAX_ACTIONS + 1)]),
+    (result(repo="other/tools"), "lead_repo_refused"),
+    (result(actions=plan({"kind": "merge", "number": 12})), "lead_result_refused"),
+    (result(actions=plan({"action": "comment", "repo": "tools", "issue": 12, "body": "an old name"},
+                         {"kind": "close", "number": 12})), "lead_result_refused"),
+    (result(actions=[{"kind": "comment", "number": i, "body": "x"} for i in range(1, lead_run.MAX_ACTIONS + 2)]),
      "lead_result_refused"),
-    (result(plan={"action": "close", "repo": "tools", "issue": 12}), "lead_result_refused"),
+    (result(actions={"kind": "comment", "number": 12, "body": "x"}), "lead_result_refused"),
     (result(track="example/library#9"), "lead_result_refused"),
     (result(fire="fedcba9876543210"), "lead_result_refused"),
-    (result(item="12"), "lead_result_refused"),
+    (result(stopped=None), "lead_result_refused"),
     ("[1, 2]", "lead_result_refused"),
     ("not json", "lead_result_refused"),
 ])
@@ -271,9 +281,9 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, co
     def broken(request):
         asked.append(request)
         raise TimeoutError("read timed out")
-    with pytest.raises(lead_run.Refused, match="bot_comment_unanswered"):
+    with pytest.raises(lead_run.Refused, match="bot_issue_comment_unanswered"):
         finish(folder, config, setup_run(folder)[1], [], ask=broken, apply="apply")
-    assert [request["action"] for request in asked] == ["comment"]
+    assert [request["action"] for request in asked] == ["issue-comment"]
 
 
 def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config):
@@ -286,17 +296,17 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
         return {"outcome": "ok"}
 
     command = setup_run(folder)[1]
-    with pytest.raises(lead_run.Refused, match="bot_label_unanswered") as failed:
+    with pytest.raises(lead_run.Refused, match="bot_issue_edit_unanswered") as failed:
         finish(folder, config, command, asked, ask=broken, apply="apply")
-    assert asked == plan()[:2]
+    assert asked == sent()[:2]
     detail = failed.value.detail
     assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
         FIRE, FIRE, 3, 1, 0)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
-    assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_label_unanswered")
-    assert outcome["actions"] == [{**plan()[0], "outcome": "applied"},
-                                  {**plan()[1], "outcome": "unanswered"},
-                                  {**plan()[2], "outcome": "planned"}]
+    assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_issue_edit_unanswered")
+    assert outcome["actions"] == [{**sent()[0], "outcome": "applied"},
+                                  {**sent()[1], "outcome": "unanswered"},
+                                  {**sent()[2], "outcome": "planned"}]
 
 
 @pytest.mark.parametrize("denied", [1, 3])
@@ -309,18 +319,18 @@ def test_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, denie
             return {"outcome": "refused", "reason": "denied"}
         return {"outcome": "ok"}
 
-    with pytest.raises(lead_run.Refused, match="bot_comment_refused") as failed:
+    with pytest.raises(lead_run.Refused, match="bot_issue_comment_refused") as failed:
         finish(folder, config, setup_run(folder)[1], asked, ask=answer, apply="apply")
-    assert asked == plan()
+    assert asked == sent()
     detail = failed.value.detail
     assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 3 - denied, denied)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == "failed"
     assert outcome["actions"][:denied] == [
-        {**action, "outcome": "refused", "reason": "denied"} for action in plan()[:denied]]
-    assert outcome["actions"][denied:] == [{**action, "outcome": "applied"} for action in plan()[denied:]]
+        {**action, "outcome": "refused", "reason": "denied"} for action in sent()[:denied]]
+    assert outcome["actions"][denied:] == [{**action, "outcome": "applied"} for action in sent()[denied:]]
     [row] = lead_run.ledger(folder, AGENT, time.time())
-    assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_comment_refused", "example/tools#12")
+    assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
 
 
 def test_a_run_unit_outlasts_its_setup_run_and_every_bot_call():

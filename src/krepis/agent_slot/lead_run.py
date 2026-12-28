@@ -58,11 +58,14 @@ AWS_PROBE = (
 )
 
 Ask = Callable[[dict[str, object]], dict[str, object]]
-#: The issue actions the bot accepts in a lead's plan.
-ACTIONS = frozenset({
-    "comment", "add_comment", "issue_comment", "label", "add_label", "add_labels", "set_labels", "issue_labels",
-    "unlabel", "remove_label", "remove_labels", "close", "issue_close", "reopen", "issue_reopen",
-})
+#: Each action of a lead's plan, as Agens writes it (`kind` or `action`: agens src/lead-run.ts), and the agent-pr
+#: bot's command that applies it (nousergon_lib.agent_pr_lambda Issue*). Agens owns the plan's shape; this maps it.
+ACTIONS = {"create_issue": "issue-create", "edit_issue": "issue-edit", "comment": "issue-comment",
+           "blocked_by": "issue-blocked-by"}
+#: The fields each bot command takes besides `action` and `repo`.
+FIELDS = {"issue-create": ("title", "body", "labels"), "issue-edit": ("number", "body", "labels_add", "labels_remove"),
+          "issue-comment": ("number", "body"), "issue-blocked-by": ("number", "by")}
+_ITEM = re.compile(r"#(\d+)\b")
 
 
 class Refused(Exception):
@@ -278,15 +281,15 @@ def isolated(command: Runner, *, podman: str, container: str, config: str) -> di
 
 
 def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks: list[dict[str, object]],
-            owner: str) -> tuple[str, int, list[dict[str, object]]]:
-    """The repository name, item and normalized issue actions a result may record or send, checked against the
-    agent's listed API tracks."""
+            owner: str) -> tuple[str, int | None, list[dict[str, object]]]:
+    """The repository name, item and bot requests a result may record or send, checked against the agent's listed API
+    tracks. The item is the one the stop line names (`#N`), else the last action's issue, as Agens reads it."""
     track = result.get("track")
-    item = result.get("item")
-    raw_plan = result.get("plan")
+    raw_plan = result.get("actions")
     plan = cast(list[object], raw_plan) if isinstance(raw_plan, list) else None
-    if result.get("fire") != fire or track != claimed_track or type(item) is not int or item < 1 \
-            or plan is None or len(plan) > MAX_ACTIONS:
+    stopped = result.get("stopped")
+    if result.get("fire") != fire or track != claimed_track or plan is None or len(plan) > MAX_ACTIONS \
+            or not isinstance(stopped, str):
         raise Refused("lead_result_refused")
     listed = next((t for t in tracks if t.get("runner") == "api" and f"{t.get('repo')}#{t.get('number')}" == track),
                   None)
@@ -296,21 +299,25 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
     repo_owner, _, repo = full.partition("/")
     if repo_owner != owner or not repo:
         raise Refused("lead_repo_refused")
-    actions: list[dict[str, object]] = []
+    if result.get("repo") not in (None, full, repo):
+        raise Refused("lead_repo_refused")
+    requests: list[dict[str, object]] = []
     for raw in plan:
         if not isinstance(raw, dict):
             raise Refused("lead_result_refused")
         action = cast(dict[str, object], raw)
-        name = action.get("action")
-        if not isinstance(name, str) or name not in ACTIONS:
+        name = action.get("kind", action.get("action"))
+        command = ACTIONS.get(name) if isinstance(name, str) else None
+        if command is None:
             raise Refused("lead_result_refused")
-        named = action.get("repo")
-        if not isinstance(named, str):
-            raise Refused("lead_result_refused")
-        if named not in (full, repo):
+        if action.get("repo") not in (None, full, repo):
             raise Refused("lead_repo_refused")
-        actions.append({**action, "repo": repo})
-    return repo, item, actions
+        requests.append({"action": command, "repo": repo,
+                         **{field: action[field] for field in FIELDS[command] if field in action}})
+    named = _ITEM.search(stopped)
+    numbers = [r["number"] for r in requests if type(r.get("number")) is int]
+    item = int(named.group(1)) if named else (cast(int, numbers[-1]) if numbers else None)
+    return repo, item, requests
 
 
 def finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
@@ -388,7 +395,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     failure: Refused | None = None
     if apply == "apply":
         for action, record in zip(actions, records, strict=True):
-            name = action["action"]
+            name = str(action["action"]).replace("-", "_")
             try:
                 answer = ask(action)
             except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
