@@ -71,6 +71,7 @@ FORMS = [(b"multipart/form-data; boundary=b", b"a"), (b"multipart/form-data; bou
 received = []
 arrived = []
 failing = None  # the model that the provider has trouble with
+provider_status = 200
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -79,6 +80,18 @@ class Provider(BaseHTTPRequestHandler):
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
         if failing and json.loads(received[-1])["model"] == failing:
             return self.send_error(500)
+        empty = json.loads(received[-1]).get("model") == "empty" if provider_status != 200 else False
+        if provider_status != 200:
+            code = "insufficient_quota" if empty else "fixture"  # OpenAI's message does not hold the code
+            text = json.dumps({"error": {"message": "fixture failure", "type": code, "code": code}}).encode()
+            self.send_response(429 if empty else provider_status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(text)))
+            if provider_status == 429 and not empty:
+                self.send_header("retry-after", "30")
+            self.end_headers()
+            self.wfile.write(text)
+            return
         self.do_GET()
 
     def do_GET(self):  # litellm also asks for models when it starts
@@ -138,12 +151,12 @@ with tempfile.TemporaryDirectory() as folder:
     os.environ["RUNTIME_DIRECTORY"] = folder
     (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three", "own-plan"], "keywords": {
         "two": {"offers": "a/two", "versions": [{"model": "two", "offered_as": "a/two", "since": date(2026, 1, 1)}]}}, "models": [
-        *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
+        *({"id": name, "name": name.title() + " (API)", "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
         {"id": "own-plan", "provider": "openai", "model": "own", "status": "active", "route": "egress_proxy", "api_base": provider},
-        {"id": "one", "provider": "openai", "model": "m", "status": "active", "route": "egress_proxy", "api_base": provider,
-         "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}]}))
+        *({"id": name, "provider": "openai", "model": model, "status": "active", "route": "egress_proxy", "api_base": provider,
+           "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0} for name, model in (("one", "m"), ("four", "empty")))]}))
     for name in ("rpm.json", "settings.json"):
         (root / name).write_text("{}")
     router, address = start(root, {})
@@ -187,7 +200,30 @@ with tempfile.TemporaryDirectory() as folder:
         check(received == [] or ("cache_control" in received[0]) == (model != "one" and model != "med"),
               f"{model}: only what goes to Claude is marked to be cached")
         time.sleep(1)  # litellm adds the cost up after it has answered
+    for route, asked in (("/v1/chat/completions", ask), ("/v1/messages", ask), ("/v1/responses", {"input": "hello"})):
+        for provider_status, expected in ((429, 429), (402, 402), (500, 503), (502, 503), (400, 400)):
+            for stream in (False, True):
+                answer = requests.post(address + route, headers=MASTER, json={**asked, "model": "one", "stream": stream}, timeout=60)
+                check(answer.status_code == expected, f"{route} stream={stream}, provider HTTP {provider_status} becomes {expected}: "
+                      f"{answer.status_code}")
+                check(answer.headers.get("retry-after") == ("30" if provider_status == 429 else None),
+                      f"{route}: the provider's retry-after reaches the caller: {answer.headers.get('retry-after')}")
+    provider_status = 429
+    for model, expected in ("four", 402), ("one", 429):
+        answer = requests.post(f"{address}/v1/chat/completions", headers=MASTER, timeout=60,
+                               json={**ask, "model": model, "fallbacks": ["four"] if model == "one" else []})
+        check(answer.status_code == expected and (model == "four" or "also failed" in answer.text),
+              f"an empty account is {expected} if it is {model}'s own error: {answer.status_code}")
+    provider_status = 200
     received.clear()
+    for content in "hello", None:  # a message that is no object breaks litellm itself
+        answer = requests.post(f"{address}/v1/chat/completions", headers=MASTER, json={"model": "one", "messages": [content]}, timeout=60)
+        check(answer.status_code == 400, f"a malformed request is not a model that is down: {answer.status_code}")
+    received.clear()
+    for headers, model, expected in (({"Authorization": "Bearer invented-invalid-key"}, "one", 401),
+                                     (MASTER, "not-listed", 400)):
+        answer = requests.post(f"{address}/v1/chat/completions", headers=headers, json={**ask, "model": model}, timeout=60)
+        check(answer.status_code == expected and not received, f"router HTTP {expected}: {answer.status_code}")
     known = requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
     for name in (row["model_info"]["id"] for row in known):  # one of them falls back to "one"
         requests.post(f"{address}/v1/chat/completions", json={"model": name, **ask}, headers=MASTER, timeout=60)
@@ -201,7 +237,8 @@ with tempfile.TemporaryDirectory() as folder:
     check(answer.status_code == 503 and not received, "nothing is sent while the scan does not work")
     router.terminate()
     router.wait()
-    router, address = start(root, {}, claude_plan_callers=["smoke"])
+    router, address = start(root, {}, claude_plan_callers=["smoke"], plan_usage={
+        "limits": str(root / "missing.toml"), "records": {"claude-plan": "s3:" + "//example/plan.json"}})
     received.clear()
     arrived.clear()
     route = f"{address}/anthropic/v1/messages"
@@ -216,6 +253,12 @@ with tempfile.TemporaryDirectory() as folder:
         check(status == 403 and len(received) == 1, f"the Claude plan with another {name}: {status}")
     listed = {row["id"]: row.get("mode") for row in requests.get(f"{address}/v1/models", headers=MASTER, timeout=60).json()["data"]}
     check([name for name, mode in listed.items() if mode == "claude-plan"] == ["two-plan"] and "two" in listed, f"the plan's model is in the list: {listed}")
+    for headers, said in (MASTER, '{"claude-plan": {"open": null}}'), ({}, None):
+        answer = requests.get(f"{address}/v1/models", headers=headers, timeout=60)
+        check(answer.headers.get("krepis-plan-usage") == said, f"the list says how the plan stands to a caller with a key: {answer.status_code}")
+    named = {row["id"]: (row["display_name"], row["description"]) for row in requests.get(
+        f"{address}/v1/models", headers={**MASTER, "anthropic-version": "2023-06-01"}, timeout=60).json()["data"] if "description" in row}
+    check(named == {"two": ("Two (API)", "two"), "two-plan": ("Two (subscription)", "two")}, f"a person can choose only a name, with its version: {named}")
     [(version, deployment)] = [(row["litellm_params"]["model"], row["model_info"]["id"]) for row in requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
                  if row["model_name"] == "two-plan"]
     check(version == "anthropic/claude-plan/two", f"it names its version: {version}")

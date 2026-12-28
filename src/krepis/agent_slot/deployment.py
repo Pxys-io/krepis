@@ -12,13 +12,15 @@ import yaml
 from pydantic import (
     Field,
     PositiveInt,
+    ValidationInfo,
+    field_validator,
     model_validator,
 )
 
 from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
-from .context import Layout, agent_config, agent_manifest, mapping, text
+from .context import Layout, mapping, text, with_defaults
 from .lead import check_timer as lead_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
@@ -71,15 +73,33 @@ class Deployment(StrictModel):
                for agent in self.live.values()
                for path in [*_absolute_paths(agent.model_dump()), str(_normal(agent.state).parent)]):
             raise ValueError(f"no live agent path may overlap the lead credential root {LEAD_ROOT}")
-        # The host installs only units it is told to enable, so `live.<agent>.leads` and its check timer in
-        # `deploy.enable` come and go together: either without the other is refused here, not at install.
-        enabled = set(self.deploy.enable)
-        for name, agent in self.live.items():
-            if (agent.leads is not None) != (lead_timer(name) in enabled):
-                raise ValueError(f"live.{name}.leads and {lead_timer(name)} in deploy.enable must be set together")
-            if (agent.wiki is not None) != (f"{wiki_unit(name)}.timer" in enabled):
-                raise ValueError(f"live.{name}.wiki and {wiki_unit(name)}.timer in deploy.enable must be set together")
         return self
+
+    @field_validator("deploy")
+    @classmethod
+    def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
+        """Keep shared units and accept deployments that already list some or all of the timers."""
+        enabled = list(deploy.enable)
+        for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
+            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
+            for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
+                                    (agent.state_backup, f"{name}-state-backup.timer"),
+                                    (agent.inputs, f"{name}-inputs.timer"),
+                                    (agent.leads, lead_timer(name))):
+                if settings is not None:
+                    timers.append(timer)
+                elif timer in enabled:
+                    raise ValueError(f"{timer} in deploy.enable requires its live settings")
+            enabled.extend(timer for timer in timers if timer not in enabled)
+        return deploy.model_copy(update={"enable": tuple(enabled)})
+
+    def write_staged_enable(self, path: Path) -> None:
+        document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
+        deploy = mapping(document["deploy"], "deploy")
+        if deploy.get("enable") == list(self.deploy.enable):
+            return
+        deploy["enable"] = list(self.deploy.enable)
+        _ = path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
@@ -111,29 +131,13 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     def local(relative: str) -> Path:
         return config.parent / PurePosixPath(relative).relative_to(folder)
 
-    checkout = config.absolute().parent
-    for _ in folder.parts:
-        checkout = checkout.parent
-
-    def optional(relative: str) -> bytes | None:
-        try:
-            path = local(relative)
-        except ValueError:
-            path = checkout / relative
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:
-            return None
-
     refusals: list[str] = []
     for name, agent in sorted(deployment.live.items()):
         try:
-            manifest_path = local(deployment.layout.manifest(name))
-            doc = mapping(yaml_document(manifest_path.read_text(encoding="utf-8")), "agent.yaml")
-            manifest = agent_manifest(deployment.layout, name, doc, optional)
-            config_path = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
-            own = mapping(json_document(local(config_path).read_text(encoding="utf-8")), "agent config")
-            own = agent_config(deployment.layout, name, config_path, own, optional)
+            manifest = with_defaults(deployment.layout.manifest_defaults, mapping(yaml_document(
+                local(deployment.layout.manifest(name)).read_text(encoding="utf-8")), "agent.yaml"), name)
+            own = mapping(json_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot"))
+                                        .read_text(encoding="utf-8")), "agent config")
         except (OSError, ValueError, yaml.YAMLError) as error:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue

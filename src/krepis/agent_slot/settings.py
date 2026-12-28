@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, model_validator
 
 from krepis.strict_config import yaml_document
 
+from .agent_folder import INPUT_NAME, JOB_ENDINGS
 from .context import Layout, mapping, with_defaults
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
@@ -80,8 +81,8 @@ class ImagePin(StrictModel):
 
 
 class LeadBot(StrictModel):
-    """An AWS Lambda that pushes a branch bundle and opens a pull request as the operator's GitHub App
-    (`nousergon_lib.agent_pr_lambda`), called through an alias that answers only push and open for lead branches."""
+    """An AWS Lambda that applies a lead's issue changes as the operator's GitHub App
+    (`nousergon_lib.agent_pr_lambda`), called through an alias that answers only those actions."""
 
     #: The function and alias the host invokes, `NAME:ALIAS`.
     function: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,128}$")]
@@ -101,9 +102,12 @@ class LeadSettings(StrictModel):
     secrets: dict[str, str] = Field(default_factory=dict[str, str])
     #: How often `lead check` runs, in whole minutes.
     check_minutes: TimerMinutes = 5
-    #: The operator's pull request bot, which pushes an API lead's branch and opens its pull request
-    #: (`krepis.agent_slot.lead_run`). Without it, API lead runs are refused.
+    #: The operator's issue bot, which applies an API lead's plan of issue changes (`krepis.agent_slot.lead_run`).
+    #: Without it, API lead runs are refused.
     bot: LeadBot | None = None
+    #: What an API lead run does with its plan: `record` records each action as planned and sends nothing; `apply`
+    #: sends each action to the bot as one request.
+    apply: Literal["record", "apply"] = "record"
 
 
 class WikiSettings(StrictModel):
@@ -161,8 +165,8 @@ class InputSettings(StrictModel):
     (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
 
     bucket: S3BucketName | None = None
-    #: File name in the inputs folder -> S3 key. A plain file name, so a copy never leaves the folder.
-    files: dict[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")],
+    #: File name in the inputs folder -> S3 key.
+    files: dict[Annotated[str, StringConstraints(pattern=INPUT_NAME)],
                 Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
         default_factory=dict)
     pages: PageSource | None = None
@@ -176,6 +180,8 @@ class InputSettings(StrictModel):
             raise ValueError("inputs needs files, pages or both")
         if self.files and self.bucket is None:
             raise ValueError("inputs files need a bucket")
+        if any(name.endswith(JOB_ENDINGS) for name in self.files):
+            raise ValueError("inputs files may not end in .new.json or .given.json: the jobs write those")
         if self.pages is not None and self.pages.folder in self.files:
             raise ValueError("inputs pages folder must not be a file name")
         return self
@@ -280,12 +286,13 @@ class LiveSettings(StrictModel):
     bundle_unit: str
     quadlet_path: str
     generator: str
-    state: str
+    state: UnitPath
     root: UnitPath
     credential_dir: str
     python: UnitPath
     image_uid: int
-    account: str
+    account: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,30}$")]
+    uid: Annotated[int, Field(strict=True, gt=0, lt=4294967295)] | None = None
     container_name: str
     config_target: str
     description: str

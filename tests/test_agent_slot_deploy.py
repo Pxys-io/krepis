@@ -12,7 +12,6 @@ import yaml
 # The deployment file's deploy section is nousergon_lib.host_deploy's (agent-slot-host extra).
 pytest.importorskip("nousergon_lib.host_deploy")
 
-from krepis.agent_slot import context, slot, swap
 from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
@@ -63,6 +62,56 @@ def test_render_keeps_the_committed_systemd_directives(
     assert main(["deploy", "--render", str(output), "--config", str(config)]) == 0
     assert {path.name: path.read_bytes() for path in output.iterdir()} == {
         path.name: path.read_bytes() for path in UNITS.iterdir()
+    }
+
+
+def test_render_derives_two_agents_timers_accounts_and_state_folders(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    from nousergon_lib import host_deploy, host_release
+
+    document = test_agent_slot.config_document(settings, deployment)
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["deploy"]["enable"] = ["assistant-deploy.timer"]
+    for name in ("assistant", "second"):
+        block = test_agent_slot.config_document(settings, deployment, agent=name)["live"][name]
+        block.update(account=f"svc-{name}", root=f"/var/lib/swap/{name}", state=f"/var/lib/{name}/state.db",
+                     wiki={"remote": "git@github.com:example/wiki.git", "key_repo": f"/srv/{name}",
+                           "key": "/wiki", "known_hosts": ["github.com ssh-ed25519 AAAA"]},
+                     state_backup={"bucket": "example-backups", "key_prefix": "db", "check_id": "backup",
+                                   "label": "Daily backup", "stale_after_s": 129600},
+                     inputs={"bucket": "example-inputs", "files": {"record": "record"},
+                             "check_id": "inputs", "label": "Inputs"})
+        document["live"][name] = block
+    document["live"]["assistant"].update(uid=987, leads={"secrets": {}})
+    staged = tmp_path / "release.new"
+    config = staged / "config/agent.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(yaml.safe_dump(document))
+    output = staged / "systemd"
+    assert main(["deploy", "--render", str(output), "--config", str(config)]) == 0
+    deploy = host_deploy.load(config)
+    assert sorted(deploy.enable) == sorted([
+        "assistant-deploy.timer",
+        "agent-slot@assistant.timer", "agent-swap@assistant.timer", "agent-wiki-assistant.timer",
+        "assistant-state-backup.timer", "assistant-inputs.timer", "assistant-health.timer",
+        "agent-lead-assistant-check.timer",
+        "agent-slot@second.timer", "agent-swap@second.timer", "agent-wiki-second.timer",
+        "second-state-backup.timer", "second-inputs.timer", "second-health.timer",
+    ])
+    host_release.Units(deploy.workers, deploy.enable).check(output)
+    assert not (output / "agent-lead-second-check.timer").exists()
+    assert {p.name: p.read_text() for p in (staged / "sysusers.d").iterdir()} == {
+        "agent-assistant.conf": "u svc-assistant 987\n",
+        "agent-second.conf": "u svc-second -\n",
+    }
+    assert {p.name: p.read_text() for p in (staged / "tmpfiles.d").iterdir()} == {
+        "agent-assistant.conf": "d /var/lib/assistant 0700 svc-assistant svc-assistant -\n"
+                                "d /var/lib/swap/assistant 0700 root root -\n"
+                                "d /var/lib/example-slot/assistant 0700 root root -\n",
+        "agent-second.conf": "d /var/lib/second 0700 svc-second svc-second -\n"
+                             "d /var/lib/swap/second 0700 root root -\n"
+                             "d /var/lib/example-slot/second 0700 root root -\n",
     }
 
 
@@ -155,18 +204,18 @@ def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
         Deployment.model_validate(document)
 
 
-@pytest.mark.parametrize("shared", ["none", "inline", "files"])
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("drift", [None, "state_path", "health_path"])
 def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_from_live(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
-    drift: str | None, shared: str,
+    drift: str | None, shared: bool,
 ) -> None:
     """A backup or health check that reads another file than the agent writes still looks sound, so the two homes of
     each path must agree before a release is activated."""
     agent = test_agent_slot.AGENT
     document = test_agent_slot.config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
-    if shared == "inline":
+    if shared:
         document["layout"]["manifest_defaults"] = {"slot": {"config": "host/{agent}/agens.json"}}
     document["deploy"]["source"]["config"] = "host/config.yaml"
     folder = tmp_path / "host"
@@ -175,14 +224,10 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
     config.write_text(yaml.safe_dump(document))
     live = document["live"][agent]
     own = {"state_path": live["state"], "health_path": live["health_path"]}
-    if shared == "files":
-        (tmp_path / "agent_defaults").write_text("slot:\n  config: host/{agent}/agens.json\n")
-        (tmp_path / "agens-defaults.json").write_text(json.dumps(own))
-        own = {}
     if drift:
         own[drift] = "/var/lib/elsewhere/file"
     (folder / agent / "agent.yaml").write_text(
-        f"name: {agent}\n" + ("" if shared != "none" else f"slot:\n  config: host/{agent}/agens.json\n"))
+        f"name: {agent}\n" + ("" if shared else f"slot:\n  config: host/{agent}/agens.json\n"))
     (folder / agent / "agens.json").write_text(json.dumps(own))
     if drift is None:
         assert main(["config", "check", "--config", str(config)]) == 0
@@ -191,27 +236,6 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
     assert f"{drift} in its agent config differs from live.{agent}" in capsys.readouterr().err
-
-
-def test_config_check_reads_shared_defaults_from_the_release_product_folder(
-    tmp_path: Path, settings: Settings, deployment: LiveSettings,
-) -> None:
-    """A release keeps the product folder as `{release}/config`, not under a checkout's repository path."""
-    agent = test_agent_slot.AGENT
-    document = test_agent_slot.config_document(settings, deployment)
-    document["layout"] = {"agents_dir": "host/agents"}
-    document["deploy"]["source"]["config"] = "host/config.yaml"
-    product = tmp_path / "releases" / "candidate" / "config"
-    (product / "agents" / agent).mkdir(parents=True)
-    config = product / "config.yaml"
-    config.write_text(yaml.safe_dump(document))
-    live = document["live"][agent]
-    (product / "agent_defaults.yaml").write_text("slot:\n  config: host/agents/{agent}/agens.json\n")
-    (product / "agens-defaults.json").write_text(
-        json.dumps({"state_path": live["state"], "health_path": live["health_path"]}))
-    (product / "agents" / agent / "agent.yaml").write_text(f"name: {agent}\n")
-    (product / "agents" / agent / "agens.json").write_text("{}")
-    assert main(["config", "check", "--config", str(config)]) == 0
 
 
 @pytest.mark.parametrize(("secrets", "runner"), [({"ROUTINE_TOKEN": "/x"}, "routine"),
@@ -271,107 +295,3 @@ def test_live_defaults_give_every_agent_the_settings_its_name_implies_and_its_ow
     config.write_text(yaml.safe_dump(document))
     with pytest.raises(ValueError, match="untrue"):
         Deployment.load(config)
-
-
-def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copies(
-    tmp_path: Path, settings: Settings, deployment: LiveSettings,
-) -> None:
-    """A layout loaded with shared files must also work at a commit without them."""
-    git = test_agent_slot.git
-    git(tmp_path, "init", "-q")
-    host = tmp_path / "host"
-    agents = (test_agent_slot.AGENT, "worker")
-    for agent in agents:
-        (host / "agents" / agent).mkdir(parents=True)
-    (host / "core.md").write_text("core")
-    document = test_agent_slot.config_document(settings, deployment)
-    document["layout"] = {"agents_dir": "host/agents"}
-    document["deploy"]["source"]["config"] = "host/config.yaml"
-    config = host / "config.yaml"
-    config.write_text(yaml.safe_dump(document))
-
-    def candidate(shared: bool) -> str:
-        if shared:
-            (host / "agent_defaults.yaml").write_text(
-                "image: {policies: [host/core.md]}\nslot:\n  config: host/agents/{agent}/agens-config.json\n"
-                "  prompts:\n  - {case: hello, kind: talk, text: 'Hi {Agent}'}\n"
-                "  secrets: {SHARED: /wrong}\nlive:\n  secrets: {SHARED_LIVE: /wrong}\n")
-            (host / "agens-defaults.json").write_text(
-                '{"health_path": "/run/{agent}/health.json", "leads": {"tracks": [{"number": 7}]}, '
-                '"bash": {"timeout_s": 5, "workdir": "/work"}}')
-        for agent in agents:
-            folder = host / "agents" / agent
-            manifest = f"name: {agent}\nslot:\n  secrets: {{KEY: /{agent}/key}}\n"
-            if not shared:
-                manifest += f"  config: host/agents/{agent}/agens-config.json\n"
-            manifest += "  prompts:\n"
-            if not shared:
-                manifest += f"  - {{case: hello, kind: talk, text: Hi {agent.title()}}}\n"
-            manifest += f"  - {{case: own, kind: talk, text: Own {agent}}}\nlive:\n  secrets: {{LIVE: /{agent}/live}}\n"
-            if not shared:
-                manifest += "image: {policies: [host/core.md]}\n"
-            own = {"state_path": f"/var/lib/{agent}/state.db", "bash": {"timeout_s": 9}}
-            if not shared:
-                own.update(leads={"tracks": [{"number": 7}]}, health_path=f"/run/{agent}/health.json",
-                           bash={"timeout_s": 9, "workdir": "/work"})
-                manifest = yaml.safe_dump(yaml.safe_load(manifest), sort_keys=True)
-            (folder / "agent.yaml").write_text(manifest)
-            (folder / "agens-config.json").write_text(
-                json.dumps(own, sort_keys=True) if not shared else json.dumps(own, indent=2))
-        git(tmp_path, "add", ".")
-        git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
-        return git(tmp_path, "rev-parse", "HEAD")
-
-    full = candidate(False)
-    shared = candidate(True)
-    loaded, _ = Settings.load(config)
-    layout = loaded.layout
-
-    def inputs(sha: str, agent: str) -> tuple[dict[str, bytes], str]:
-        out = tmp_path / sha / agent
-        record = context.stage(tmp_path, sha, agent, out, layout, role=test_agent_slot.ROLE,
-                               digest=test_agent_slot.DIGEST)
-        manifest = slot.slot_manifest(tmp_path, sha, agent, layout)
-        assert manifest.secrets == {"KEY": f"/{agent}/key"}
-        assert manifest.live_secrets == {"LIVE": f"/{agent}/live"}
-        committed = context.config_document(tmp_path, sha, manifest.config, layout, agent)
-        slot.prepare_run_dir(out / "bench", config=slot.slot_config(committed, out / "role"), events=[])
-        swap.atomic_json(out / "live.json", slot.pin_role(committed, out / "role"))
-        files = {str(path.relative_to(out)): path.read_bytes() for path in out.rglob("*") if path.is_file()}
-        return files, record["agent_inputs_sha256"]
-
-    for agent in agents:
-        assert inputs(shared, agent) == inputs(full, agent)
-
-
-def test_no_shared_defaults_keep_the_committed_manifest_and_config_bytes(tmp_path: Path) -> None:
-    """Without shared files the committed bytes stay the inputs, so existing release ids do not change."""
-    git = test_agent_slot.git
-    git(tmp_path, "init", "-q")
-    manifest = b"name: assistant\nimage: {}\nslot:\n  config: images/assistant/settings.json\n"
-    config = b'{ "health_path": "/run/example/health.json" }'
-    folder = tmp_path / "images" / "assistant"
-    folder.mkdir(parents=True)
-    (folder / "agent.yaml").write_bytes(manifest)
-    (folder / "settings.json").write_bytes(config)
-    git(tmp_path, "add", ".")
-    git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
-    sha = git(tmp_path, "rev-parse", "HEAD")
-    out = tmp_path / "out"
-    context.stage(tmp_path, sha, "assistant", out, context.Layout(agents_dir="images"),
-                  role=test_agent_slot.ROLE, digest=test_agent_slot.DIGEST)
-    assert (out / "agent.yaml").read_bytes() == manifest
-    assert (out / "config.json").read_bytes() == config
-
-
-def test_an_agents_own_config_named_agens_defaults_is_read_once(tmp_path: Path) -> None:
-    path = "host/assistant/agens-defaults.json"
-    (tmp_path / path).parent.mkdir(parents=True)
-    own = {"leads": {"tracks": [{"number": 7}]}}
-    (tmp_path / path).write_text(json.dumps(own))
-    git = test_agent_slot.git
-    git(tmp_path, "init", "-q")
-    git(tmp_path, "add", ".")
-    git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
-    sha = git(tmp_path, "rev-parse", "HEAD")
-    assert context.config_document(tmp_path, sha, path, context.Layout("host"), "assistant") == own

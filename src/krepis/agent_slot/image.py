@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from krepis.strict_config import json_document
 from .settings import PLACEHOLDER_DIGEST, ImagePin, Runtime
 
 #: Reason codes. Each one is the first word of the run's `reason` and is counted in `slot_runs`.
+ACCOUNT_ID_CHANGED = "account_id_changed"
 UNPINNED = "image_unpinned"
 PULL_FAILED = "image_pull_failed"
 SIGNATURE_UNVERIFIED = "image_signature_unverified"
@@ -170,9 +172,11 @@ def ensure(run: Runner, pin: ImagePin, *, podman: str, cosign: str, cache: Path,
     return True
 
 
-def ensure_spec(pin: ImagePin, *, podman: str, cosign: str, cache: Path) -> dict[str, object]:
+def ensure_spec(pin: ImagePin, *, podman: str, cosign: str, cache: Path,
+                account: str, uid: int, gid: int) -> dict[str, object]:
     """What the live unit's `ExecStartPre` hook (`main`) reads to restore its image."""
-    return {"pin": pin.model_dump(), "podman": podman, "cosign": cosign, "cache": str(cache)}
+    return {"pin": pin.model_dump(), "podman": podman, "cosign": cosign, "cache": str(cache),
+            "account": {"name": account, "uid": uid, "gid": gid}}
 
 
 def main(argv: list[str], run: Runner | None = None) -> int:
@@ -191,6 +195,14 @@ def main(argv: list[str], run: Runner | None = None) -> int:
     _ = os.environ.setdefault("HOME", str(cache.parent))
     event: dict[str, object] = {"event": "agent_image_ensure", "image_digest": pin.digest}
     try:
+        if "account" in spec:
+            account = cast(dict[str, object], spec["account"])
+            try:
+                identity = pwd.getpwnam(str(account["name"]))
+            except KeyError:
+                raise ImageRefused(ACCOUNT_ID_CHANGED, "the agent's account does not exist on this host") from None
+            if identity.pw_uid != account["uid"] or identity.pw_gid != account["gid"]:
+                raise ImageRefused(ACCOUNT_ID_CHANGED, "the agent's uid or gid has changed")
         restored = ensure(run or run_command, pin, podman=str(spec["podman"]), cosign=str(spec["cosign"]),
                           cache=cache, runner_version=runner_version())
     except ImageRefused as refused:

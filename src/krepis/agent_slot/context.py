@@ -6,16 +6,15 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Callable
-from functools import partial
-from pathlib import Path, PurePosixPath
-from typing import cast
+from pathlib import Path
+from typing import NamedTuple, cast
 
-import yaml
 from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from krepis.strict_config import json_document, yaml_document
+from krepis.strict_config import yaml_document
+
+from .agent_folder import is_rows
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
@@ -24,7 +23,7 @@ MAX_SOURCE = 4 * 1024 * 1024
 JOB = AGENT
 #: systemd `OnCalendar=` text: letters, digits and the calendar syntax's punctuation, so it cannot
 #: end the unit line or add a directive (systemd.time(7)).
-CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+-]{1,80}")
+CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+_-]{1,80}")
 
 
 @validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
@@ -36,10 +35,6 @@ class Layout:
 
     def manifest(self, agent: str) -> str:
         return "/".join(part for part in (self.agents_dir, agent, "agent.yaml") if part != ".")
-
-    def defaults_path(self, name: str) -> str:
-        """Shared files sit beside the agents folder, at the checkout root for `.`."""
-        return relative((PurePosixPath(self.agents_dir).parent / name).as_posix())
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
@@ -86,53 +81,6 @@ def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str)
     return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
-def _agent_manifest(layout: Layout, agent: str, own: dict[str, object],
-                    read: Callable[[str], bytes | None]) -> tuple[dict[str, object], bool]:
-    """File defaults, then deployment defaults, then the agent's own manifest; whether a shared file applied."""
-    shared = layout.manifest_defaults
-    applied = False
-    for name in ("agent_defaults.yaml", "agent_defaults.yml", "agent_defaults"):
-        path = layout.defaults_path(name)
-        body = read(path)
-        if body is None:
-            continue
-        if body.strip():
-            defaults = mapping(named(yaml_document(body.decode()), agent), path)
-            # Secret references in the shared file must never reach another agent.
-            for section in ("slot", "live"):
-                block = defaults.get(section)
-                if isinstance(block, dict):
-                    cast(dict[str, object], block).pop("secrets", None)
-            if defaults:
-                shared = cast(dict[str, object], _merged(defaults, shared))
-                applied = True
-        break
-    return with_defaults(shared, own, agent), applied
-
-
-def agent_manifest(layout: Layout, agent: str, own: dict[str, object],
-                   read: Callable[[str], bytes | None]) -> dict[str, object]:
-    """File defaults, then deployment defaults, then the agent's own manifest."""
-    return _agent_manifest(layout, agent, own, read)[0]
-
-
-def _agent_config(layout: Layout, agent: str, path: str, own: dict[str, object],
-                  read: Callable[[str], bytes | None]) -> tuple[dict[str, object], bool]:
-    shared = layout.defaults_path("agens-defaults.json")
-    body = read(shared) if shared != path else None
-    if not body or not body.strip():
-        return own, False
-    defaults = mapping(json_document(body.decode()), shared)
-    if not defaults:
-        return own, False
-    return with_defaults(defaults, own, agent), True
-
-
-def agent_config(layout: Layout, agent: str, path: str, own: dict[str, object],
-                 read: Callable[[str], bytes | None]) -> dict[str, object]:
-    return _agent_config(layout, agent, path, own, read)[0]
-
-
 def git(repo: Path, *args: str) -> bytes:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
                           timeout=120, env={**os.environ, "LC_ALL": "C"}).stdout
@@ -172,16 +120,6 @@ def show(repo: Path, commit: str, path: str) -> bytes:
     return body
 
 
-def optional_show(repo: Path, commit: str, path: str) -> bytes | None:
-    """`show`, or None when the optional shared defaults file is not in the commit."""
-    try:
-        return show(repo, commit, path)
-    except subprocess.CalledProcessError as error:
-        if error.returncode == 128:
-            return None
-        raise
-
-
 #: The live unit's template (`live.quadlet`). It is part of every release id, so a krepis release that
 #: changes the unit's text is benched and promoted again on its own, with no input changed. Bump it
 #: with any change to that text: `test_live_unit_text_is_pinned_to_its_template_identity` fails until then.
@@ -194,8 +132,7 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
     return hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _manifest_parts(repo: Path, commit: str, agent: str,
-                    layout: Layout) -> tuple[bytes, dict[str, object], bool]:
+def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
     if not AGENT.fullmatch(agent):
         raise ValueError(f"agent name {agent!r} refused")
     path = layout.manifest(agent)
@@ -203,25 +140,7 @@ def _manifest_parts(repo: Path, commit: str, agent: str,
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
-    merged, applied = _agent_manifest(layout, agent, doc, partial(optional_show, repo, commit))
-    return raw, merged, applied
-
-
-def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
-    raw, doc, _ = _manifest_parts(repo, commit, agent, layout)
-    return raw, doc
-
-
-def _config_parts(repo: Path, commit: str, path: str, layout: Layout,
-                  agent: str) -> tuple[bytes, dict[str, object], bool]:
-    raw = show(repo, commit, path)
-    own = mapping(json_document(raw.decode()), path)
-    merged, applied = _agent_config(layout, agent, path, own, partial(optional_show, repo, commit))
-    return raw, merged, applied
-
-
-def config_document(repo: Path, commit: str, path: str, layout: Layout, agent: str) -> dict[str, object]:
-    return _config_parts(repo, commit, path, layout, agent)[1]
+    return raw, with_defaults(layout.manifest_defaults, doc, agent)
 
 
 def policies_paths(doc: dict[str, object]) -> list[str]:
@@ -239,18 +158,30 @@ def policies_paths(doc: dict[str, object]) -> list[str]:
     return [str(path) for path in paths]
 
 
-def live_jobs(doc: dict[str, object]) -> dict[str, tuple[str, str]]:
-    """agent.yaml `live.jobs`: each job's prompt, a path in the same commit, and its systemd calendar."""
+class LiveJob(NamedTuple):
+    #: A path in the same commit.
+    prompt: str
+    #: The systemd calendar of its starts.
+    calendar: str
+    #: The file in the agent's inputs folder whose new rows are what the job runs for, or None: it runs at every start.
+    rows: str | None
+
+
+def live_jobs(doc: dict[str, object]) -> dict[str, LiveJob]:
+    """agent.yaml `live.jobs`: each job's `prompt` and `calendar`, and optionally `rows` (`krepis.agent_slot.job`)."""
     live = mapping(doc.get("live") or {}, "live")
-    jobs: dict[str, tuple[str, str]] = {}
+    jobs: dict[str, LiveJob] = {}
     for name, raw in mapping(live.get("jobs") or {}, "live.jobs").items():
         row = mapping(raw, "live.jobs entry")
-        if not JOB.fullmatch(name) or set(row) != {"prompt", "calendar"}:
-            raise ValueError("live.jobs entries need a job name and exactly prompt and calendar")
+        if not JOB.fullmatch(name) or set(row) - {"rows"} != {"prompt", "calendar"}:
+            raise ValueError("live.jobs entries need a job name, prompt and calendar, and may have rows")
         calendar = text(row, "calendar", "live.jobs entry")
         if not CALENDAR.fullmatch(calendar):
             raise ValueError("live.jobs calendar refused")
-        jobs[name] = (text(row, "prompt", "live.jobs entry"), calendar)
+        rows = text(row, "rows", "live.jobs entry") if "rows" in row else None
+        if rows is not None and not is_rows(rows):
+            raise ValueError("live.jobs rows must be the name of a .json file")
+        jobs[name] = LiveJob(text(row, "prompt", "live.jobs entry"), calendar, rows)
     return jobs
 
 
@@ -302,16 +233,9 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    raw, doc, shared_manifest = _manifest_parts(repo, commit, agent, layout)
+    raw, doc = manifest_document(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
-    config_path = text(slot, "config", "slot")
-    config_raw, config, shared_config = _config_parts(repo, commit, config_path, layout, agent)
-    # Shared defaults change the effective inputs, so they are hashed in their merged form; without them
-    # the committed bytes stay the inputs, leaving every existing release id unchanged.
-    own = {
-        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode() if shared_manifest else raw,
-        "config.json": json.dumps(config, sort_keys=True).encode() if shared_config else config_raw,
-    }
+    own = {"agent.yaml": raw, "config.json": show(repo, commit, text(slot, "config", "slot"))}
     if layout.manifest_defaults:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()
     if not role.strip():
@@ -320,8 +244,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     policies = policies_paths(doc)
     if policies:
         own["role/pinned-policies.md"] = b"\n".join(show(repo, commit, path) for path in policies)
-    for name, (prompt, _) in live_jobs(doc).items():
-        own[f"role/jobs/{name}.md"] = show(repo, commit, prompt)
+    for name, job in live_jobs(doc).items():
+        own[f"role/jobs/{name}.md"] = show(repo, commit, job.prompt)
     brief = lead_brief(doc)
     if brief:
         own[f"role/{LEAD_BRIEF}"] = show(repo, commit, brief)

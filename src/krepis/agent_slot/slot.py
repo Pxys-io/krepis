@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
+from krepis.strict_config import json_document
 
 from . import context as ctx
 from . import lead_run
@@ -79,7 +80,7 @@ class Slot:
     prompts: tuple[Prompt, ...] | None = None
     live_secrets: dict[str, str] = field(default_factory=dict)  # live unit only (agent.yaml `live.secrets`)
     proc_unmask: tuple[str, ...] = ()  # agent.yaml `slot.proc_unmask`, for the bench and the live unit alike
-    jobs: dict[str, str] = field(default_factory=dict)  # job name -> systemd calendar (agent.yaml `live.jobs`)
+    jobs: dict[str, ctx.LiveJob] = field(default_factory=dict)  # by job name (agent.yaml `live.jobs`)
 
 
 def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
@@ -141,7 +142,7 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
                 env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
-                jobs={name: calendar for name, (_, calendar) in ctx.live_jobs(doc).items()})
+                jobs=ctx.live_jobs(doc))
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +514,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     build_s = round(time.monotonic() - started, 1)
     role_dir = work / "ctx" / "role"
     role = (role_dir / "CONTEXT.md").read_bytes()
-    committed = ctx.config_document(repo, sha, slot.config, settings.layout, agent)
+    committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
     config = slot_config(committed, role_dir)
     events = script_events(sha, prompts)
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)

@@ -106,7 +106,7 @@ def queue_metrics(record: dict[str, object], outbox: Path) -> str | None:
 
 def flush_metrics(outbox: Path, *, window_at: Callable[[datetime], datetime | None],
                   store_row: Callable[[dict[str, object]], str | None]) -> None:
-    """Flush pending slot and swap evidence once during the router's hourly window."""
+    """Flush pending slot and swap evidence once during the router's hourly window, and log how many rows are in."""
     if not outbox.is_dir():
         return
     window = window_at(datetime.now(timezone.utc))
@@ -117,13 +117,16 @@ def flush_metrics(outbox: Path, *, window_at: Callable[[datetime], datetime | No
         stamp = outbox / "window"
         if stamp.exists() and stamp.read_text() == window.isoformat():
             return
+        rows = 0
         for pending in sorted(outbox.glob("*.json")):
             if window_at(datetime.now(timezone.utc)) != window:
                 return
             if store_row(cast(dict[str, object], json.loads(pending.read_text()))):
                 raise RuntimeError("agent slot metrics flush failed")
             pending.unlink()
+            rows += 1
         _ = stamp.write_text(window.isoformat())
+        print(json.dumps({"event": "agent_slot_metrics", "status": "stored", "rows": rows}))
 
 
 def metrics_write_window(now: datetime) -> datetime | None:

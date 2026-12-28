@@ -5,6 +5,7 @@ import io
 import re
 from types import SimpleNamespace
 import json
+import os
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -374,26 +375,54 @@ class Podman:
         return subprocess.CompletedProcess(argv, code, out, "")
 
 
-def image_spec(tmp_path, settings):
+@pytest.fixture
+def image_spec(tmp_path, settings, monkeypatch):
+    monkeypatch.setattr(image.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=42))
     spec = tmp_path / "image.json"
     spec.write_text(json.dumps(image.ensure_spec(PIN, podman=settings.podman, cosign=settings.cosign,
-                                                 cache=tmp_path / "verified")))
+                                                 cache=tmp_path / "verified", account=AGENT, uid=40, gid=42)))
     return spec
 
 
-def test_image_hook_pulls_a_pruned_image_only_after_verifying_it(tmp_path, settings, capsys):
+def test_image_hook_pulls_a_pruned_image_only_after_verifying_it(image_spec, capsys):
     podman = Podman()
-    assert image.main(["ensure", str(image_spec(tmp_path, settings))], run=podman) == 0
+    assert image.main(["ensure", str(image_spec)], run=podman) == 0
     order = [call[1] for call in podman.calls]
     assert order.index("verify-attestation") < order.index("pull") and podman.local
     assert json.loads(capsys.readouterr().out)["outcome"] == "restored"
 
 
-def test_image_hook_fails_the_start_when_the_pruned_image_fails_verification(tmp_path, settings, capsys):
+def test_image_hook_fails_the_start_when_the_pruned_image_fails_verification(image_spec, capsys):
     podman = Podman(verify_exit=1)
-    assert image.main(["ensure", str(image_spec(tmp_path, settings))], run=podman) == 1
+    assert image.main(["ensure", str(image_spec)], run=podman) == 1
     assert ["podman", "pull"] not in podman.calls and not podman.local
     assert json.loads(capsys.readouterr().err)["reason"] == image.SIGNATURE_UNVERIFIED
+
+
+@pytest.mark.parametrize(("uid", "gid"), [(41, 42), (40, 43), (None, None)])
+def test_a_release_made_for_another_account_number_says_so_at_its_start(image_spec, monkeypatch, capsys, uid, gid):
+    def lookup(name):
+        assert name == AGENT
+        if uid is None:
+            raise KeyError(name)
+        return SimpleNamespace(pw_uid=uid, pw_gid=gid)
+
+    monkeypatch.setattr(image.pwd, "getpwnam", lookup)
+    podman = Podman()
+    assert image.main(["ensure", str(image_spec)], run=podman) == 1
+    assert not podman.calls
+    output = capsys.readouterr()
+    assert not output.out
+    assert json.loads(output.err) == {"event": "agent_image_ensure", "image_digest": DIGEST,
+                                      "outcome": "error", "reason": "account_id_changed"}
+
+
+def test_a_start_hook_file_of_an_older_version_still_works(image_spec, capsys):
+    spec = json.loads(image_spec.read_text())
+    del spec["account"]
+    image_spec.write_text(json.dumps(spec))
+    assert image.main(["ensure", str(image_spec)], run=Podman(local=True)) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "present"
 
 
 class Systemd(Podman):
@@ -534,7 +563,7 @@ def test_transport_errors_are_unknown_and_freshness_is_configured(tmp_path, depl
                                freshness=20) == "no fresh health from candidate"
 
 
-def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp_path):
+def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp_path, capsys):
     from krepis.agent_slot import metrics
 
     record = {"run_id": "assistant/sample", "verdict": "pass"}
@@ -551,6 +580,9 @@ def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp
     metrics.flush_metrics(tmp_path, window_at=window_at, store_row=rows.append)
     metrics.flush_metrics(tmp_path, window_at=window_at, store_row=rows.append)
     assert rows == [record] and not list(tmp_path.glob("*.json"))
+    # One line per window, and none for the failed try, so the log proves that a login can write.
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"event": "agent_slot_metrics", "status": "stored", "rows": 1}]
 
 
 def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp_path, settings, deployment, monkeypatch):
@@ -600,7 +632,9 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     assert role.stat().st_mode & 0o777 == 0o755 and (role / "CONTEXT.md").stat().st_mode & 0o777 == 0o644
     unit = (release / Path(deployment.quadlet_path).name).read_text()
     assert f"Image={PIN.reference}\n" in unit and f"Volume={role}:{slot.ROLE_DIR}:ro\n" in unit
-    assert json.loads((release / "image.json").read_text())["pin"] == PIN.model_dump()
+    spec = json.loads((release / "image.json").read_text())
+    assert spec["pin"] == PIN.model_dump()
+    assert spec["account"] == {"name": deployment.account, "uid": 40, "gid": 41}
     assert runtime.health(0) == "candidate unit is not running"
     runtime.activate(key)
     assert Path(deployment.quadlet_path).is_file() and not paths[1].exists()
@@ -1241,12 +1275,12 @@ def test_job_calendar_reads_systemd_252_output_as_well_as_255():
     def command_for(analyzed, code=0):
         return lambda argv, *, timeout: subprocess.CompletedProcess(argv, code, analyzed, "")
     for analyzed in (ANALYZED, ANALYZED_252):
-        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC") is None
+        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC", daily=True) is None
         assert job.starts(command_for(analyzed), "Mon..Fri 13:00 UTC", 8)[-1].day == 8
     # Output it cannot read is named as such, never as systemd's refusal.
     unread = ANALYZED.replace("Iteration #", "Iteración #")
-    assert job.calendar_refusal(command_for(unread), "x") == "job calendar shows 1 of 8 starts"
-    assert job.calendar_refusal(command_for("", 1), "9am") == "job calendar refused by systemd (exit 1)"
+    assert job.calendar_refusal(command_for(unread), "x", daily=True) == "job calendar shows 1 of 8 starts"
+    assert job.calendar_refusal(command_for("", 1), "9am", daily=True) == "job calendar refused by systemd (exit 1)"
 
 
 def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
@@ -1362,7 +1396,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
 
     calls, command = command_for(ANALYZED)
     assert run(command)[1]["reason"] == "job_timer_missing" and calls == []
-    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", "Mon..Fri 13:00 UTC"))
+    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", context.LiveJob("p.md", "Mon..Fri 13:00 UTC", None)))
     next_day = ANALYZED.replace("Thu 2026-12-24", "Fri 2026-12-25")
     calls, command = command_for(next_day, exit_code=3)
     status, line = run(command)
@@ -1376,12 +1410,118 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
     # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
-    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd (exit 1)"
+    assert job.calendar_refusal(command_for("")[1], "9am", daily=True) == "job calendar refused by systemd (exit 1)"
     twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
-    assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
+    assert job.calendar_refusal(command_for(twice)[1], "x", daily=True) == "job calendar starts more than once on one UTC date"
+    assert job.calendar_refusal(command_for(twice)[1], "x", daily=False) is None
     # A failed or killed run pages and publishes under the same check.
     from krepis.agent_slot import failure_page
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
+
+
+def test_a_link_that_the_container_leaves_in_its_folder_is_never_followed(tmp_path):
+    from krepis.agent_slot import agent_folder
+
+    state, outside = tmp_path / "state", tmp_path / "outside"
+    state.mkdir()
+    outside.mkdir()
+    (outside / "secret").write_text("x")
+    (state / "inputs").symlink_to(outside)
+    with pytest.raises(OSError):
+        agent_folder.open_folder(state, "inputs", create=True)
+    (state / "inputs").unlink()
+    folder = agent_folder.open_folder(state, "inputs", create=True)
+    (state / "inputs" / "rows.json").symlink_to(outside / "secret")
+    (state / "inputs" / ".rows.json.tmp").symlink_to(outside / "secret")
+    with pytest.raises(OSError):
+        agent_folder.read(folder, "rows.json", 9)
+    agent_folder.write(folder, "rows.json", b"{}")
+    os.close(folder)
+    assert (outside / "secret").read_text() == "x" and list(outside.iterdir()) == [outside / "secret"]
+    assert (state / "inputs" / "rows.json").read_text() == "{}"
+
+
+def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_day(tmp_path, settings, deployment):
+    """A quiet start calls no model. Rows whose run failed are new again; rows given yesterday are new today, by the
+    calendar's own time zone."""
+    from datetime import datetime, timedelta, timezone
+
+    from krepis.agent_slot import job
+
+    timers, inputs = tmp_path / "systemd", Path(deployment.state).parent / "inputs"
+    timers.mkdir()
+    inputs.mkdir(parents=True)
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    timer = timers / job.timer_name(AGENT, "sweep")
+    timer.write_text(job.timer(AGENT, "sweep", context.LiveJob("p.md", "07/2:00 America/Los_Angeles", "stuck.json")))
+    asked, code = [], 0
+
+    def command(argv, *, timeout):
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED.replace("2026-12-24", "2027-12-24"), "")
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
+        given = json.loads((inputs / "sweep.new.json").read_text())
+        asked.append((argv[-1], [r["item"] for r in given["new"]], [r["item"] for r in given["known"]]))
+        if code is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, code, "", "")
+
+    class Store:
+        def put_object(self, **kwargs):
+            pass
+
+    def run(now, *items):
+        (inputs / "stuck.json").write_text(json.dumps({"rows": [{"kind": "review", "item": item} for item in items]}))
+        asked.clear()
+        status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                               s3=Store(), build=lambda **kwargs: {}, now=now)
+        return status, line.get("reason"), [(new, known) for _, new, known in asked]
+
+    morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+    assert run(morning) == (0, None, [])
+    # A run that failed, or whose end is unknown, was not given its rows: they come again.
+    code = 3
+    assert run(morning, "a") == (1, "job_failed", [(["a"], [])])
+    code = None
+    assert run(morning, "a") == (1, "job_timeout", [(["a"], [])])
+    code = 0
+    assert run(morning, "a") == (0, None, [(["a"], [])])
+    assert run(morning, "a") == (0, None, [])
+    assert run(morning, "a", "b") == (0, None, [(["b"], ["a"])])
+    # 7 PM in Los Angeles is the next day in UTC, and still the same day for the job.
+    assert run(morning + timedelta(hours=12), "a", "b") == (0, None, [])
+    # "a" is gone for one run and comes back the same day: it was given before.
+    assert run(morning, "b", "c") == (0, None, [(["c"], ["b"])])
+    assert run(morning, "a", "d") == (0, None, [(["d"], ["a"])])
+    assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
+    # A list too long for one run is not given whole again and again: each start takes the next part.
+    many = [f"m{n}" for n in range(job.NEW_ROWS + 1)]
+    assert run(morning + timedelta(days=2), *many) == (0, None, [(many[:-1], [])])
+    assert json.loads((inputs / "sweep.new.json").read_text())["later"] == 1
+    assert run(morning + timedelta(days=2), *many) == (0, None, [(many[-1:], many[:-1])])
+    # A history that the container broke is started anew, and not a reason to stop for good.
+    (inputs / "sweep.given.json").write_text("[" * 200_000)
+    assert run(morning, "a") == (0, None, [(["a"], [])])
+    assert run(morning, "a") == (0, None, [])
+    # A record of another shape is not a quiet day, and neither is none.
+    for body in ('{"rows": {}}', '{"rows": ""}', '{"rows": ["x"]}', '[]', '{"rows": [{"item": "a"}]}',
+                 '{"rows": [{"kind": "review", "item": {"a": 1}}]}', None):
+        (inputs / "stuck.json").unlink()
+        if body is not None:
+            (inputs / "stuck.json").write_text(body)
+        status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                               s3=Store(), build=lambda **kwargs: {}, now=morning)
+        assert (status, line["reason"]) == (1, "rows_failed"), body
+
+    def watched(rows):
+        entry = {"prompt": "p.md", "calendar": "*-*-* 07,09:35 America/Los_Angeles", "rows": rows}
+        return context.live_jobs({"live": {"jobs": {"sweep": entry}}})["sweep"].rows
+
+    assert watched("review_queue.v1.json") == "review_queue.v1.json"
+    for refused in ("../x.json", "x.txt", "sweep.given.json"):
+        with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):
+            watched(refused)
 
 
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
@@ -1583,7 +1723,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     with monkeypatch.context() as patch:
         patch.setattr("krepis.agent_slot.publish_agens_health.publish_envelope", unavailable)
         status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
-        assert (status, line["reason"]) == (1, "publish_failed")
+        # What the command did is not lost with the health record.
+        assert (status, line["reason"], line["tracks_idle"]) == (1, "publish_failed", ["acme/widgets#8"])
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
     assert (status, line["tracks_idle"], published[-1]["status"]) == (0, ["acme/widgets#8"], "ok")
@@ -1685,14 +1826,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     with pytest.raises(ValidationError):
         LeadSettings(secrets={}, check_minutes=60)
     root = "/run/agent-lead"
-    # The host installs only what deploy.enable names: leads and their check timer come and go together.
-    with pytest.raises(ValidationError, match="must be set together"):
-        Deployment.model_validate(doc)
+    assert lead.check_timer(AGENT) in Deployment.model_validate(doc).deploy.enable
     doc["deploy"]["enable"].append(lead.check_timer(AGENT))
-    assert Deployment.model_validate(doc).live[AGENT].leads is not None
+    assert Deployment.model_validate(doc).deploy.enable.count(lead.check_timer(AGENT)) == 1
     timer_only = json.loads(json.dumps(doc))
     del timer_only["live"][AGENT]["leads"]
-    with pytest.raises(ValidationError, match="must be set together"):
+    with pytest.raises(ValidationError, match="requires its live settings"):
         Deployment.model_validate(timer_only)
     # The state file's own folder is what the container binds: a state file directly in /run binds all of /run.
     for field, overlapping in (("state", f"{root}/gen/state.db"), ("state", "/run/state.db"),
