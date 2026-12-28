@@ -25,7 +25,8 @@ is ``attention``, and an unmeasured member leaves the group unmeasured unless
 enough providers serve anyway. A group that serves nothing is asked a second time before that is
 said (:func:`confirm_empty_groups`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
-human must act today (money ran out, or a group can serve nothing).
+human must act today (a group can serve nothing). An empty account alone is no such thing: its models
+are named as without credit, and the watch on the balances says when to pay.
 
 It owes every offered and every declared entry and every production group; :class:`~krepis.router_probes._common.Account` turns how each
 ended into the check status and the exit code.
@@ -198,8 +199,10 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
             account.unmeasured(model, str(r["detail"]))
         elif model in pop.chaos:
             account.ok(model)  # unservable by design
+        elif verdict == "unfunded":
+            account.no_credit(model)
         elif verdict != "servable":
-            account.find(model, f"{verdict} (HTTP {r['http_status']})", condition=model if verdict == "unfunded" else "", cause=str(verdict))
+            account.find(model, f"{verdict} (HTTP {r['http_status']})", cause=str(verdict))
         elif model not in pop.owed:
             account.find(model, "offered by the router but not declared active here")
         else:
@@ -246,14 +249,10 @@ def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str]
         head = "; ".join(part for part in (empty_clause, unknown_clause, issue) if part)
         return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
                       impact=f"every call routed to {', '.join(empty)} fails now")
-    if unknown:
-        head = "; ".join(part for part in (unknown_clause, issue) if part)
-        return Notice(issue=f"router: {head}",
-                      impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
-                      action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
-    return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
-                  auto_fix="the router falls back within each group",
-                  action="top up that provider's credit, or ask to retire the entries")
+    head = "; ".join(part for part in (unknown_clause, issue) if part)
+    return Notice(issue=f"router: {head}",
+                  impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
+                  action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
 
 
 def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run: bool,

@@ -46,18 +46,12 @@ def test_only_unknown_group_keeps_todays_unknown_text() -> None:
     assert n.auto_fix == "the next run asks again"
 
 
-def test_only_unfunded_entries_keeps_todays_credit_text() -> None:
-    n = notice(["m1"], [], [], [])
-    assert n.issue == "router: 1 entry is out of credit (m1)"
-    assert n.impact == "calls still serve from the group's other providers"
-
-
 def test_one_entry_out_of_credit_says_entry_is() -> None:
-    assert "1 entry is out of credit (m1)" in notice(["m1"], [], [], []).issue
+    assert "1 entry is out of credit (m1)" in notice(["m1"], [], ["beta"], []).issue
 
 
 def test_two_entries_out_of_credit_say_entries_are() -> None:
-    assert "2 entries are out of credit (m1, m2)" in notice(["m2", "m1"], [], [], []).issue
+    assert "2 entries are out of credit (m1, m2)" in notice(["m2", "m1"], [], ["beta"], []).issue
 
 
 def test_outage_text_keeps_the_entries_out_of_credit() -> None:

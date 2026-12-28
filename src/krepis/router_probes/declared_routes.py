@@ -20,7 +20,7 @@ Weekly, and stateless. Two questions, both asked by the client that consumers us
 An answer without the declared shape, a refusal (400 or 422) of a capability, any refusal by a
 fallback and a wrong resolution are findings. Whatever else stops an answer leaves its item
 unmeasured: an empty answer, a lost connection or a busy provider says nothing about a declaration.
-An account without credit needs attention, but does not fail this check or send a duplicate alert.
+An account without credit is no fault. What it kept from being checked is named as without credit.
 """
 from __future__ import annotations
 
@@ -266,7 +266,7 @@ def examine(settings: RouterProbeSettings, run_id: str, stop: float) -> tuple[Ac
             account.find(item, str(exc), failing=True)
         except Exception as exc:  # noqa: BLE001 - no answer to grade: recorded as unmeasured
             if error_reason(exc)[0] == "payment_required":
-                account.find(item, "the provider account has no credit, so this was not checked")
+                account.no_credit(item)  # so this was not checked
             else:
                 account.unmeasured(item, cause(exc))
         else:
