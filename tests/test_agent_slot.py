@@ -562,7 +562,7 @@ def test_transport_errors_are_unknown_and_freshness_is_configured(tmp_path, depl
                                freshness=20) == "no fresh health from candidate"
 
 
-def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp_path):
+def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp_path, capsys):
     from krepis.agent_slot import metrics
 
     record = {"run_id": "assistant/sample", "verdict": "pass"}
@@ -579,6 +579,9 @@ def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp
     metrics.flush_metrics(tmp_path, window_at=window_at, store_row=rows.append)
     metrics.flush_metrics(tmp_path, window_at=window_at, store_row=rows.append)
     assert rows == [record] and not list(tmp_path.glob("*.json"))
+    # One line per window, and none for the failed try, so the log proves that a login can write.
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"event": "agent_slot_metrics", "status": "stored", "rows": 1}]
 
 
 def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp_path, settings, deployment, monkeypatch):
