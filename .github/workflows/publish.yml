@@ -105,6 +105,7 @@ jobs:
         id: agent
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}  # this job has no checkout for gh to read it from
           VERSION: ${{ matrix.version }}
         run: |
           set -euo pipefail
@@ -139,6 +140,7 @@ jobs:
         if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}  # this job has no checkout for gh to read it from
           VERSION: ${{ matrix.version }}
         run: gh release upload "v$VERSION" "$RUNNER_TEMP/krepis-agent.tgz"
 
