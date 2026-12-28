@@ -641,7 +641,7 @@ def test_transport_errors_are_unknown_and_freshness_is_configured(tmp_path, depl
                                freshness=20) == "no fresh health from candidate"
 
 
-def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp_path):
+def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp_path, capsys):
     from krepis.agent_slot import metrics
 
     record = {"run_id": "assistant/sample", "verdict": "pass"}
@@ -658,6 +658,9 @@ def test_metrics_outbox_retains_failed_writes_and_retries_in_the_same_window(tmp
     metrics.flush_metrics(tmp_path, window_at=window_at, store_row=rows.append)
     metrics.flush_metrics(tmp_path, window_at=window_at, store_row=rows.append)
     assert rows == [record] and not list(tmp_path.glob("*.json"))
+    # One line per window, and none for the failed try, so the log proves that a login can write.
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"event": "agent_slot_metrics", "status": "stored", "rows": 1}]
 
 
 def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp_path, settings, deployment, monkeypatch):
@@ -1570,6 +1573,11 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     assert run(morning, "b", "c") == (0, None, [(["c"], ["b"])])
     assert run(morning, "a", "d") == (0, None, [(["d"], ["a"])])
     assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
+    # A list too long for one run is not given whole again and again: each start takes the next part.
+    many = [f"m{n}" for n in range(job.NEW_ROWS + 1)]
+    assert run(morning + timedelta(days=2), *many) == (0, None, [(many[:-1], [])])
+    assert json.loads((inputs / "sweep.new.json").read_text())["later"] == 1
+    assert run(morning + timedelta(days=2), *many) == (0, None, [(many[-1:], many[:-1])])
     # A history that the container broke is started anew, and not a reason to stop for good.
     (inputs / "sweep.given.json").write_text("[" * 200_000)
     assert run(morning, "a") == (0, None, [(["a"], [])])
