@@ -32,10 +32,12 @@ PLAN_CALLERS = "KREPIS_CLAUDE_PLAN_CALLERS"
 PLAN_MODEL = "-plan"
 #: The `mode` of such a model. The scan and the products tell it by this and never by its name.
 PLAN_MODE = "claude-plan"
+#: The variable that gives request_scan the setting `plan_usage`.
+PLAN_USAGE = "KREPIS_PLAN_USAGE"
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
-                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", PLAN_CALLERS,
+                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", PLAN_CALLERS, PLAN_USAGE,
                           "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
 #: Starts the name of every variable that holds a provider's key. Not the provider's usual name: with
 #: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
@@ -109,6 +111,16 @@ class Listen(StrictModel):
     port: Annotated[int, Field(strict=True, ge=1, le=65535)]
 
 
+class PlanUsage(StrictModel):
+    """Where to read how much of each subscription is used, and how much may be. See plan_line."""
+
+    limits: UnitPath = Field(description="A TOML file whose table [x-usage-line] holds `percent` and `hours`: no new work"
+                             " starts above a straight line to that percentage, that many hours after the plan's week began.")
+    records: dict[Annotated[str, StringConstraints(pattern=r"^[a-z-]+$")],
+                  Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]] = Field(
+        min_length=1, description="By the mode of the plan's models, the object that the plan's meter writes.")
+
+
 class Router(StrictModel):
     user: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
     path: tuple[UnitPath, ...] = Field(min_length=1, description="PATH after the release's own bin.")
@@ -127,6 +139,8 @@ class Router(StrictModel):
     claude_plan_callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
         default=(), description="Names of the router keys whose Claude Code may pass its own Claude plan sign-in"
         " through /anthropic. Only they see the models of the plan in the model list. Nobody may while this is empty.")
+    plan_usage: Annotated[PlanUsage | None, Filled] = Field(
+        default=None, description="Without it the model list says nothing about the use of a plan, and no plan has a line.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
 
     @field_validator("environment")
@@ -157,6 +171,8 @@ class Router(StrictModel):
     def _the_plan_is_scanned_and_pays(self) -> Router:
         if self.claude_plan_callers and not self.scan_requests:
             raise PydanticCustomError("claude_plan_needs_scan_requests", "claude_plan_callers needs scan_requests: true")
+        if self.plan_usage and not self.scan_requests:
+            raise PydanticCustomError("plan_usage_needs_scan_requests", "plan_usage needs scan_requests: true")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
         if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
             raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")

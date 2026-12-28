@@ -33,9 +33,10 @@ from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
 
+from .plan_line import PlanLine
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import PLAN_CALLERS, PLAN_MODE
+from .settings import PLAN_CALLERS, PLAN_MODE, PLAN_USAGE, PlanUsage
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
@@ -54,6 +55,8 @@ PLAN_SIGN_IN = re.compile(rb"Bearer sk-ant-oat[\w-]+")
 CLAUDE_CODE = b"claude-cli/"
 NOT_THE_PLAN = "this route takes only Claude Code with a Claude plan's sign-in, for the callers in the router's config"
 PLAN_BY_AGENT = "a model of the Claude plan works only in Claude Code: start it with krepis-agent"
+MODELS = "/v1/models"
+LINE = PlanLine(PlanUsage.model_validate_json(os.environ[PLAN_USAGE])) if PLAN_USAGE in os.environ else None
 #: Read only: a Codex client asks for its models here.
 CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
@@ -132,6 +135,18 @@ def _with_error_kind(send: Send) -> Send:
     return sent
 
 
+async def _with_plan_usage(send: Send, line: PlanLine) -> Send:
+    """Say on the model list whether work may start on a plan. Only a caller that litellm lets in sees it."""
+    said = await asyncio.get_running_loop().run_in_executor(None, line.header)
+
+    async def sent(message: MutableMapping[str, object]) -> None:
+        if message["type"] == "http.response.start" and message["status"] == 200:
+            message["headers"] = [*cast("list[tuple[bytes, bytes]]", message.get("headers") or []), said]
+        await send(message)
+
+    return sent
+
+
 class _Gate:
     """Serve reads, administration and the scanned routes only. A read that litellm would pass on to a
     provider still meets the hook, which refuses its route."""
@@ -157,6 +172,8 @@ class _Gate:
         elif len(kinds) > 1 or not all(JSON.fullmatch(kind) for kind in kinds):
             status, message = 415, NOT_JSON
         else:
+            if path == MODELS and LINE:
+                send = await _with_plan_usage(send, LINE)
             return await self.app(scope, receive, _with_error_kind(send) if path in ORDINARY else send)
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
         await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
