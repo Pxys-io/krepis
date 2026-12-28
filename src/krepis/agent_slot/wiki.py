@@ -1,9 +1,8 @@
-"""Publish an agent's saved reports every hour and consolidate its wiki notes once a night (live `wiki`), with the
-push key never beside the model.
+"""Keep an agent's side of the shared wiki current (live `wiki`): every hour publish its saved reports and its own page
+and refresh the copy it reads, once a night consolidate its notes, with the push key never beside the model.
 
 The rendered `agent-wiki-<agent>.service` runs this on its hourly timer. Consolidation runs only in the hour
-`wiki.hour_utc`; the other hours publish reports, and an hour with neither (no `reports` in the Agens config) starts
-no container. Agens's `wiki consolidate` calls the model, then
+`wiki.hour_utc`. Agens's `wiki consolidate` calls the model, then
 scans, commits and pushes. Two bare repositories stand between it and the wiki's remote:
 
 * the **key repository**, `<wiki.key_repo>/wiki.git` on the host, outside every folder the live container mounts.
@@ -12,7 +11,7 @@ scans, commits and pushes. Two bare repositories stand between it and the wiki's
   The key steps never run git in it: they only fetch from it, and git's local fetch runs no hook of the source
   repository and ignores its `uploadpack.packObjectsHook` (protected configuration).
 
-One run makes up to four short-lived containers from the live image, in order:
+One run makes up to six short-lived containers from the live image, in order:
 
 1. `sync` (git only, deploy key, key repository only): on the first run, or after a clone that never finished, it
    clones the key repository into a temporary folder and renames it into place. Every run fetches the remote's main
@@ -23,16 +22,23 @@ One run makes up to four short-lived containers from the live image, in order:
    it is missing or broken, then runs `agens wiki consolidate`, which pushes to the mirror.
    `publish` runs before it when the Agens config has `reports`, with no credentials at all: the same mounts and the
    same mirror step, then `agens wiki publish-reports`, which commits only reports/<author>/ and pushes to the mirror.
+   `page` does the same with `agens wiki publish-expert` when the agent left its own page at `<bash.workdir>/PAGE`
+   (`wiki.page_stale_after_s`): it commits only experts/<agent>/index.md. The file goes once it is published, so a
+   person's later edit of the page is never overwritten, and one that is still there was refused.
 3. `push` (git only, deploy key; key repository read-write, mirror read-only): fast-forwards the key repository to
    the mirror, then pushes its main to the remote with hooks off. It runs whenever step 1 succeeded, so a commit
    that a failed push left behind goes out the next night.
+4. `refresh` (no credentials, the same mounts as `publish`): `agens wiki sync`, so the copy that the agent reads holds
+   what others pushed within the hour, pages merged by hand among them. For one agent of the host (`snapshot`) it also
+   scans that copy with the wiki's own rules, and the host then stores its pages as SNAPSHOT for the console to show.
 
 Key steps run git with `core.hooksPath=/dev/null` and no system config. The credentials sit on a per-step ramfs,
 written before and removed after each step whatever the outcome. The unit's stop hook removes them after a killed
 run. SSH trusts only the host keys in `wiki.known_hosts`.
 
-A run publishes its record: `ok`, or `attention` when Agens reports notes waiting longer than `wiki.stale_after_s`.
-An `attention` run also exits non-zero (`wiki_notes_stale`), so it pages like any failure. A failure prints one
+A run publishes its record: `ok`, or `attention` when Agens reports notes waiting longer than `wiki.stale_after_s`
+or the agent's own page was last published longer than `wiki.page_stale_after_s` ago, or never.
+An `attention` run also exits non-zero (`wiki_notes_stale`, `wiki_page_stale`), so it pages like any failure. A failure prints one
 structured line with a fixed reason and exits non-zero, and the unit's `failure_page` stop hook pages.
 Standards considered: a GitHub App token over HTTPS (the wiki's main takes direct pushes only from a deploy key)
 and Agens holding the key itself (the model step would run beside it)."""
@@ -40,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -49,7 +56,7 @@ from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import lead, network, secret_files, slot
+from . import agent_folder, lead, network, secret_files, slot
 from .job import agens_line
 
 if TYPE_CHECKING:
@@ -61,11 +68,19 @@ if TYPE_CHECKING:
 MIRROR = "wiki.git"
 #: The deploy key and known hosts file names on the step's ramfs.
 KEY, KNOWN_HOSTS = "WIKI_DEPLOY_KEY", "KNOWN_HOSTS"
-STEPS = ("sync", "publish", "consolidate", "push")
+STEPS = ("sync", "publish", "page", "consolidate", "push", "refresh")
+#: The agent's own page, relative to its work folder, as its job leaves it to be published.
+PAGE = "expert/index.md"
+#: Agens writes the page it published here, relative to the state directory: its age is the time since the last one.
+PUBLISHED = "expert"
+#: The console's copy of the wiki, a key beside the check records.
+SNAPSHOT = "wiki/snapshot.json"
+#: One page of the snapshot. Agens keeps a page of its own under 64 KiB and a shared one under 4.
+PAGE_BYTES = 1024 * 1024
 #: A git step talks to one remote; consolidation makes one model call per inbox.
 GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
-UNIT_LIMIT_S = 3 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
+UNIT_LIMIT_S = 5 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 
 # Each script takes its paths and remote as positional arguments, never spliced into the text. A repository that is
 # missing, or not one with a main branch (a clone that never finished), is made anew in a temporary folder renamed
@@ -129,6 +144,21 @@ for try in 1 2 3; do
   follow "$repo" refs/remotes/origin/main
 done
 exit 1"""
+#: Publishes the file if there is one, and then removes it. A refused page stays for the next run.
+TAKE = """set -e
+file=$1
+shift
+[ -f "$file" ] && [ ! -L "$file" ] || exit 0
+"$@"
+rm -f "$file\""""
+#: `wiki sync`, then the secret scan of every page under its own path, then the commit that the copy is at.
+SHOW = """set -e
+work=$1 rules=$2
+shift 2
+"$@"
+gitleaks dir --redact --no-banner --log-level error --exit-code 4 --config "$rules" "$work" >/dev/null 2>&1 || exit 4
+git -C "$work" log -1 --format='{"commit":"%H","committed_at":"%cI"}'"""
+SCAN_REFUSED = 4
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
 DIVERGED = 3
@@ -195,15 +225,48 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
     return paths[0], paths[1]
 
 
+def page_entry(path: str, text: str) -> dict[str, str]:
+    """One page as the console shows it. An agent's own page has no front matter: its title and check date stand in."""
+    front, body = "", text
+    if text.startswith("---\n"):
+        front, _, body = text[4:].partition("\n---\n")
+    head = dict(line.split(": ", 1) for line in front.splitlines() if ": " in line)
+    title, checked = (re.search(pattern, body, re.MULTILINE) for pattern in (r"^# (.+)$", r"^Last checked: (\S+)$"))
+    return {"path": path, "name": head.get("name") or (title[1] if title else path),
+            "description": head.get("description", ""),
+            "updated": head.get("updated") or (checked[1] if checked else ""), "body": body}
+
+
+def pages(root: Path, *below: str) -> list[dict[str, str]]:
+    """Every shared page and every agent's own, sorted by path, from the copy under the state folder `root`. No link in
+    it is followed: the wiki's pages come from outside the host."""
+    found: list[dict[str, str]] = []
+
+    def take(*folder: str) -> list[str]:
+        fd = agent_folder.open_folder(root, *below, *folder)
+        try:
+            names = os.listdir(fd)
+            found.extend(page_entry("/".join([*folder, name]), agent_folder.read(fd, name, PAGE_BYTES).decode())
+                         for name in names if name.endswith(".md"))
+            return [name for name in names if not name.endswith(".md")]
+        finally:
+            os.close(fd)
+
+    if "experts" in take():
+        for agent in take("experts"):
+            _ = take("experts", agent)
+    return sorted(found, key=lambda page: page["path"])
+
+
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Runner,
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
-        identity: Callable[[str], tuple[int, int]] | None = None) -> tuple[int, dict[str, object]]:
+        identity: Callable[[str], tuple[int, int]] | None = None, snapshot: bool = False) -> tuple[int, dict[str, object]]:
     """One hour's run: its exit status and the structured line `main` prints."""
     wiki = deployment.wiki
     event: dict[str, object] = {"event": "agent_wiki", "agent": agent, "check_id": check_id(agent)}
 
-    def failed(reason: str, **detail: object) -> tuple[int, dict[str, object]]:
+    def failed(reason: object, **detail: object) -> tuple[int, dict[str, object]]:
         return 1, {**event, "outcome": "error", "reason": reason, **detail}
 
     if wiki is None:
@@ -233,8 +296,13 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     except (OSError, ValueError):
         return failed("wiki_not_configured")
     consolidating, publishing = now.hour == wiki.hour_utc, publish_reports(config)
-    if not consolidating and not publishing:
-        return 0, {**event, "outcome": "skipped"}
+    state, copy = Path(sources[state_dir]), PurePosixPath(repo_path).relative_to(state_dir).parts
+    rules = str(cast(dict[str, object], config["wiki"]).get("secret_scan_config"))
+    bash = config.get("bash")
+    workdir = cast(dict[str, object], bash).get("workdir") if isinstance(bash, dict) else None
+    page = f"{workdir}/{PAGE}"
+    if wiki.page_stale_after_s is not None and not isinstance(workdir, str):
+        return failed("wiki_not_configured")
     uid, gid = (identity or lead.account)(deployment.account)
     mirror = f"{state_dir}/{MIRROR}"
     try:
@@ -289,22 +357,49 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         # git's own words go in the journal line only: the published envelope carries codes, never free text.
         if synced.returncode != 0:
             return failed("wiki_sync_failed", exit_code=synced.returncode, git_error=slot.error_lines(synced)[:400])
-        published = step("publish", {}, [*shell, MERGE, "publish", KEY_REPO_MOUNT, mirror, repo_path, *entrypoint,
-                                          "wiki", "publish-reports", "--config", deployment.config_target,
-                                          "--run-id", run_id],
-                         GIT_TIMEOUT_S, [*live_volumes, key_ro], {"HOME": "/tmp"}) if publishing else None
-        merged = step("consolidate", wiki.secrets,
-                      [*shell, MERGE, "consolidate", KEY_REPO_MOUNT, mirror, repo_path, *entrypoint, "wiki",
-                       "consolidate", "--config", deployment.config_target, "--run-id", run_id],
-                      CONSOLIDATE_TIMEOUT_S, [*live_volumes, key_ro], {"HOME": "/tmp"}) if consolidating else None
+
+        def agens(name: str, *arguments: str, within: tuple[str, ...] = (), secrets: dict[str, str] | None = None,
+                  timeout: int = GIT_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+            """One `agens wiki` command on a copy of the key repository's main, run by the shell script `within`."""
+            return step(name, secrets or {}, [*shell, MERGE, name, KEY_REPO_MOUNT, mirror, repo_path, *within,
+                                              *entrypoint, "wiki", *arguments],
+                        timeout, [*live_volumes, key_ro], {"HOME": "/tmp"})
+
+        configured = ("--config", deployment.config_target)
+        published = agens("publish", "publish-reports", *configured, "--run-id", run_id) if publishing else None
+        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--file", page, "--scan-config",
+                      rules, "--out", f"{state_dir}/{PUBLISHED}", "--run-id", run_id,
+                      within=("/bin/sh", "-c", TAKE, "page", page)) if wiki.page_stale_after_s is not None else None
+        merged = agens("consolidate", "consolidate", *configured, "--run-id", run_id, secrets=wiki.secrets,
+                       timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
         pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
+        refreshed = agens("refresh", "sync", *configured,
+                          within=("/bin/sh", "-c", SHOW, "refresh", repo_path, rules) if snapshot else ())
     except Refused as refused:
         return failed(refused.code, **refused.detail)
+    # Read and stored whatever the other steps came to, so one refused page never holds back what the console shows.
+    unshown: dict[str, object] | None = None
+    if refreshed.returncode != 0:
+        unshown = {"reason": "wiki_snapshot_refused" if refreshed.returncode == SCAN_REFUSED else "wiki_refresh_failed",
+                   "exit_code": refreshed.returncode, "agens": agens_line(refreshed.stdout)}
+    elif snapshot and pushed.returncode == 0:
+        try:
+            at, shown = agens_line(refreshed.stdout) or {}, pages(state, *copy)
+            s3.put_object(Bucket=settings.bucket, Key=settings.check_path(SNAPSHOT), ContentType="application/json",
+                          Body=json.dumps({"schema": 1, "commit": at["commit"], "committed_at": at["committed_at"],
+                                           "generated_at": now.isoformat(), "pages": shown}).encode())
+            event["pages"] = len(shown)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            unshown = {"reason": "wiki_snapshot_failed", "error_type": type(error).__name__}
     # A failed publish leaves its reports in the outbox for the next hour; consolidation and the push still ran.
     reported = agens_line(published.stdout) if published is not None else None
     if published is not None and published.returncode != 0:
         return failed("wiki_publish_failed", exit_code=published.returncode, agens=reported)
+    event["page"] = paged is not None and agens_line(paged.stdout) is not None
+    # A refused page stays where the agent's next job finds it; last time's stays in the wiki.
+    if paged is not None and paged.returncode != 0:
+        return failed("wiki_page_refused", exit_code=paged.returncode, agens=agens_line(paged.stdout))
     finished = agens_line(merged.stdout) if merged is not None else None
     if merged is not None and merged.returncode != 0:
         return failed("wiki_consolidate_failed", exit_code=merged.returncode, agens=finished)
@@ -312,12 +407,14 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         return failed("wiki_mirror_diverged")
     if pushed.returncode != 0:
         return failed("wiki_push_failed", exit_code=pushed.returncode, git_error=slot.error_lines(pushed)[:400])
+    if unshown is not None:
+        return failed(**unshown)
     published_count = reported.get("published") if reported is not None else None
     if merged is None:
         # The nightly record covers the job; an hourly run that fails pages through the unit's stop hook.
-        if type(published_count) is not int:
+        if publishing and type(published_count) is not int:
             return failed("wiki_result_unread")
-        return 0, {**event, "outcome": "ok", "mode": "reports", "published": published_count}
+        return 0, {**event, "outcome": "ok", "mode": "hourly", "published": published_count}
     # Agens reports null when no note waits. A missing line or field is unknown, never healthy.
     if finished is None or "oldest_pending_seconds" not in finished:
         return failed("wiki_result_unread")
@@ -325,20 +422,31 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     if pending is not None and type(pending) is not int:
         return failed("wiki_result_unread")
     age = pending or 0
-    status = "attention" if age > wiki.stale_after_s else "ok"
+    late = [] if age <= wiki.stale_after_s else [("wiki_notes_stale", "notes waiting past the limit")]
+    findings = [{"key": "oldest_pending_seconds", "detail": str(age)}]
+    if wiki.page_stale_after_s is not None:
+        # Agens rewrites its copy at each publication, a page without a change included.
+        try:
+            page_age = int(now.timestamp() - (state / PUBLISHED / f"{agent}.md").lstat().st_mtime)
+        except OSError:
+            page_age = None
+        findings.append({"key": "page_age_seconds", "detail": "never published" if page_age is None else str(page_age)})
+        if page_age is None or page_age > wiki.page_stale_after_s:
+            late.append(("wiki_page_stale", "its own page is out of date"))
+    status = "attention" if late else "ok"
     from .publish_agens_health import publish_envelope
 
     try:
         envelope = build(check_id=check_id(agent), label=label(agent), status=status,
-                         summary=f"{label(agent)}: {'notes waiting past the limit' if status != 'ok' else 'done'}",
+                         summary=f"{label(agent)}: {', '.join(text for _, text in late) or 'done'}",
                          cadence_minutes=24 * 60,
-                         findings=[{"key": "oldest_pending_seconds", "detail": str(age)}], now=now)
+                         findings=findings, now=now)
         publish_envelope(s3, settings, check_id(agent), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         return failed("publish_failed", error_type=type(error).__name__)
-    if status != "ok":
+    if late:
         # The record says attention; the exit status makes the stop hook page, since a backlog waits for a person.
-        return failed("wiki_notes_stale", oldest_pending_seconds=age, verdict_published=True)
+        return failed(late[0][0], oldest_pending_seconds=age, verdict_published=True)
     return 0, {**event, "outcome": "ok", "status": status, "oldest_pending_seconds": age,
                "commits": finished.get("commits"), "published": published_count}
 
@@ -376,7 +484,8 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
                        resolve=partial(secret_files.ssm_secret, region=settings.region),
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),
                        release=partial(secret_files.unmount, binary=settings.umount),
-                       s3=store, build=build, now=datetime.now(timezone.utc))
+                       s3=store, build=build, now=datetime.now(timezone.utc),
+                       snapshot=args.agent == min(name for name, live in agents.items() if live.wiki is not None))
     failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
                                      unit="wiki", s3=store, build=build)
     print(json.dumps(line, sort_keys=True))

@@ -381,7 +381,7 @@ WantedBy=timers.target
 
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
+    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports, its page and a refresh hourly, consolidation in `wiki.hour_utc`,
     in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
     service = f"""[Unit]
@@ -403,7 +403,7 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Publish agent {agent}'s reports hourly and consolidate its wiki notes nightly
+Description=Publish agent {agent}'s reports and page hourly and consolidate its wiki notes nightly
 X-DeadManStaleness={duration(2 * 24 * 3600)}
 
 [Timer]

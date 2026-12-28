@@ -111,7 +111,8 @@ class LeadSettings(StrictModel):
 
 
 class WikiSettings(StrictModel):
-    """Hourly report publishing and nightly consolidation of the agent's wiki notes (`krepis.agent_slot.wiki`), in containers of its own: the deploy
+    """The agent's side of the shared wiki: hourly publishing and refresh, nightly consolidation of its notes
+    (`krepis.agent_slot.wiki`), in containers of its own: the deploy
     key goes only to the git steps, never to the step that calls the model."""
 
     #: The wiki's SSH remote, whose main branch takes this deploy key's direct pushes.
@@ -133,6 +134,9 @@ class WikiSettings(StrictModel):
     minute: Annotated[int, Field(strict=True, ge=0, le=59)] = 23
     #: Notes waiting longer than this turn the record to attention.
     stale_after_s: Annotated[int, Field(strict=True, ge=3600)] = 36 * 3600
+    #: Set for an agent that keeps a page of its own (a job of its writes `wiki.PAGE`): one published longer ago than
+    #: this turns the record to attention.
+    page_stale_after_s: Annotated[int, Field(strict=True, ge=24 * 3600)] | None = None
 
 
 class StateBackupSettings(StrictModel):

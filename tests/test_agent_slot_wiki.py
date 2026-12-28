@@ -67,7 +67,7 @@ def runner(config, mounts, codes=None, finished=None, errors=None):
     return calls, seen, command
 
 
-def go(setup, command, hour=9):
+def go(setup, command, hour=9, **options):
     settings, deployment, _, mounts = setup
     published = []
 
@@ -86,7 +86,7 @@ def go(setup, command, hour=9):
                             resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
                             build=lambda **kwargs: {"status": kwargs["status"]},
                             now=datetime(2026, 12, 27, hour, 23, tzinfo=timezone.utc), mounts=str(mounts),
-                            identity=lambda _: (os.getuid(), os.getgid()))
+                            identity=lambda _: (os.getuid(), os.getgid()), **options)
     return status, line, published
 
 
@@ -101,8 +101,8 @@ def test_the_deploy_key_reaches_only_the_git_steps_never_the_step_that_calls_the
     status, line, published = go(setup, command)
     assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
     assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "consolidate": ["ROUTER_KEY"],
-                    "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
-    sync, merge, push = runs(calls)
+                    "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "refresh": []}
+    sync, merge, push, _ = runs(calls)
     assert sync[sync.index("sha256:abc") + 3:] == ["sync", wiki.KEY_REPO_MOUNT, WIKI.remote]
     assert merge[-6:] == ["wiki", "consolidate", "--config", "/etc/agent/config.json", "--run-id",
                           "2026-12-27T09:23:00Z"]
@@ -146,7 +146,7 @@ def test_a_failed_consolidation_still_pushes_what_the_mirror_already_holds(setup
     calls, _, command = runner(config, mounts, codes={"consolidate": 1}, finished={"status": "failed"})
     status, line, _ = go(setup, command)
     assert (status, line["reason"], line["agens"]["status"]) == (1, "wiki_consolidate_failed", "failed")
-    assert len(runs(calls)) == 3
+    assert len(runs(calls)) == 4
 
 
 def test_notes_waiting_past_the_limit_turn_the_record_to_attention_and_page(setup):
@@ -168,24 +168,102 @@ def test_a_working_copy_or_inbox_outside_the_state_folder_or_in_the_mirror_is_re
         wiki.wiki_paths({"wiki": paths}, "/var/lib/agent")
 
 
-def test_reports_publish_every_hour_with_no_credentials_and_an_hour_with_nothing_to_do_starts_no_container(setup):
+def test_reports_publish_every_hour_with_no_credentials(setup):
     """Reports linked in Slack must resolve within the hour; the publish step never holds the router or deploy key."""
     _, _, config, mounts = setup
-    calls, _, command = runner(config, mounts)
-    assert go(setup, command, hour=10)[:2] == (0, {"event": "agent_wiki", "agent": AGENT,
-                                                   "check_id": wiki.check_id(AGENT), "outcome": "skipped"})
-    assert runs(calls) == []
     config.write_text(json.dumps({"wiki": {"repo_path": "/var/lib/agent/wiki", "inbox_path": "/var/lib/agent/notes"},
                                   "reports": {"outbox_path": "/var/lib/agent/reports-outbox"}}))
     calls, seen, command = runner(config, mounts)
     status, line, published = go(setup, command, hour=10)
-    assert (status, line["mode"], line["published"], published) == (0, "reports", 2, [])
-    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "publish": [], "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
+    assert (status, line["mode"], line["published"], published) == (0, "hourly", 2, [])
+    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "publish": [], "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"],
+                    "refresh": []}
     assert runs(calls)[1][-6:-2] == ["wiki", "publish-reports", "--config", "/etc/agent/config.json"]
     # In the consolidation hour both run, publish first; a failed publish still lets the push carry what is ready.
     calls, seen, command = runner(config, mounts, codes={"publish": 1})
     status, line, _ = go(setup, command)
-    assert (status, line["reason"], list(seen)) == (1, "wiki_publish_failed", ["sync", "publish", "consolidate", "push"])
+    assert (status, line["reason"], list(seen)) == (
+        1, "wiki_publish_failed", ["sync", "publish", "consolidate", "push", "refresh"])
+
+
+@pytest.fixture
+def paged(setup, tmp_path):
+    """An agent that keeps a page of its own, with its state folder on disk."""
+    settings, deployment, config, mounts = setup
+    config.write_text(json.dumps({"wiki": {"repo_path": "/var/lib/agent/wiki", "inbox_path": "/var/lib/agent/notes",
+                                           "secret_scan_config": "/etc/agent/role/rules.toml"},
+                                  "bash": {"workdir": "/var/lib/agent/work"}}))
+    wiki_settings = deployment.wiki.model_copy(update={"page_stale_after_s": 10 * 86400})
+    state = tmp_path / "srv-state"
+    (state / "wiki" / "experts" / AGENT).mkdir(parents=True)
+    (state / "wiki" / "index.md").write_text("---\nname: index\ndescription: Every page\nupdated: 2026-12-26\n---\n- one\n")
+    (state / "wiki" / "experts" / AGENT / "index.md").write_text("# My field\nLast checked: 2026-12-27\n\n## My view\n")
+    return (settings, deployment.model_copy(update={"wiki": wiki_settings}), config, mounts), state
+
+
+def on_disk(command, state):
+    """The podman stand-in, with the state folder on disk and the refresh step's last line."""
+    def run(argv, *, timeout):
+        result = command(argv, timeout=timeout)
+        result.stdout = result.stdout.replace("/srv/state", str(state))
+        if any(part.endswith("-refresh") for part in argv) and argv[1] == "run":
+            result.stdout = '{"commit": "c0ffee", "committed_at": "2026-12-27T08:00:00Z"}\n'
+        return result
+    return run
+
+
+def test_a_refused_own_page_pages_and_still_lets_the_console_s_copy_through(paged):
+    setup, state = paged
+    calls, seen, command = runner(*setup[2:], codes={"page": 1})
+    status, line, stored = go(setup, on_disk(command, state), hour=10, snapshot=True)
+    assert (status, line["reason"], seen["page"]) == (1, "wiki_page_refused", [])
+    page = next(argv for argv in runs(calls) if "publish-expert" in argv)
+    assert page[page.index("--file") + 1] == f"/var/lib/agent/work/{wiki.PAGE}"
+    assert stored == [{"schema": 1, "commit": "c0ffee", "committed_at": "2026-12-27T08:00:00Z",
+                       "generated_at": "2026-12-27T10:23:00+00:00", "pages": [
+        {"path": f"experts/{AGENT}/index.md", "name": "My field", "description": "", "updated": "2026-12-27",
+         "body": "# My field\nLast checked: 2026-12-27\n\n## My view\n"},
+        {"path": "index.md", "name": "index", "description": "Every page", "updated": "2026-12-26", "body": "- one\n"}]}]
+
+
+@pytest.mark.parametrize("code", [wiki.SCAN_REFUSED, 0])
+def test_a_page_with_a_secret_or_a_link_out_of_the_wiki_never_reaches_the_console(paged, code):
+    setup, state = paged
+    if code == 0:
+        (state / "outside").write_text("private")
+        (state / "wiki" / "link.md").symlink_to(state / "outside")
+    _, _, command = runner(*setup[2:], codes={"refresh": code})
+    status, line, stored = go(setup, on_disk(command, state), hour=10, snapshot=True)
+    assert (status, line["reason"], stored) == (1, "wiki_snapshot_refused" if code else "wiki_snapshot_failed", [])
+
+
+@pytest.mark.parametrize("days", [None, 11, 1])
+def test_an_own_page_that_was_not_published_in_time_turns_the_night_s_record_to_attention(paged, days):
+    setup, state = paged
+    if days is not None:
+        (state / wiki.PUBLISHED).mkdir()
+        copy = state / wiki.PUBLISHED / f"{AGENT}.md"
+        copy.write_text("page")
+        then = datetime(2026, 12, 27, 9, 23, tzinfo=timezone.utc).timestamp() - days * 86400
+        os.utime(copy, (then, then))
+    _, _, command = runner(*setup[2:])
+    status, line, stored = go(setup, on_disk(command, state))
+    fresh = days == 1
+    assert (status, line.get("reason"), stored) == (
+        int(not fresh), None if fresh else "wiki_page_stale", [{"status": "ok" if fresh else "attention"}])
+
+
+def test_the_own_page_goes_once_it_is_published_and_stays_when_it_was_refused(tmp_path):
+    """Published again every hour, an old file would undo a person's edit of the page."""
+    page = tmp_path / "index.md"
+
+    def take(*command):
+        return subprocess.run(["sh", "-c", wiki.TAKE, "page", str(page), *command], check=False).returncode
+
+    assert take("false") == 0  # no page waits
+    page.write_text("page")
+    assert (take("false"), page.exists()) == (1, True)
+    assert (take("true"), page.exists()) == (0, False)
 
 
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
