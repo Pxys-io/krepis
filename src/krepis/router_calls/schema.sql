@@ -25,4 +25,5 @@ CREATE TABLE IF NOT EXISTS {table} (
     scan_failed boolean,              -- true when the scan could not finish
     PRIMARY KEY (request_id, started_at)
 );
+-- No ALTER here: even one that changes nothing waits for every reader, and each run would.
 CREATE INDEX IF NOT EXISTS {name}_started_at ON {table} (started_at);
