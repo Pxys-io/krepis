@@ -180,7 +180,7 @@ def ask_capability(name: str, mid: str, settings: RouterProbeSettings) -> None:
     try:
         choice, cut_off = chat_answer(spec, ask(spec, QUESTION, timeout=settings.request_timeout_s, extra=capability.extra))
     except Exception as exc:
-        if http_status_of(exc) in (400, 422):
+        if http_status_of(exc) in (400, 422) and error_reason(exc)[0] != "payment_required":
             raise Finding(f"declared, but refused: {cause(exc)}") from exc
         raise
     if not capability.shown(choice.message):

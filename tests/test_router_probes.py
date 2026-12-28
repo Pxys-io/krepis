@@ -666,11 +666,24 @@ def test_an_empty_account_is_named_without_an_alert_and_lands_as_rows(tmp_path):
     assert f"fd/hosts/ec2/runs/{NOW:%Y%m%dT%H%M%SZ}.json" in rec.objects
 
 
+def test_a_key_that_a_provider_refuses_is_told_once_with_its_models_and_what_to_do(tmp_path):
+    three = {**REGISTRY, "models": [*REGISTRY["models"], {**REGISTRY["models"][1], "id": "beta-2"}, {**REGISTRY["models"][1], "id": "beta-3"}]}
+    offered = ["alpha", "beta", "beta-2", "beta-3", "chaos"]
+    # beta-3 was called a moment ago, so the router refuses it by itself.
+    _, _, rec = _funded(tmp_path, offered, {"beta": "unauthorized", "beta-2": "unauthorized", "beta-3": "cooled_down"}, registry=three)
+    [(text, sent)] = rec.alerts
+    assert (sent["severity"], sent["condition"]) == ("WARNING", "router-funded-depth:WARNING:key:p2")
+    assert "p2 refuses our key (beta, beta-2)" in text and "new key at p2" in sent["action"]
+    # One model that the key may not use is no refused key.
+    _, _, rec = _funded(tmp_path, offered, {"beta": "unauthorized"}, registry=three)
+    assert not rec.alerts and "beta" in {f["key"] for f in rec.checks[0]["findings"]}
+
+
 def test_group_with_no_servable_member_is_critical(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"})
     assert (record["status"], code) == ("error", EXIT_FINDING)
     [(text, sent)] = rec.alerts
-    assert sent["condition"] == "router-funded-depth:CRITICAL:low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
+    assert sent["condition"] == "router-funded-depth:CRITICAL:key:p1,low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
 
 
 def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_path, monkeypatch):
@@ -1985,6 +1998,13 @@ def test_an_account_without_credit_is_named_and_is_no_fault(declared, status, me
     code, found, rec = declared.run()
     assert (code, rec.checks[0]["status"], rec.alerts, found) == (0, "ok", [], {})
     assert rec.checks[0]["extra"]["coverage"]["no_credit"] == sorted(items)
+
+
+def test_a_provider_that_calls_an_empty_account_a_bad_request_does_not_make_a_declaration_wrong(declared):
+    _on("edge", lambda body: (400, {"error_message": "insufficient balance"}))(declared)
+    code, found, rec = declared.run()
+    assert (code, found) == (0, {})
+    assert rec.checks[0]["extra"]["coverage"]["no_credit"] == sorted([TOOL_ITEM, JSON_ITEM])
 
 
 def test_a_fallback_that_is_refused_for_another_reason_still_fails(declared):
