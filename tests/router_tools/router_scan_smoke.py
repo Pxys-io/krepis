@@ -152,7 +152,7 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three", "own-plan"], "keywords": {
         name: {"offers": "a/" + name, "versions": [{"model": model, "offered_as": "a/" + name, "since": date(2026, 1, 1)}]}
         for name, model in (("two", "two"), ("gpt", "responses/six"))}, "models": [
-        {"id": "gpt", "name": "GPT (API)", "provider": "openai", "model": "responses/six", "status": "unavailable", "route": "egress_proxy"},
+        {"id": "gpt", "name": "GPT (API)", "provider": "openai", "model": "responses/six", "status": "active", "route": "egress_proxy"},
         *({"id": name, "name": name.title() + " (API)", "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
@@ -260,7 +260,7 @@ with tempfile.TemporaryDirectory() as folder:
         check(answer.headers.get("krepis-plan-usage") == said, f"the list says how the plan stands to a caller with a key: {answer.status_code}")
     named = {row["id"]: (row["display_name"], row["description"]) for row in requests.get(
         f"{address}/v1/models", headers={**MASTER, "anthropic-version": "2023-06-01"}, timeout=60).json()["data"] if "description" in row}
-    check(named == {"two": ("Two (API)", "two"), "two-plan": ("Two (subscription)", "two")}, f"a person can choose only a name, with its version: {named}")
+    check(named == {"gpt": ("GPT (API)", "gpt"), "two": ("Two (API)", "two"), "two-plan": ("Two (subscription)", "two")}, f"a person can choose only a name, with its version: {named}")
     [(version, deployment)] = [(row["litellm_params"]["model"], row["model_info"]["id"]) for row in requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
                  if row["model_name"] == "two-plan"]
     check(version == "anthropic/claude-plan/two", f"it names its version: {version}")
@@ -287,7 +287,7 @@ with tempfile.TemporaryDirectory() as folder:
         names = {row.get("id") or row["model_name"] for row in requests.get(address + path, headers=MASTER, timeout=60).json()["data"]}
         check({"two", "own-plan"} <= names and "two-plan" not in names and "gpt-plan" in names, f"{path} hides a plan from another plan's caller: {names}")
     listed = {row["id"]: row.get("mode") for row in requests.get(f"{address}/v1/models", headers=MASTER, timeout=60).json()["data"]}
-    check(listed["gpt-plan"] == "chatgpt-plan" and "gpt" not in listed, f"a ChatGPT plan's model is there while its API is not: {listed}")
+    check(listed["gpt-plan"] == "chatgpt-plan", f"a ChatGPT plan's model is there: {listed}")
     status = requests.post(f"{address}/v1/chat/completions", json={**ask, "model": "gpt-plan"}, headers=MASTER, timeout=60).status_code
     check(status == 400 and not received, f"and works only through krepis-agent: {status}")
     status = requests.get(f"{address}/v1/models/two-plan", headers=MASTER, timeout=60).status_code

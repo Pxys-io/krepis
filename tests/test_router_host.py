@@ -470,16 +470,15 @@ def test_a_plan_model_never_takes_the_name_of_another_model(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(("callers", "offered"), [
     ({}, {}),
-    ({"claude_plan_callers": ["builder"]}, {"claude-on-plan": ("claude-plan", "anthropic/claude-plan/v"),
-                                            "claude-unfunded-plan": ("claude-plan", "anthropic/claude-plan/w")}),
-    ({"chatgpt_plan_callers": ["builder"]}, {"gpt-unfunded-plan": ("chatgpt-plan", "openai/chatgpt-plan/x")}),
+    ({"claude_plan_callers": ["builder"]}, {"claude-on-plan": ("claude-plan", "anthropic/claude-plan/v")}),
+    ({"chatgpt_plan_callers": ["builder"]}, {"gpt-on-plan": ("chatgpt-plan", "openai/chatgpt-plan/x")}),
 ], ids=["no plan", "claude", "chatgpt"])
-def test_a_plan_offers_the_models_that_its_own_provider_serves_also_while_our_account_has_no_credit(
+def test_a_plan_offers_the_live_models_that_its_own_provider_serves(
     tmp_path: Path, callers: dict[str, list[str]], offered: dict[str, tuple[str, str]],
 ) -> None:
-    rows = (("claude-on", "anthropic", "v", "active"), ("claude-unfunded", "anthropic", "w", "unavailable"),
-            ("claude-resold", "anthropic", "anthropic/v", "active"), ("gpt-unfunded", "openai", "responses/x", "unavailable"),
-            ("claude-gone", "anthropic", "z", "deprecated"), ("another", "deepinfra", "y", "active"))
+    rows = (("claude-on", "anthropic", "v", "active"), ("claude-off", "anthropic", "w", "unavailable"),
+            ("claude-resold", "anthropic", "anthropic/v", "active"), ("gpt-on", "openai", "responses/x", "active"),
+            ("another", "deepinfra", "y", "active"))
 
     def named(doc: Any, _: Path) -> None:
         doc["models"] += [{"id": name, "name": f"{name.title()} (API)", "model": model, "provider": provider, "route": "egress_proxy", "status": status}
@@ -490,8 +489,7 @@ def test_a_plan_offers_the_models_that_its_own_provider_serves_also_while_our_ac
     config = release(tmp_path, _set("router", **callers))
     _registry(named)(config.parent)
     served = yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]
-    assert {"claude-on", "claude-resold", "another"} <= {row["model_name"] for row in served}
-    assert "gpt-unfunded" not in {row["model_name"] for row in served}
+    assert {"claude-on", "claude-resold", "gpt-on", "another"} <= {row["model_name"] for row in served}
     assert {row["model_name"]: (row["model_info"]["mode"], row["litellm_params"]["model"])
             for row in served if row["model_name"].endswith("-plan")} == offered
 

@@ -220,24 +220,22 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
 
 def _name_models(registry: Path, served: list[dict[str, object]], plans: Collection[str]) -> list[dict[str, object]]:
     """Name each keyword's entry for a person who chooses a model, and return each model that one of *plans* has
-    again, for the plan's own program. litellm shows `display_name` and `description` in the model list that it gives a caller with an
-    `anthropic-version` header. Only a keyword has a description, which is the version it runs, so a list for a person
-    leaves out what has none: groups, and names with a version in them.
+    again, for the plan's own program. litellm shows `display_name` and `description` in the model list that it gives a
+    caller with an `anthropic-version` header. Only a keyword has a description, which is the version it runs, so a list
+    for a person leaves out what has none: groups, and names with a version in them.
 
     `mode` tells the caller to start krepis-agent for a plan's model, and the entry names the version that the program then
     asks for. Its address leads nowhere, so neither a call that gets past the scan's refusal, as a fallback does, nor
-    litellm's own health check reaches a provider. A keyword that is `unavailable` stays on its plan: that says how the
-    account behind our key stands, and a plan is switched off by naming no caller for it."""
+    litellm's own health check reaches a provider."""
     document = model_registry.load_registry(registry)
-    offered = list[dict[str, object]]()
+    live, offered = document.live_models, list[dict[str, object]]()
     entries = {row["model_name"]: row for row in served}
     for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items():
-        model = document.models.get(name) or {}
-        if model.get("status") not in {"active", "unavailable"}:
+        if not (model := live.get(name)):
             continue
         version, title = model_registry.Keyword.model_validate(entry).versions[0], str(model["name"])
         info: dict[str, object] = {"display_name": title, "description": version.offered_as.rpartition("/")[2]}
-        if row := entries.get(name):  # none while it is out of use or its provider has no key
+        if row := entries.get(name):  # none while its provider has no key, which a plan does not need
             row["model_info"] = {**cast("dict[str, object]", row.get("model_info") or {}), **info}
         # litellm's word for the API that OpenAI's newer models speak, and no part of their name.
         asked = version.model.removeprefix("responses/")
