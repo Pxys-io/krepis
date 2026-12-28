@@ -220,14 +220,16 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
 
 def _plan_models(registry: Path) -> list[dict[str, object]]:
     """Each Claude model again, for Claude Code on a Claude plan. The entry puts it in the model list, where `mode`
-    tells the caller to start krepis-agent, and names the version that Claude Code then asks for. It has no
-    provider's key, so a call that comes to it past the scan's refusal gets no answer."""
+    tells the caller to start krepis-agent, and names the version that Claude Code then asks for. Its address
+    leads nowhere, so neither a call that gets past the scan's refusal, as a fallback does, nor litellm's own health
+    check reaches Anthropic."""
     document = model_registry.load_registry(registry)
     keywords = {name: model_registry.Keyword.model_validate(entry)
                 for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items()}
     return [{"model_name": name + PLAN_MODEL, "model_info": {"mode": PLAN_MODE},
              # Under a name of its own: litellm keeps one `mode` for all entries of the same model.
              "litellm_params": {"model": f"anthropic/claude-plan/{keyword.versions[0].model}",
+                                "api_base": "https://plan.invalid",
                                 "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}}
             for name, keyword in keywords.items() if document.models[name].get("provider") == "anthropic"]
 
