@@ -35,6 +35,7 @@ const kinds = {
 };
 const pending = new Map();
 const wantedModes = new Map();
+const reportedModes = new Map(); // By session: the mode that the adapter named last.
 
 /** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
 function note(step, facts) {
@@ -297,9 +298,9 @@ async function connect(router, version) {
           return;
         }
         if (message.result) {
-          const wanted = wantedModes.get(message.id);
+          const { wanted, sessionId } = wantedModes.get(message.id) ?? {};
           wantedModes.delete(message.id);
-          if (wanted && message.result.modes?.currentModeId !== modes[wanted]) {
+          if (wanted && (message.result.modes?.currentModeId ?? reportedModes.get(sessionId)) !== modes[wanted]) {
             // The adapter goes on in another mode when it can't set this one: one that writes, or one that asks for
             // each command, as with a model that has no auto mode.
             note('mode not set', { wanted });
@@ -315,6 +316,9 @@ async function connect(router, version) {
       }
       const update = message.method === 'session/update' && message.params?.update;
       if (update) {
+        const mode = update.configOptions?.find((option) => option.id === 'mode');
+        const reported = mode?.currentValue ?? update.currentModeId;
+        if (reported) reportedModes.set(message.params.sessionId, reported);
         if (!publicModes(update)) return;
         delete update.cost;
         if (update.usage) delete update.usage.cost;
@@ -341,7 +345,7 @@ async function connect(router, version) {
         }
         const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
         const mode = meta?.mode ?? 'write';
-        if (!tools || mode === 'review') wantedModes.set(id, mode);
+        if (!tools || mode === 'review') wantedModes.set(id, { wanted: mode });
         params.configOptions = [{ configId: 'mode', value: modes[mode] }];
         params._meta = {
           claudeCode: {
@@ -363,7 +367,9 @@ async function connect(router, version) {
           fail(id, -32602);
           continue;
         }
-        message.params.modeId = modes[message.params.modeId];
+        const { modeId, sessionId } = message.params;
+        wantedModes.set(id, { wanted: modeId, sessionId }); // The answer is empty: the adapter names the mode before it.
+        message.params.modeId = modes[modeId];
       } else if (method === 'session/prompt' && [...pending.values()].includes(method)) {
         fail(id, -32602);
         continue;
