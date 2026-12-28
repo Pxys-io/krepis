@@ -2,7 +2,8 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
@@ -97,11 +98,12 @@ const plans = {
     folders: new Set(), // The folders of its sessions.
     toolsMode: 'external-sandbox', // Codex can't be without apply_patch, so it asks here too, and only the product's tools get a yes.
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is.
-    async signIn() {
-      const { tokens } = JSON.parse(await readFile(codexSignIn(), 'utf8'));
+    signIn() {
+      const { tokens } = JSON.parse(readFileSync(codexSignIn(), 'utf8'));
       return [tokens?.refresh_token, tokens?.access_token, tokens?.id_token];
     },
     renews: true, // On a 401 Codex renews its sign-in and asks again.
+    countsTurns: false, // It has no limit of its own on the requests of a prompt, so the relay counts them.
     allows: (asked, version) => asked.model === version,
     errors(data) {
       const info = data?.codexErrorInfo;
@@ -149,11 +151,12 @@ const plans = {
 };
 const codexSignIn = () => resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
 let plan = plans['claude-plan']; // Until the router's list says which.
-let secrets = [key && 'sk-' + key, key, pass];
+const secrets = new Set([key && 'sk-' + key, key, pass]);
 const pending = new Map();
 const wantedModes = new Map();
 const productTools = new Map(); // The mode of each session that has only the product's own tools.
-let strayed = false; // Whether the program wanted another tool than these, in the prompt that runs.
+const turnLimits = new Map(); // By session, where the program does not keep the limit itself.
+let running = {}; // The prompt that runs, of which there is one at a time.
 const reportedModes = new Map(); // By session: the mode that the adapter named last.
 
 /** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
@@ -162,7 +165,12 @@ function note(step, facts) {
 }
 
 function send(message) {
-  // Child diagnostics and upstream error bodies can contain credentials.
+  // Child diagnostics and upstream error bodies can contain credentials. This program or another may have renewed the sign-in.
+  try {
+    if (plan.renews) plan.signIn().forEach((secret) => secrets.add(secret));
+  } catch {
+    // Being written at this moment: nobody can read it whole now.
+  }
   const wire = JSON.stringify(message, (_name, value) => {
     if (typeof value !== 'string') return value;
     for (const secret of secrets) {
@@ -225,7 +233,7 @@ async function read(router, path) {
     }));
     // The table of codes is for a model's answers. A router without this list is a wrong address.
     if (!response.ok) throw codes[response.status] ?? (isDown(response.status) ? -32005 : -32000);
-    return { rows: (await response.json()).data, usage: JSON.parse(response.headers.get('krepis-plan-usage')) };
+    return { rows: (await response.json()).data, usage: response.headers.get('krepis-plan-usage') };
   } catch (error) {
     throw typeof error === 'number' ? error : error instanceof SyntaxError ? -32000 : -32005;
   }
@@ -234,8 +242,9 @@ async function read(router, path) {
 /** Whether new work may start on the plan now. A router without a line for its plans says nothing. */
 async function mayStart(router) {
   const { usage } = await read(router, '/v1/models');
-  const { open, resets_at: resetsAt } = usage ? usage[plan.mode] ?? {} : { open: true };
-  if (!open) throw { code: open === false ? -32003 : -32005, resetsAt: resetsAt && new Date(resetsAt).toISOString() };
+  if (usage === null) return; // No such header.
+  const { open, resets_at: resetsAt } = JSON.parse(usage)?.[plan.mode] ?? {};
+  if (open !== true) throw { code: open === false ? -32003 : -32005, resetsAt: resetsAt && new Date(resetsAt).toISOString() };
 }
 
 async function discover(router) {
@@ -266,7 +275,7 @@ function forward(target, headers, method, body, signal) {
 
 // Observe the router's status before the program can wait or retry on its own.
 // Forward the program's original request to the fixed router, including its native sign-in.
-function relay(router, version, terminal) {
+function relay(router, version, terminal, cancel) {
   return createServer(async (incoming, outgoing) => {
     const path = incoming.url;
     if (incoming.headers['x-litellm-api-key'] !== pass || !plan.path.test(path)) {
@@ -282,8 +291,6 @@ function relay(router, version, terminal) {
     outgoing.once('close', () => { if (!outgoing.writableEnded) hungUp.abort(); });
     const { signal } = hungUp;
     try {
-      // The program has renewed its sign-in: keep the new one from the client too.
-      if (!secrets.includes(incoming.headers.authorization?.slice('Bearer '.length))) secrets = [...await plan.signIn().catch(() => []), ...secrets];
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
       const body = Buffer.concat(chunks);
@@ -294,6 +301,11 @@ function relay(router, version, terminal) {
           note('another model', { asked: asked.model }); // A subagent. Only its own request fails.
           const error = { type: 'invalid_request_error', message: 'Only the model ' + version + ' is served here' };
           outgoing.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'error', error }));
+          return;
+        }
+        if (running.turns >= running.limit) {
+          running.overLimit = true;
+          cancel(running.sessionId); // The program hangs up.
           return;
         }
       }
@@ -308,6 +320,7 @@ function relay(router, version, terminal) {
         terminal(prompt, code, resetsAt);
         return;
       }
+      if (work && !code) running.turns++;
       outgoing.writeHead(answer.statusCode, answer.headers);
       answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // The program asks again.
       await pipeline(answer, outgoing);
@@ -362,7 +375,7 @@ async function connect(router, version) {
       for (const open of pending.keys()) fail(open, code, reset);
       stop();
     }
-  });
+  }, (sessionId) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } }) + '\n'));
   function stop() {
     if (stopping) return;
     stopping = true;
@@ -417,6 +430,11 @@ async function connect(router, version) {
       if (!message.method) {
         const method = pending.get(message.id);
         if (!pending.delete(message.id)) return;
+        // Claude Code keeps the limit itself, and its adapter makes an error of it.
+        if (message.error?.message?.includes('Reached maximum number of turns')) {
+          delete message.error;
+          message.result = { stopReason: 'max_turn_requests' };
+        }
         if (message.error) {
           const code = message.error.code;
           const reset = Date.parse(message.error.data?.resetsAt);
@@ -425,13 +443,13 @@ async function connect(router, version) {
             Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
           return;
         }
-        if (method === 'session/prompt' && strayed) {
+        if (method === 'session/prompt' && running.strayed) {
           note('used a tool that is not the product\'s', {});
           fail(message.id, -32005);
           return;
         }
         if (message.result) {
-          const { wanted, sessionId, tools } = wantedModes.get(message.id) ?? {};
+          const { wanted, sessionId, tools, turns } = wantedModes.get(message.id) ?? {};
           wantedModes.delete(message.id);
           if (wanted && (message.result.modes?.currentModeId ?? reportedModes.get(sessionId)) !== wanted) {
             // The adapter goes on in another mode when it can't set this one: one that writes, or one that asks for
@@ -441,9 +459,11 @@ async function connect(router, version) {
             return;
           }
           if (tools) productTools.set(message.result.sessionId, tools);
+          if (turns !== undefined) turnLimits.set(message.result.sessionId, turns);
           publicModes(message.result);
           if (tools && message.result.modes) message.result.modes.currentModeId = tools;
           if (method === 'session/prompt') {
+            if (running.overLimit) message.result.stopReason = 'max_turn_requests';
             message.result._meta = workedBy();
             if (message.result.usage) delete message.result.usage.cost;
           }
@@ -453,7 +473,7 @@ async function connect(router, version) {
       if (toolsFor) {
         // The product's tools need no question to write, and the client's answer in a review. Any other is refused, which ends the prompt.
         const own = message.params._meta?.is_mcp_tool_approval === true;
-        if (!own) strayed = true;
+        if (!own) running.strayed = true;
         if (!own || toolsFor === 'write') {
           const { optionId } = message.params.options.find(({ kind }) => kind === (own ? 'allow_once' : 'reject_once'));
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId } } }) + '\n');
@@ -472,6 +492,37 @@ async function connect(router, version) {
       send(message);
     });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
+    const start = async (message) => {
+      const { id, params } = message;
+      const meta = params?._meta?.krepis;
+      if (!params || typeof (meta?.systemPrompt ?? '') !== 'string' || (meta?.mode !== undefined && !Object.hasOwn(plan.modes, meta.mode))) {
+        fail(id, -32602);
+        return;
+      }
+      const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
+      const mode = meta?.mode ?? 'write';
+      const { systemPrompt, maxTurns } = meta ?? {};
+      try {
+        await mayStart(router);
+        await plan.session(params, { home, version, tools, mode, systemPrompt, maxTurns });
+      } catch (error) {
+        fail(id, typeof error === 'number' ? error : error.code < 0 ? error.code : -32000, error.resetsAt);
+        return;
+      }
+      const only = tools ? plan.toolsMode : undefined;
+      params.configOptions = [{ configId: 'mode', value: only ?? plan.modes[mode] }];
+      wantedModes.set(id, {
+        wanted: only ?? (!tools || mode === 'review' ? plan.modes[mode] : undefined), tools: tools && mode,
+        turns: plan.countsTurns === false && Number.isInteger(maxTurns) ? maxTurns : undefined,
+      });
+      pass(message);
+    };
+    const pass = (message) => {
+      if (stopping) return;
+      if (message.method && message.id !== undefined) pending.set(message.id, message.method);
+      child.stdin.write(JSON.stringify(message) + '\n');
+    };
+    let starting = Promise.resolve();
     // Not before: a line that comes while nothing reads the lines is lost.
     input = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of input) {
@@ -485,25 +536,9 @@ async function connect(router, version) {
       }
       const { id, method } = message;
       if (method === 'session/new') {
-        const params = message.params;
-        const meta = params?._meta?.krepis;
-        if (!params || typeof (meta?.systemPrompt ?? '') !== 'string' || (meta?.mode !== undefined && !Object.hasOwn(plan.modes, meta.mode))) {
-          fail(id, -32602);
-          continue;
-        }
-        const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
-        const mode = meta?.mode ?? 'write';
-        wantedModes.set(id, { wanted: !tools || mode === 'review' ? plan.modes[mode] : undefined, tools: tools && mode });
-        params.configOptions = [{ configId: 'mode', value: tools && plan.toolsMode || plan.modes[mode] }];
-        const { systemPrompt, maxTurns } = meta ?? {};
-        try {
-          await mayStart(router);
-          await plan.session(params, { home, version, tools, mode, systemPrompt, maxTurns });
-        } catch (error) {
-          wantedModes.delete(id);
-          fail(id, typeof error === 'number' ? error : error.code < 0 ? error.code : -32000, error.resetsAt);
-          continue;
-        }
+        // One after another, for they share a file of settings. The loop goes on: a cancellation can't wait for this.
+        starting = starting.then(() => start(message));
+        continue;
       } else if (method === 'session/set_mode') {
         if (!Object.hasOwn(plan.modes, message.params?.modeId) || productTools.has(message.params.sessionId)) {
           fail(id, -32602);
@@ -519,9 +554,11 @@ async function connect(router, version) {
         if (id !== undefined) fail(id, -32602);
         continue;
       }
-      if (method === 'session/prompt') strayed = false; // One runs at a time, however the last one ended.
-      if (method && id !== undefined) pending.set(id, method);
-      child.stdin.write(JSON.stringify(message) + '\n');
+      if (method === 'session/prompt') {
+        const { sessionId } = message.params ?? {};
+        running = { sessionId, turns: 0, limit: turnLimits.get(sessionId) };
+      }
+      pass(message);
     }
   } finally {
     stop();
@@ -539,8 +576,9 @@ try {
       || url.pathname.replace(/\/$/, '').endsWith('/v1')) throw -32000;
   const router = url.href.replace(/\/$/, '');
   const version = await discover(router);
-  secrets = [...await plan.signIn(), ...secrets];
-  if (!secrets[0]) throw -32000;
+  const signIn = await plan.signIn();
+  if (!signIn[0]) throw -32000;
+  signIn.forEach((secret) => secrets.add(secret));
   setup = { router, version };
 } catch (error) {
   const code = typeof error === 'number' ? error : -32000;

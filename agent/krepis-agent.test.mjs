@@ -78,9 +78,10 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage } = {}) {
+async function fixture(t, { plan, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', usage, maxTurns } = {}) {
   const requests = [];
   const asked = [];
+  const router = { answers: true };
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
   const codexHome = mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
   const signInFile = join(codexHome, 'auth.json');
@@ -100,7 +101,8 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
   }));
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
-    if (usage) response.setHeader('krepis-plan-usage', JSON.stringify(usage));
+    if (usage !== undefined) response.setHeader('krepis-plan-usage', JSON.stringify(usage));
+    if (!router.answers) return;
     if (request.url === '/v1/models') return json({ data: [{ id: model, mode: plan?.mode ?? 'claude-plan' }] });
     if (request.url === '/v1/model/info') {
       return json({ data: [{ model_name: model, litellm_params: { model: plan?.entry ?? 'anthropic/claude-plan/' + runs } }] });
@@ -188,13 +190,13 @@ async function fixture(t, { plan, statuses = [200], tool, mode = 'write', extern
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
   const session = await call('session/new', {
-    cwd, _meta: { krepis: { mode, externalTools } },
+    cwd, _meta: { krepis: { mode, externalTools, maxTurns } },
     mcpServers: externalTools ? [{ name: 'own', command: process.execPath, args: ['-e', OWN_TOOL, join(cwd, 'made.txt')], env: [] }] : [],
   });
   if (session.error) return { session, requests };
   const sessionId = session.result.sessionId;
   const prompt = () => call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Say hello' }] });
-  return { child, closed, call, prompt, seen, requests, session, asked, cwd, codexHome };
+  return { child, closed, call, prompt, seen, requests, session, asked, cwd, codexHome, router };
 }
 
 test('runs the pinned adapter with both modes, a fixed model and only caller tools', async (t) => {
@@ -311,6 +313,32 @@ test('a prompt that is cancelled in the middle of an answer is cancelled, howeve
   }
 });
 
+test('a prompt can be cancelled while the router has not said yet if another session may start', async (t) => {
+  const { child, prompt, requests, session, router, cwd } = await fixture(t, { statuses: ['open'] });
+  const answer = prompt();
+  while (!requests.length) await delay(25);
+  router.answers = false;
+  const send = (message) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  send({ id: 'another', method: 'session/new', params: { cwd, mcpServers: [] } });
+  await delay(200);
+  send({ method: 'session/cancel', params: { sessionId: session.result.sessionId } });
+  const started = Date.now();
+  assert.equal((await answer).result?.stopReason, 'cancelled');
+  assert.ok(Date.now() - started < 4000, 'the router has five seconds to answer');
+});
+
+for (const [name, options] of [
+  ['Claude Code', { tool: { name: 'mcp__own__make', input: {} } }],
+  ['Codex', { plan: codex, tool: 'await tools.mcp__own__make({});' }],
+]) {
+  test(name + ' asks its model as often in a prompt as the product allows', async (t) => {
+    const { prompt, requests } = await fixture(t, { ...options, maxTurns: 1 });
+    assert.equal((await prompt()).result?.stopReason, 'max_turn_requests');
+    assert.equal(requests.length, 1);
+    assert.equal((await prompt()).result?.stopReason, 'end_turn'); // Each prompt has its own count.
+  });
+}
+
 test('runs Codex on a ChatGPT plan with a fixed model, and only the tools of the product', async (t) => {
   const tool = 'text(JSON.stringify(ALL_TOOLS.map(({ name }) => name))); await tools.mcp__own__make({});';
   const { prompt, seen, requests, session, asked, cwd, codexHome } = await fixture(t, { plan: codex, tool });
@@ -387,6 +415,12 @@ test('keeps the sign-in that Codex renews, and says so when it cannot be renewed
   assert.deepEqual(expired.requests.map(({ headers }) => headers.authorization), Array(2).fill('Bearer ' + chatgpt('second').access_token));
   assert.match(expired.seen.join('\n'), /\[redacted\]/);
   assert.equal(kept(expired), 'invented-refresh-second');
+  // Another process renews it, and Codex asks its model with the old one all the while.
+  const shared = await fixture(t, { plan: codex, externalTools: false, tool: tool.replace('cat', 'cp next.json $CODEX_HOME/auth.json && cat') });
+  writeFileSync(join(shared.cwd, 'next.json'), JSON.stringify({ tokens: chatgpt('second') }));
+  assert.equal((await shared.prompt()).result?.stopReason, 'end_turn');
+  assert.equal(kept(shared), 'invented-refresh-second');
+  assert.match(shared.seen.join('\n'), /\[redacted\]/);
   // Refused before its time: Codex looks if another process has renewed it, asks with what it finds, and then renews it.
   // Without chatgpt.com, as here, that prompt fails all the same. The next one has the new sign-in.
   const refused = await fixture(t, { plan: codex, statuses: [401, 401, 200] });
@@ -401,6 +435,8 @@ for (const [says, usage, code] of [
   ['the line is above the use', { 'claude-plan': { open: true } }],
   ['the line is reached', { 'claude-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003],
   ['the use is unknown', { 'claude-plan': { open: null } }, -32005],
+  ['the answer is not a yes', { 'claude-plan': { open: 'false' } }, -32005],
+  ['the answer is empty', null, -32005],
   ['it has a line, but not for this plan', { 'chatgpt-plan': { open: true } }, -32005],
 ]) {
   test('starts a session only as the router allows: ' + says, async (t) => {
