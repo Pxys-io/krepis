@@ -35,7 +35,7 @@ const uses = ({ name, input }) => [
 ];
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { statuses = [200], tool, mode = 'write', externalTools = true } = {}) {
+async function fixture(t, { statuses = [200], tool, mode = 'write', externalTools = true, runs = version } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -50,7 +50,7 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (request.url === '/v1/models') return json({ data: [{ id: model, mode: 'claude-plan' }] });
     if (request.url === '/v1/model/info') {
-      return json({ data: [{ model_name: model, litellm_params: { model: 'anthropic/claude-plan/' + version } }] });
+      return json({ data: [{ model_name: model, litellm_params: { model: 'anthropic/claude-plan/' + runs } }] });
     }
     if (request.url?.startsWith('/anthropic/v1/messages')) {
       const chunks = [];
@@ -207,6 +207,13 @@ test('asks before each write in a session that starts as a review', async (t) =>
     assert.equal(asked.length, 1, name);
     assert.equal(existsSync(join(cwd, 'made.txt')), false, name);
   }
+});
+
+test('says so when a session cannot change to the mode that was asked for', async (t) => {
+  const { call, session } = await fixture(t, { mode: 'review', runs: 'claude-haiku-4-5' }); // It has no auto mode.
+  const { sessionId } = session.result;
+  assert.equal((await call('session/set_mode', { sessionId, modeId: 'write' })).error?.code, -32000);
+  assert.ok((await call('session/set_mode', { sessionId, modeId: 'review' })).result);
 });
 
 test('tries again when the model is overloaded for a moment', async (t) => {
