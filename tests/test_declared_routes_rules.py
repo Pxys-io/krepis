@@ -134,13 +134,11 @@ def _row(mid: str, **over: object) -> dict[str, object]:
 def test_declared_leaves_out_rows_the_router_does_not_serve_from_here() -> None:
     ordinary = [
         _row("ordinary-chaos"),
-        _row("ordinary-native"),
         _row("ordinary-transport"),
         _row("ordinary-elsewhere"),
     ]
     excluded = [
         _row("chaos", chaos_probe=True),
-        _row("native-egress", native_egress=True),
         _row("native-transport", execution_transport="native"),
         _row("elsewhere", reachable_from=["laptop"]),
     ]

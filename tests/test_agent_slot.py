@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
+from types import SimpleNamespace
 import json
 import subprocess
 from contextlib import contextmanager
@@ -296,6 +298,25 @@ def test_the_live_containers_output_reaches_the_units_journal_whatever_the_hosts
                         image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
                         role=tmp_path / "role")
     assert "\nLogDriver=passthrough\n" in unit
+
+
+def test_a_promotion_never_records_the_old_unit_as_failed_on_a_stop_timeout(tmp_path, settings, deployment):
+    """systemd's stop bound fell under podman's own grace, so each swap logged the old unit as timed out (12-27)."""
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
+                        role=tmp_path / "role")
+    container = int(re.search(r"^StopTimeout=(\d+)$", unit, re.M).group(1))
+    service = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
+    assert container >= 30 and service > container
+    # The host's own stop call waits longer than the unit may take, so a normal slow stop is never cut off.
+    waited: list[float] = []
+
+    def run(argv, *, timeout):
+        waited.append(timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    live.BoxRuntime._stop(SimpleNamespace(run=run, deployment=SimpleNamespace(unit="example.service")))
+    assert waited and waited[0] > service
 
 
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
@@ -687,15 +708,11 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    table, index, runner_version, swap, style, flaky, insert, *_ = executions
+    table, index, insert, *_ = executions
     # The schema is the database's; a login that may not create schemas still writes its rows.
     assert not any(isinstance(e, tuple) and "CREATE SCHEMA" in e[0] for e in executions)
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
     assert index[0].endswith(f"ON {metrics.SLOT_RUNS_TABLE} (agent, ran_at)")
-    assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
-    assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
-    assert style[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS style_misses ")
-    assert flaky[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS flaky ")
     sql, params = insert
     assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
@@ -1448,6 +1465,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     from datetime import datetime, timezone
 
     from krepis.agent_slot import failure_page, lead, render, secret_files
+    from krepis.agent_slot.deployment import Deployment
     from krepis.agent_slot.settings import LeadSettings
     from krepis.unit_memory import Memory
 
@@ -1459,6 +1477,11 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     deployment = deployment.model_copy(update={"leads": leads})
     state_dir = str(Path(deployment.state).parent)
     host_state = tmp_path / "srv-state"
+    host_state.mkdir()
+    ledger = host_state / lead.FIRES
+    target = tmp_path / "outside"
+    target.write_text("untouched")
+    (host_state / "lead-fires.json.tmp").symlink_to(target)
     binds = json.dumps([{"Destination": state_dir, "Source": str(host_state)},
                         {"Destination": deployment.config_target, "Source": "/srv/config.json"},
                         {"Destination": secret_files.MOUNT, "Source": "/srv/live-credentials"}])
@@ -1490,16 +1513,25 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
 
     op_dir = ["fire-42"]
 
+    def build(**kwargs):
+        return {"status": kwargs["status"], "findings": kwargs["findings"]}
+
     def run(command, op="fire-42"):
         op_dir[0] = op
         return lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment, command=command,
                         resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
-                        build=lambda **kwargs: {"status": kwargs["status"]}, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
+                        build=build, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
                         mounts=str(mounts), identity=lambda _: (os.getuid(), os.getgid()))
 
-    calls, seen, command = command_for(0)
+    # A manual fire before the first check has no item time.
+    fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "3f9a1c0b7d2e4a65",
+             "track": "acme/widgets#42", "runner": "api"}
+    calls, seen, command = command_for(0, json.dumps(fired))
     status, line = run(command)
-    assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
+    assert json.loads(ledger.read_text()) == {"acme/widgets#42": {
+        "newest_item_at": None, "fired_at": "2026-12-24T00:00:00Z"}}
+    assert target.read_text() == "untouched"
+    assert (status, line["outcome"], published[-1]["status"]) == (0, "ok", "ok")
     assert seen == ["value-of-/example/routine-token"] and not (credentials / AGENT / "fire-42").exists()
     remove = ["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-fire-42"]
     # A stale container is removed before the run and the run's own after it, timed out or not.
@@ -1540,17 +1572,54 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     (host_state / "lead-runs" / "start-not-a-fire.json").unlink()
 
     # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
-    tracks = {"event": "lead_tracks", "idle": 1, "tracks": [{"track": "acme/widgets#7", "live": True, "open_items": 2},
-                                                            {"track": "acme/widgets#8", "live": False, "open_items": 3},
-                                                            {"track": "acme/widgets#9", "live": False, "open_items": 0}]}
+    tracks = {"event": "lead_tracks", "idle": 1, "tracks": [
+        {"track": "acme/widgets#7", "live": True, "open_items": 2, "newest_item_at": "2026-12-24T00:00:00Z"},
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T00:00:00Z"},
+        {"track": "acme/widgets#9", "live": False, "open_items": 0, "newest_item_at": None}]}
+
+    def unavailable(*args):
+        raise OSError
+
+    with monkeypatch.context() as patch:
+        patch.setattr("krepis.agent_slot.publish_agens_health.publish_envelope", unavailable)
+        status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+        assert (status, line["reason"]) == (1, "publish_failed")
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
-    assert (status, line["tracks_idle"], published[-1]) == (0, ["acme/widgets#8"], {"status": "ok"})
+    assert (status, line["tracks_idle"], published[-1]["status"]) == (0, ["acme/widgets#8"], "ok")
+    assert {"key": "track_idle", "detail": "acme/widgets#8"} in published[-1]["findings"]
+    assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (3, 1, 0)
     # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
     records = cast("list[dict[str, object]]", published)
     assert len(records) == 2
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
+    # Reporting idle, a refusal and a failed fire all leave the finding for the next check.
+    fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "0123456789abcdef",
+             "track": "acme/widgets#8"}
+    refused = json.dumps({"level": 40, "time": 1798070400000, "event": "lead_running", "track": "acme/widgets#8"})
+    assert run(command_for(1, refused)[2], op="fire-8")[0] == 1
+    # Neither a zero exit alone nor the event alone confirms a start.
+    assert run(command_for(0, refused)[2], op="fire-8")[0] == 1
+    assert run(command_for(1, json.dumps(fired))[2], op="fire-8")[0] == 1
+    status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+    assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
+    assert run(command_for(0, json.dumps(fired))[2], op="fire-8")[0] == 0
+    assert json.loads(ledger.read_text()) == {
+        "acme/widgets#42": {"newest_item_at": None, "fired_at": "2026-12-24T00:00:00Z"},
+        "acme/widgets#8": {"newest_item_at": "2026-12-23T00:00:00Z", "fired_at": "2026-12-24T00:00:00Z"}}
+    # An unchanged fired track is skipped and counted; a never-fired track is still woken.
+    unchanged = {"event": "lead_tracks", "tracks": [
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T00:00:00Z"},
+        {"track": "acme/widgets#10", "live": False, "open_items": 1, "newest_item_at": "2026-12-25T00:00:00Z"}]}
+    status, line = run(command_for(0, json.dumps(unchanged) + "\n")[2], op="check")
+    assert (status, line["tracks_idle"]) == (0, ["acme/widgets#10"])
+    assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (2, 1, 1)
+    # An update between the check and the fire was not covered by that fire.
+    changed = {"event": "lead_tracks", "tracks": [
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T12:00:00Z"}]}
+    status, line = run(command_for(0, json.dumps(changed))[2], op="check")
+    assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
     status, line = run(command_for(0)[2], op="check")
     assert (status, line["reason"]) == (1, "lead_tracks_unread")
 
@@ -1573,6 +1642,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
         with pytest.raises(SystemExit):
             lead.main(["--config", str(config), "--agent", AGENT, "--op", op, "--cleanup"])
     assert sibling.is_dir() and (credentials / AGENT / "check" / "ROUTINE_TOKEN").exists() and not removed
+    mounted = secret_files.mounted
+    monkeypatch.setattr(secret_files, "mounted", lambda path, _: mounted(path, str(mounts)))
     # A stop hook after a deploy that removed leads still empties its ramfs: the root is fixed.
     del doc["live"][AGENT]["leads"]
     config.write_text(json.dumps(doc))
@@ -1611,7 +1682,6 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # at any depth, may sit inside the fixed lead root or around it: it would carry a mounted lead ramfs inside.
     from pydantic import ValidationError
 
-    from krepis.agent_slot.deployment import Deployment
     with pytest.raises(ValidationError):
         LeadSettings(secrets={}, check_minutes=60)
     root = "/run/agent-lead"
@@ -1760,6 +1830,9 @@ def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candi
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": null}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": 0, "open_items": 1}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": -1}]}', None),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": 1, '
+     '"newest_item_at": "soon"}]}', None),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": 1}]}', None),
     ('{"event": "lead_ended"}', None),
     ("not json", None),
 ])
@@ -1768,6 +1841,50 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     from krepis.agent_slot import lead
 
     assert lead.idle_tracks(stdout + "\n") == idle
+
+
+def test_idle_tracks_wakes_only_a_track_whose_open_items_changed_since_its_last_fire() -> None:
+    """The newest open item time as of a track's last fire skips an unchanged track, but never a new track."""
+    from krepis.agent_slot import lead
+
+    stdout = json.dumps({"event": "lead_tracks", "tracks": [
+        {"track": "a/b#1", "live": False, "open_items": 2, "newest_item_at": "2026-12-27T10:00:00Z"},
+        {"track": "a/b#2", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T11:00:00Z"},
+        {"track": "a/b#3", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
+    ]})
+    fires = {"a/b#1": "2026-12-27T10:00:00Z", "a/b#2": "2026-12-27T10:00:00Z"}
+    assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
+
+
+def test_a_fire_without_newest_item_at_uses_its_own_fired_at() -> None:
+    """A manual fire records null newest_item_at; only an item updated after that fire wakes its track."""
+    from krepis.agent_slot import lead
+
+    stdout = json.dumps({"event": "lead_tracks", "tracks": [
+        {"track": "a/b#1", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
+        {"track": "a/b#2", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T11:00:00Z"},
+    ]})
+    fires = {
+        "a/b#1": {"newest_item_at": None, "fired_at": "2026-12-27T10:00:00Z"},
+        "a/b#2": {"newest_item_at": None, "fired_at": "2026-12-27T10:00:00Z"},
+    }
+    assert lead.idle_tracks(stdout, fires) == ["a/b#2"]
+
+
+def test_only_a_changed_fired_track_or_a_never_fired_track_is_idle() -> None:
+    """Of two idle tracks, only the one changed since its last fire wakes; a never-fired track wakes too."""
+    from krepis.agent_slot import lead
+
+    stdout = json.dumps({"event": "lead_tracks", "tracks": [
+        {"track": "a/b#1", "live": False, "open_items": 2, "newest_item_at": "2026-12-27T10:00:00Z"},
+        {"track": "a/b#2", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T11:00:00Z"},
+        {"track": "a/b#3", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
+    ]})
+    fires = {
+        "a/b#1": {"newest_item_at": "2026-12-27T10:00:00Z", "fired_at": "2026-12-27T10:05:00Z"},
+        "a/b#2": {"newest_item_at": "2026-12-27T10:00:00Z", "fired_at": "2026-12-27T10:05:00Z"},
+    }
+    assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
 
 
 def test_a_swap_deferred_for_a_running_lead_neither_pages_nor_reads_as_trouble(
@@ -1842,6 +1959,29 @@ class _Puts:
 def _envelope(*, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
               findings: list[dict[str, str]], now: datetime, grace_minutes: int | None = None) -> dict[str, object]:
     return {"check_id": check_id, "status": status, "summary": summary, "findings": findings, "cadence_minutes": cadence_minutes}
+
+
+def test_an_unnamed_agens_failure_publishes_its_system_code_and_error_class(settings: Settings) -> None:
+    """Gen's first wiki consolidation on a new server (2026-12-28) failed as unexpected_error and its record said
+    nothing more: the EACCES or ENOENT that Agens logged beside it stayed in the server's journal."""
+    store = _Puts()
+    line: dict[str, object] = {"outcome": "error", "reason": "wiki_consolidate_failed", "exit_code": 1,
+                               "agens": {"event": "command_failed", "error": "unexpected_error", "name": "Error",
+                                         "code": "ENOENT", "msg": "free text"}}
+    now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]",
+                                                     store.bodies["checks/agent-wiki-gen/latest.json"]["findings"])}
+    assert (findings["agens_code"], findings["agens_name"]) == ("ENOENT", "Error")
+    # Only the fixed shape is kept: a path or a sentence in either field never reaches the record.
+    store = _Puts()
+    line["agens"] = {"event": "command_failed", "error": "unexpected_error", "code": "/var/lib/x: no such file",
+                     "name": "has spaces"}
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    keys = [f["key"] for f in cast("list[dict[str, str]]", store.bodies["checks/agent-wiki-gen/latest.json"]["findings"])]
+    assert "agens_code" not in keys and "agens_name" not in keys
 
 
 def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Settings) -> None:

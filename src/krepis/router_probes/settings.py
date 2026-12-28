@@ -78,6 +78,8 @@ class RouterProbeSettings(_Strict):
     details_url: Optional[str] = None
     #: The consumer whose calls the spend export counts in probe_calls and leaves out of caller traffic.
     probe_consumer: Optional[str] = None
+    #: Answered calls above the cache minimum before a consumer and model with no cached tokens is a finding.
+    uncached_calls: int = Field(default=20, ge=1)
     #: Subscription CLI lanes probed under their own identity: agent id -> flags
     #: inserted after ``exec`` in the router's argv.
     cli_lanes: dict[AgentId, tuple[str, ...]] = Field(default_factory=dict)

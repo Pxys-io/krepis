@@ -30,7 +30,7 @@ def router(monkeypatch):
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
     psycopg2 = pytest.importorskip("psycopg2")
     monkeypatch.setattr(cli, "connect_store", lambda *_, **__: psycopg2.connect(
-        dsn, options="-c timezone=Asia/Tokyo"))
+        dsn, options="-c timezone=Asia/Tokyo -c lock_timeout=1s"))
     with closing(psycopg2.connect(dsn)) as conn:
         conn.autocommit = True
         # One database for every pytest worker: a test waits here until the one before it has closed.
@@ -96,6 +96,14 @@ def test_a_call_that_is_written_late_with_an_old_start_is_never_sent(router, run
     serve(router, "late", at=DAY - timedelta(days=5))
     assert run()[2].startswith("sent 1; ")
     assert ours(router) == [("a",), ("late",)]
+
+
+def test_a_reader_of_our_table_makes_the_copy_fail(router, run):
+    serve(router, "a")
+    run()
+    router.autocommit = False
+    assert ours(router) == [("a",)]  # Its transaction stays open, as a long report's does.
+    assert run()[:2] == (0, None)
 
 
 def test_the_routers_purge_removes_our_calls_or_fails_the_check(router, run):

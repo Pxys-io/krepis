@@ -50,8 +50,6 @@ REGISTRY = {
          "reachable_from": ["ec2"], "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0},
         {"id": "beta", "provider": "p2", "model": "m-beta", "route": "direct", "status": "active",
          "reachable_from": ["ec2"], "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0},
-        {"id": "credit", "provider": "p3", "model": "m-credit", "route": "direct", "status": "active",
-         "reachable_from": ["ec2"], "native_egress": True},
         {"id": "chaos", "provider": "p1", "model": "m-chaos", "route": "direct", "status": "active",
          "reachable_from": ["ec2"], "chaos_probe": True},
         {"id": "laptop-only", "provider": "p1", "model": "m-l", "route": "direct", "status": "active",
@@ -151,7 +149,7 @@ def _offer(*ids):
 
 def _answers(status="ok", **call):
     """An API probe whose one call was answered."""
-    return lambda mid, entry, exec_context: mp.ProbeResult(
+    return lambda mid, exec_context: mp.ProbeResult(
         mid, "api", "api", status, calls=[{"measured": True, "status": status, **call}])
 
 
@@ -655,9 +653,9 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta", "low", "low-alpha", "chaos", "chaos_probe"],
                                 {"beta": "unfunded", "chaos": "not_served"})
     assert code == EXIT_FINDING and record["status"] == "attention"
-    # aliases, deployment names, native_egress and other contexts are not owed
+    # aliases, deployment names and other contexts are not owed
     assert sorted(e["model"] for e in record["entries"]) == ["alpha", "beta"]
-    assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe", "credit"}
+    assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe"}
     assert [g["group"] for g in record["groups"]] == ["low"]  # the chaos group never reads as an empty group
     assert {f["key"] for f in rec.checks[0]["findings"]} == {"beta", "group:low"}
     assert rec.checks[0]["cadence_minutes"] == 60  # it runs hourly: a missed run turns stale within hours, not days
@@ -947,7 +945,7 @@ def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, stdou
     lanes, probed, rec = Lanes(tmp_path), [], Recorder()
     assert (lanes.prepare(), lanes.agent(stdout), lanes.native()) == (0, code, 0)
     assert lanes.publish()[0] == code
-    api = lambda mid, entry, exec_context: probed.append(mid)
+    api = lambda mid, exec_context: probed.append(mid)
     assert lanes.step("publish", io=rec.io(), api=api) == code
     assert (rec.checks, rec.sql, probed) == ([], [], [])
 
@@ -998,10 +996,10 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
         entered.set()
         assert go.wait(20) and len(working) == 1  # nobody else is inside
 
-    def api(mid, entry, exec_context):
+    def api(mid, exec_context):
         slow() if mid == "alpha" else None
         try:
-            return _answers()(mid, entry, exec_context)
+            return _answers()(mid, exec_context)
         finally:
             working.clear() if mid == "alpha" else None
 
@@ -1286,9 +1284,9 @@ def test_an_unmeasured_target_beside_a_measured_finding_goes_unreported(tmp_path
     lanes.prepare()
     lanes.agent(b"" if lane == "empty stream" else RIGHT)
     lanes.native(Native(refusal="made_up_reason" if lane == "native refusal" else None))
-    code, status, rows = lanes.publish(lambda mid, entry, exec_context: preflight
+    code, status, rows = lanes.publish(lambda mid, exec_context: preflight
                                        if (mid, lane) == ("beta", "client preflight")
-                                       else wrong(mid, entry, exec_context=exec_context))
+                                       else wrong(mid, exec_context=exec_context))
     assert (code, status) == (EXIT_FINDING, "error") and rows["alpha"]["reason"] == "call_failed"
     assert [i for i, row in rows.items() if row["status"] == "fail" and not row["calls"]] == []
 
@@ -1326,8 +1324,8 @@ def _leak_model_probe(tmp_path, rec):
     lanes.native(Native(refusal=SENTINEL))
     answer = SimpleNamespace(text="391", model=SENTINEL, thinking_level=None,
                              usage=SimpleNamespace(output_tokens=1, reasoning_tokens=0))
-    clients = {"alpha": _raise, "beta": lambda **_: answer, "credit": _raise}
-    lanes.step("publish", io=rec.io(), api=lambda mid, entry, exec_context: mp.ProbeResult(
+    clients = {"alpha": _raise, "beta": lambda **_: answer}
+    lanes.step("publish", io=rec.io(), api=lambda mid, exec_context: mp.ProbeResult(
         mid, "api", "api", "fail", calls=[mp._one_call(SimpleNamespace(complete=clients[mid]), stream=False, max_tokens=9)]))
 
 
@@ -1535,6 +1533,76 @@ def test_a_zero_priced_call_is_found_beside_paid_ones_however_the_model_is_spell
 
 def _alpha(**over):
     return {**REGISTRY["models"][0], **over}
+
+
+def _cache_registry(prompt_caching=True, cache_min_tokens=1000):
+    capabilities = {"prompt_caching": prompt_caching, "cache_min_tokens": cache_min_tokens}
+    models = [{**m, "capabilities": capabilities} if m["id"] == "alpha" else m for m in REGISTRY["models"]]
+    return {**REGISTRY, "models": models}
+
+
+def _cached_call(**over):
+    return _spend(**{"app": "caller", "input_tokens": 4000, "cached_tokens": 0, **over})
+
+
+def test_answered_calls_that_never_hit_the_prompt_cache_are_found(tmp_path):
+    calls = [_cached_call()] * 31
+    payload, code, found, rec = _export(tmp_path, calls, registry=_cache_registry())
+    detail = "31 calls, 124,000 input tokens, none from the cache"
+    assert (code, found) == (EXIT_FINDING, {"uncached:caller:openai/m-alpha:2026-12-20": detail})
+    assert payload["days"][0]["cached_share"] == {"caller": {"openai/m-alpha": 0.0}}
+    assert [kw["condition"] for _, kw in rec.alerts] == ["router-spend-export:WARNING:uncached:caller:openai/m-alpha"]
+
+
+@pytest.mark.parametrize(("calls", "cached", "minimum", "prompt_caching", "expected"), [
+    (31, 1000, 1000, True, {}),
+    (19, 0, 1000, True, {}),
+    (31, 0, 5000, True, {}),
+    (31, 0, 1000, False, {}),
+])
+def test_cached_calls_too_few_or_below_the_minimum_are_not_found(
+        tmp_path, calls, cached, minimum, prompt_caching, expected):
+    registry = _cache_registry(prompt_caching=prompt_caching, cache_min_tokens=minimum)
+    rows = [_cached_call(cached_tokens=cached)] * calls
+    payload, code, found, _ = _export(tmp_path, rows, registry=registry)
+    assert (code, found) == (0, expected)
+    shares = payload["days"][0]["cached_share"]
+    if prompt_caching and cached and minimum <= 4000:
+        assert shares == {"caller": {"openai/m-alpha": cached / 4000}}
+    elif prompt_caching and minimum <= 4000:
+        assert shares == {"caller": {"openai/m-alpha": 0.0}}
+    else:
+        assert shares == {}
+
+
+@pytest.mark.parametrize("capabilities", [
+    {"prompt_caching": True},
+    {"prompt_caching": True, "cache_min_tokens": None},
+])
+def test_a_prompt_caching_model_with_no_known_cache_minimum_is_not_found_uncached(tmp_path, capabilities):
+    registry = _cache_registry()
+    registry["models"] = [
+        {**m, "capabilities": capabilities} if m["id"] == "alpha" else m
+        for m in REGISTRY["models"]
+    ]
+    rows = [_cached_call(input_tokens=100, cached_tokens=0)] * 20
+    payload, code, found, _ = _export(tmp_path, rows, registry=registry)
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {}
+
+
+def test_a_cache_share_the_provider_did_not_report_is_null_and_no_finding(tmp_path):
+    rows = [_cached_call(cached_tokens=None)] * 31
+    payload, code, found, _ = _export(tmp_path, rows, registry=_cache_registry())
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {"caller": {"openai/m-alpha": None}}
+
+
+def test_probe_calls_are_left_out_of_the_cache_share_and_finding(tmp_path):
+    rows = [_cached_call(app="probe")] * 31
+    payload, code, found, _ = _export(tmp_path, rows, registry=_cache_registry(), probe_consumer="probe")
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["cached_share"] == {}
 
 
 @pytest.mark.parametrize(("models", "code"), [
@@ -2033,7 +2101,7 @@ def test_what_a_registry_that_is_gone_answered_is_not_alerted(declared):
 #: What a row can say about each thing that a direct route depends on; ``DROP`` leaves the key out.
 DROP = object()
 ROW_SAYS = {
-    "provider": ["openai", "anthropic", DROP], "status": ["active", DROP, None, "deprecated"], "execution_transport": [DROP, "native"], "native_egress": [DROP, False, True],
+    "provider": ["openai", "anthropic", DROP], "status": ["active", DROP, None, "deprecated"], "execution_transport": [DROP, "native"],
     "reachable_from": [["ec2"], [], ["laptop"], DROP],
     "endpoints": [DROP, None, {}, {"openai": ""}, {"openai": None}, {"openai": "http://127.0.0.1:1/"}, {"anthropic": "http://127.0.0.1:1"}],
     "api_base": [DROP, "", "http://127.0.0.1:1/v1/"], "route": ["direct", "openrouter"],

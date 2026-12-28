@@ -17,19 +17,25 @@ import json
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from email.utils import format_datetime, parsedate_to_datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
 
+from litellm.exceptions import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import ProxyException
 
+from krepis.llm_errors import split_fallback_noise
+from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
 
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import PLAN_CALLERS
+from .settings import PLAN_CALLERS, PLAN_MODE
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
@@ -38,8 +44,8 @@ if TYPE_CHECKING:
 #: These routes forward the caller's metadata and put litellm's own fields in litellm_metadata.
 SEPARATE_METADATA = frozenset({"/v1/messages", "/responses", "/v1/responses"})
 #: The routes that give the hook their whole body. The last one is for a ChatGPT login.
-SCANNED = SEPARATE_METADATA | {"/chat/completions", "/v1/chat/completions", "/embeddings", "/v1/embeddings",
-                              "/backend-api/codex/responses"}
+ORDINARY = SEPARATE_METADATA | {"/chat/completions", "/v1/chat/completions", "/embeddings", "/v1/embeddings"}
+SCANNED = ORDINARY | {"/backend-api/codex/responses"}
 #: For a Claude plan's sign-in, in service only while the config names the keys that may use it.
 CLAUDE_PLAN = "/anthropic/v1/messages"
 CALLERS = frozenset(os.environ.get(PLAN_CALLERS, "").split(",")) - {""}
@@ -47,6 +53,7 @@ CALLERS = frozenset(os.environ.get(PLAN_CALLERS, "").split(",")) - {""}
 PLAN_SIGN_IN = re.compile(rb"Bearer sk-ant-oat[\w-]+")
 CLAUDE_CODE = b"claude-cli/"
 NOT_THE_PLAN = "this route takes only Claude Code with a Claude plan's sign-in, for the callers in the router's config"
+PLAN_BY_AGENT = "a model of the Claude plan works only in Claude Code: start it with krepis-agent"
 #: Read only: a Codex client asks for its models here.
 CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
@@ -67,6 +74,14 @@ Send = Callable[[Scope], Awaitable[None]]
 App = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
+class _Registry(Protocol):
+    def group(self, name: str, *, field: str) -> object: ...
+
+
+class _Router(Protocol):
+    def registry(self) -> _Registry: ...
+
+
 class _Served(Protocol):
     middleware_stack: App
 
@@ -84,6 +99,37 @@ def _from_claude_code(headers: list[tuple[bytes, bytes]]) -> bool:
     agents, sign_ins = ([value for name, value in sent if name == wanted] for wanted in (b"user-agent", b"authorization"))
     return (len(agents) == len(sign_ins) == 1 and agents[0].startswith(CLAUDE_CODE)
             and PLAN_SIGN_IN.fullmatch(sign_ins[0]) is not None and all(name != b"x-api-key" for name, _ in sent))
+
+
+def _on_the_plan(name: str) -> bool:
+    from litellm.proxy import proxy_server
+
+    router = cast("_Router | None", getattr(proxy_server, "llm_router"))
+    return router is not None and router.registry().group(name, field="mode") == PLAN_MODE
+
+
+#: Where the failure hook leaves the request's error, for the gate.
+FINAL: ContextVar[list[Exception]] = ContextVar("final")
+
+
+def _with_error_kind(send: Send) -> Send:
+    """Give an error the status of its kind. The status that litellm answers with decides, for it can know better than the
+    error: a request that broke litellm itself is a 400. An answer that has begun, or a fallback's, is no error."""
+    final: list[Exception] = []
+    FINAL.set(final)
+
+    async def sent(message: MutableMapping[str, object]) -> None:
+        if message["type"] == "http.response.start" and (status := cast(int, message["status"])) >= 400:
+            if status == 408 or status >= 500:
+                message["status"] = 503
+            elif final and _no_credit(status, final[-1]):
+                message["status"] = 402
+            elif status == 429 and final and (retry := _retry_after(final[-1])):
+                headers = cast("list[tuple[bytes, bytes]]", message.get("headers") or [])
+                message["headers"] = [pair for pair in headers if pair[0].lower() != b"retry-after"] + [(b"retry-after", retry.encode())]
+        await send(message)
+
+    return sent
 
 
 class _Gate:
@@ -111,7 +157,7 @@ class _Gate:
         elif len(kinds) > 1 or not all(JSON.fullmatch(kind) for kind in kinds):
             status, message = 415, NOT_JSON
         else:
-            return await self.app(scope, receive, send)
+            return await self.app(scope, receive, _with_error_kind(send) if path in ORDINARY else send)
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
         await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
 
@@ -156,6 +202,33 @@ def _redact(data: dict[str, object], block: str | None) -> DLPVerdict:
     return redact_request(data, ignore=added)
 
 
+def _retry_after(error: Exception) -> str | None:
+    """The provider's Retry-After, if it is a valid one. Where litellm keeps it depends on the route."""
+    places: tuple[object, ...] = (getattr(error, "litellm_response_headers", None), getattr(error, "headers", None),
+                                  getattr(getattr(error, "response", None), "headers", None))
+    for headers in places:
+        retry = cast("Mapping[str, object]", headers).get("retry-after") if isinstance(headers, Mapping) else None
+        if not isinstance(retry, str):
+            continue
+        if re.fullmatch("[0-9]{1,9}", retry):
+            return retry
+        try:
+            return format_datetime(parsedate_to_datetime(retry), usegmt=True)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _no_credit(status: int, error: Exception) -> bool:
+    """Our budget is spent, or the provider's account is empty: some providers say that with a 400 or a 429, and OpenAI
+    only in the code of its answer. litellm writes a fallback's error behind the first one's, which has the status."""
+    if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
+        return True
+    body = getattr(error, "body", None)
+    code = cast("Mapping[str, object]", body).get("code") if isinstance(body, Mapping) else None
+    return out_of_credit(status, f"{code} {split_fallback_noise(str(error))[0]}")
+
+
 class Scan(CustomLogger):
     async def async_setup_proxy(self) -> None:
         """litellm calls this once before it serves, and does not start if it fails. Starlette takes no
@@ -165,6 +238,12 @@ class Scan(CustomLogger):
         app = cast(_Served, getattr(proxy_server, "app"))
         app.middleware_stack = _Gate(app.middleware_stack)
 
+    async def async_filter_listed_models(self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]) -> Sequence[str]:
+        """Show the models of the Claude plan only to a caller that may use it."""
+        if user_api_key_dict.key_alias in CALLERS:
+            return model_names
+        return [name for name in model_names if not _on_the_plan(name)]
+
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache,
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
         route = user_api_key_dict.request_route
@@ -173,6 +252,8 @@ class Scan(CustomLogger):
                 raise Refusal(403, NOT_THE_PLAN)
         elif route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
+        elif isinstance(model := data.get("model"), str) and _on_the_plan(model):
+            raise Refusal(400, PLAN_BY_AGENT)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
         # A caller can put user_api_key_hash in the provider's metadata too.
         block = None
@@ -198,6 +279,13 @@ class Scan(CustomLogger):
             TOLD.found(user_api_key_dict.key_alias, route, (verdict.reason,))
             raise Refusal(400, "the request holds a secret that the router can't remove")
         raise Refusal(503, "the router could not scan the request for secrets")
+
+    async def async_post_call_failure_hook(self, request_data: dict[str, object], original_exception: Exception,
+                                           user_api_key_dict: UserAPIKeyAuth, traceback_str: str | None = None) -> None:
+        """litellm calls this once it has no retry or fallback left. The gate sends the status: litellm takes a new
+        error from here on some routes, and on /v1/messages it does not."""
+        if (final := FINAL.get(None)) is not None:
+            final.append(original_exception)
 
 
 scan = Scan()
