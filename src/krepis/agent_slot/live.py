@@ -250,7 +250,8 @@ class BoxRuntime:
         os.replace(staged / "role", role)
         shutil.rmtree(staged)
         manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
-        config = cast(dict[str, object], json_document(context.show(self.repo, str(record["ops_sha"]), manifest.config).decode()))
+        config = context.config_document(self.repo, str(record["ops_sha"]), manifest.config,
+                                        self.settings.layout, self.agent)
         if not isinstance(config.get("health_path"), str):
             raise swap.Refused("candidate config has no health_path")
         self.health_path = Path(cast(str, config["health_path"]))

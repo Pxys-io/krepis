@@ -9,7 +9,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, 
 from krepis.strict_config import yaml_document
 
 from .agent_folder import INPUT_NAME, JOB_ENDINGS
-from .context import Layout, mapping, with_defaults
+from .context import (Layout, local_config_defaults, local_manifest_defaults, mapping,
+                      missing_shared_defaults, product_folder, with_defaults)
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
@@ -321,6 +322,16 @@ def deployment_document(path: Path) -> dict[str, object]:
     if shared:
         document["live"] = {agent: with_defaults(shared, mapping(own, "a live block"), agent)
                             for agent, own in mapping(document.get("live"), "live").items()}
+    layout_value = document.get("layout")
+    if isinstance(layout_value, dict) and isinstance(layout_value.get("agents_dir"), str):
+        layout = Layout(agents_dir=layout_value["agents_dir"])
+        missing = missing_shared_defaults(path, document, layout)
+        if missing:
+            raise ValueError("shared defaults present in git are missing from the release: " + ", ".join(missing))
+        product = product_folder(document)
+        if product is not None:
+            _ = local_manifest_defaults(path, product, layout)
+            _ = local_config_defaults(path, product, layout)
     return document
 
 
