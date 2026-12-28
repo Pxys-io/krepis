@@ -25,7 +25,7 @@ _STATUS_IN_TEXT_RE = re.compile(r"[Ee]rror code:\s*(\d{3})\b")
 
 #: LiteLLM appends the fallback's failure to the message of the original error.
 _FALLBACK_NOISE_RE = re.compile(
-    r"\n?(?:Received Model Group=|Error doing the fallback:|"
+    r"\n?(?:\nLiteLLM: |Received Model Group=|Error doing the fallback:|"
     r"Available Model Group Fallbacks=).*",
     re.DOTALL,
 )

@@ -447,7 +447,7 @@ def test_the_scan_learns_who_may_use_the_claude_plan_and_by_default_nobody_may(t
 def test_a_plan_model_never_takes_the_name_of_another_model(tmp_path: Path) -> None:
     def named(doc: Any, _: Path) -> None:
         version = {"model": "v", "offered_as": "a/v", "since": date(2026, 1, 1)}
-        doc["models"] += [{"id": name, "model": "v", "provider": "anthropic", "route": "egress_proxy", "status": "active"}
+        doc["models"] += [{"id": name, "name": name, "model": "v", "provider": "anthropic", "route": "egress_proxy", "status": "active"}
                           for name in ("claude", "claude-plan")]
         doc["keywords"] = {"claude": {"offers": "a/v", "versions": [version]}}
 
@@ -461,7 +461,7 @@ def test_only_a_live_model_that_anthropic_itself_serves_is_offered_on_the_plan(t
     rows = (("claude-on", "v", "active"), ("claude-off", "v", "unavailable"), ("claude-resold", "anthropic/v", "active"))
 
     def named(doc: Any, _: Path) -> None:
-        doc["models"] += [{"id": name, "model": model, "provider": "anthropic", "route": "egress_proxy", "status": status}
+        doc["models"] += [{"id": name, "name": f"{name.title()} (API)", "model": model, "provider": "anthropic", "route": "egress_proxy", "status": status}
                           for name, model, status in rows]
         doc["keywords"] = {name: {"offers": "a/v", "versions": [{"model": model, "offered_as": "a/v", "since": date(2026, 1, 1)}]}
                            for name, model, _status in rows}
@@ -470,6 +470,28 @@ def test_only_a_live_model_that_anthropic_itself_serves_is_offered_on_the_plan(t
     _registry(named)(config.parent)
     names = {row["model_name"] for row in yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]}
     assert {name for name in names if name.startswith("claude-")} == {"claude-on", "claude-on-plan", "claude-resold"}
+
+
+def test_a_person_sees_only_names_without_a_version_each_with_the_version_it_runs(tmp_path: Path) -> None:
+    def named(doc: Any, _: Path) -> None:
+        doc["models"] += [{"id": name, "name": "Claude Sonnet (API)", "model": "claude-sonnet-9", "provider": "anthropic",
+                           "route": "egress_proxy", "status": "active", "upstream_host": PROVIDER}
+                          for name in ("claude-sonnet", "claude-api-sonnet-9")]
+        doc["keywords"] = {"claude-sonnet": {"offers": "anthropic/claude-sonnet-.*", "versions": [
+            {"model": "claude-sonnet-9", "offered_as": "anthropic/claude-sonnet-9", "since": date(2026, 1, 1)}]}}
+
+    config = release(tmp_path, _set("router", claude_plan_callers=["builder"], scan_requests=True, upstreams={
+        PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"}}))
+    _registry(named)(config.parent)
+
+    def seen(**without: Any) -> dict[str, tuple[str, str]]:
+        rows = yaml.safe_load(host.proxy_config(*loaded(config), **without))["model_list"]
+        return {row["model_name"]: (info["display_name"], info["description"])
+                for row in rows if "description" in (info := row.get("model_info", {}))}
+
+    plan = {"claude-sonnet-plan": ("Claude Sonnet (subscription)", "claude-sonnet-9")}
+    assert seen() == {"claude-sonnet": ("Claude Sonnet (API)", "claude-sonnet-9"), **plan}
+    assert seen(without=[PROVIDER]) == plan  # a plan does not need the provider's key
 
 
 PLAN = [(b"User-Agent", b"claude-cli/2.1.358 (external, sdk-cli)"), (b"Authorization", b"Bearer sk-ant-oat01-fake"),
@@ -1080,3 +1102,45 @@ def test_a_callers_key_hash_does_not_put_scan_times_in_the_provider_request(
         assert isinstance(own, dict)
         logs = own["spend_logs_metadata"]
         assert logs["scan_seconds"] >= 0 and logs["scan_failed"] is False
+
+
+@pytest.mark.parametrize(("error", "route", "begun", "sent"), [
+    ({"status_code": 500}, "/v1/messages", 500, (503, None)),
+    ({"status_code": 408}, "/v1/chat/completions", 408, (503, None)),
+    ({"status_code": 429, "headers": {"retry-after": "30"}}, "/v1/messages", 429, (429, "30")),
+    ({"status_code": 429, "headers": {"retry-after": "Mon, 04 Jan 2027 07:00:00 GMT"}}, "/v1/responses", 429,
+     (429, "Mon, 04 Jan 2027 07:00:00 GMT")),
+    ({"status_code": 429, "headers": {"retry-after": "-1"}}, "/v1/messages", 429, (429, None)),
+    ({"status_code": 429, "headers": {"retry-after": "soon\r\nx: y"}}, "/v1/messages", 429, (429, None)),
+    ({"status_code": 429, "headers": {"retry-after": "9" * 40}}, "/v1/messages", 429, (429, None)),
+    ({"status_code": 400}, "/v1/messages", 400, (400, None)),
+    ({"status_code": 500}, "/v1/chat/completions", 400, (400, None)),  # litellm broke on a malformed request
+    ({"args": ("Your credit balance is too low to use the API",)}, "/v1/messages", 400, (402, None)),
+    ({"args": ("You exceeded your current quota",), "body": {"code": "insufficient_quota"}}, "/v1/chat/completions", 429,
+     (402, None)),
+    ({"args": ("Slow down\n\nLiteLLM: Fallback to b also failed: insufficient_quota",), "headers": {"retry-after": "7"}},
+     "/v1/chat/completions", 429, (429, "7")),
+    ({"status_code": 500}, "/v1/chat/completions", 200, (200, None)),  # an answer that had begun, or a fallback's
+    ({"status_code": 500}, "/anthropic/v1/messages", 500, (500, None)),  # Claude Code gets Anthropic's own answer
+])
+def test_an_error_has_the_status_of_its_kind_on_every_ordinary_route(
+        error: dict[str, Any], route: str, begun: int, sent: tuple[int, str | None], monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("litellm")
+    from krepis.router_host import request_scan
+
+    monkeypatch.setattr(request_scan, "CALLERS", frozenset({"builder"}))
+    monkeypatch.setattr(request_scan, "_from_claude_code", lambda _: True)
+    seen: list[Any] = []
+
+    async def app(_scope: object, _receive: object, send: Any) -> None:
+        raised = Exception(*error.pop("args", ()))
+        vars(raised).update(error)
+        await request_scan.scan.async_post_call_failure_hook({}, raised, cast("Any", None))
+        await send({"type": "http.response.start", "status": begun, "headers": []})
+
+    async def send(message: Any) -> None:
+        seen.append(message)
+
+    scope: Any = {"type": "http", "method": "POST", "path": route, "headers": []}
+    asyncio.run(request_scan._Gate(app)(scope, cast("Any", None), send))
+    assert (seen[0]["status"], dict(seen[0]["headers"]).get(b"retry-after")) == (sent[0], sent[1] and sent[1].encode())
