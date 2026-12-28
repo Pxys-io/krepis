@@ -209,7 +209,10 @@ class Rows:
 
     @staticmethod
     def key(row: dict[str, object]) -> str:
-        return hashlib.sha256(json.dumps([row["kind"], row["item"]]).encode()).hexdigest()[:16]
+        kind, item = row["kind"], row["item"]
+        if not isinstance(kind, str) or not isinstance(item, str):
+            raise ValueError("a row needs a kind and an item")
+        return hashlib.sha256(json.dumps([kind, item]).encode()).hexdigest()[:16]
 
     @classmethod
     def read(cls, deployment: LiveSettings, name: str, job: str, day: str) -> Rows:
@@ -282,7 +285,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
             rows = Rows.read(deployment, name, job, local_date(calendar, now))
         except (OSError, ValueError, KeyError, TypeError) as error:
             return failed("rows_failed", error_type=type(error).__name__)
-        run_id = event["run_id"] = f"{job}-{now.strftime('%Y-%m-%d-%H%M%S')}"
+        run_id = event["run_id"] = f"{job}-{now.strftime('%Y-%m-%d-%H%M%S.%f')}"
         event.update(new=len(rows.new), known=len(rows.known), history=rows.history)
         if not rows.new:
             return done(f"nothing new, {len(rows.known)} known")

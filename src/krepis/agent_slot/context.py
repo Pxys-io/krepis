@@ -14,6 +14,8 @@ from pydantic.dataclasses import dataclass as validated_dataclass
 
 from krepis.strict_config import yaml_document
 
+from .agent_folder import is_rows
+
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
@@ -22,8 +24,6 @@ JOB = AGENT
 #: systemd `OnCalendar=` text: letters, digits and the calendar syntax's punctuation, so it cannot
 #: end the unit line or add a directive (systemd.time(7)).
 CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+_-]{1,80}")
-#: A file in the agent's inputs folder.
-ROWS = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\.json")
 
 
 @validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
@@ -179,7 +179,7 @@ def live_jobs(doc: dict[str, object]) -> dict[str, LiveJob]:
         if not CALENDAR.fullmatch(calendar):
             raise ValueError("live.jobs calendar refused")
         rows = text(row, "rows", "live.jobs entry") if "rows" in row else None
-        if rows is not None and not ROWS.fullmatch(rows):
+        if rows is not None and not is_rows(rows):
             raise ValueError("live.jobs rows must be the name of a .json file")
         jobs[name] = LiveJob(text(row, "prompt", "live.jobs entry"), calendar, rows)
     return jobs

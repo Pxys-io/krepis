@@ -6,10 +6,21 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import stat
 from pathlib import Path
 
+#: A file that the host copies into the agent's inputs folder: a plain name, so a copy never leaves the folder.
+INPUT_NAME = r"^[a-z0-9][a-z0-9._-]{0,63}$"
+#: The endings of what a job with rows writes there (`krepis.agent_slot.job`), which no input may have.
+JOB_ENDINGS = (".new.json", ".given.json")
+
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def is_rows(name: str) -> bool:
+    """Whether a job may watch the input `name`."""
+    return re.fullmatch(INPUT_NAME, name) is not None and name.endswith(".json") and not name.endswith(JOB_ENDINGS)
 
 
 def open_folder(root: Path, *below: str, create: bool = False) -> int:

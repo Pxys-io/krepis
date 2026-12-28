@@ -1467,17 +1467,23 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     assert run(morning, "a") == (0, None, [(["a"], [])])
     assert run(morning, "a") == (0, None, [])
     # A record of another shape is not a quiet day, and neither is none.
-    for body in ('{"rows": {}}', '{"rows": ""}', '{"rows": ["x"]}', '[]', '{"rows": [{"item": "a"}]}', None):
+    for body in ('{"rows": {}}', '{"rows": ""}', '{"rows": ["x"]}', '[]', '{"rows": [{"item": "a"}]}',
+                 '{"rows": [{"kind": "review", "item": {"a": 1}}]}', None):
         (inputs / "stuck.json").unlink()
         if body is not None:
             (inputs / "stuck.json").write_text(body)
         status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
                                s3=Store(), build=lambda **kwargs: {}, now=morning)
         assert (status, line["reason"]) == (1, "rows_failed"), body
-    job_entry = {"prompt": "p.md", "calendar": "*-*-* 07,09:35 America/Los_Angeles", "rows": "stuck.json"}
-    assert context.live_jobs({"live": {"jobs": {"sweep": job_entry}}})["sweep"].rows == "stuck.json"
-    with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):
-        context.live_jobs({"live": {"jobs": {"sweep": {"prompt": "p.md", "calendar": "daily", "rows": "../x.json"}}}})
+
+    def watched(rows):
+        entry = {"prompt": "p.md", "calendar": "*-*-* 07,09:35 America/Los_Angeles", "rows": rows}
+        return context.live_jobs({"live": {"jobs": {"sweep": entry}}})["sweep"].rows
+
+    assert watched("review_queue.v1.json") == "review_queue.v1.json"
+    for refused in ("../x.json", "x.txt", "sweep.given.json"):
+        with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):
+            watched(refused)
 
 
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
