@@ -1,4 +1,4 @@
-"""What the S3 telemetry sinks share: a buffer of records that survives a failed PUT, and one sink per process.
+"""What the S3 telemetry sinks share: a buffer of records that survives a failed PUT.
 
 :mod:`krepis.cost_sink` and :mod:`krepis.trace_sink` say what a record is and how an object is named and encoded.
 """
@@ -10,7 +10,7 @@ import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from typing import ClassVar, ParamSpec, Protocol, TypeVar, cast
+from typing import ClassVar, Protocol, cast
 
 #: The date partition and the call site. One object holds records of one group.
 Group = tuple[str, str]
@@ -160,7 +160,3 @@ class BufferedS3Sink(ABC):
     @abstractmethod
     def flush(self) -> int:
         """Write what is buffered. Returns the number of record objects written. Never raises."""
-
-
-P = ParamSpec("P")
-R = TypeVar("R")

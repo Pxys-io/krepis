@@ -81,7 +81,7 @@ class RegistryCapabilities(TypedDict, total=False):
     cache_min_tokens_source: str | None
     cache_ttl_seconds: int | None
     # Forward-compatible single enum the registry is moving to; read first by
-    # `_caching_flags` before falling back to the two legacy booleans.
+    # `caching_flags` before falling back to the two legacy booleans.
     caching_mechanism: str | None
 
 
@@ -990,7 +990,7 @@ def _params_copy(entry: RegistryRow) -> RegistryParams:
     return params.copy() if params else RegistryParams()
 
 
-def _caching_flags(entry: RegistryRow) -> tuple[bool, bool]:
+def caching_flags(entry: RegistryRow) -> tuple[bool, bool]:
     """Return ``(explicit_breakpoints, automatic_prefix)`` for one model entry.
 
     The two caching mechanisms are **mutually exclusive** and impose opposite
@@ -1782,7 +1782,7 @@ def _resolve_group_json(
         # Cache pricing below is primary-derived too: everything describing
         # "what serves this group" comes from one entry.
         _primary_entry = models_by_id.get(live_ids[0], _EMPTY_ROW)
-        _group_pc, _group_apc = _caching_flags(_primary_entry)
+        _group_pc, _group_apc = caching_flags(_primary_entry)
         # Per-model fact, read off the PRIMARY — never an any() over the
         # group: a group-level capability derived from its members declares
         # support the served model may not have, and the client then builds a
@@ -2032,7 +2032,7 @@ def _resolve_group_json(
         # Extract cache pricing, from which a caller decides its caching config
         cache_pricing = _cache_pricing_fields(entry)
 
-        _entry_pc, _entry_apc = _caching_flags(entry)
+        _entry_pc, _entry_apc = caching_flags(entry)
 
         _display_name = f"{model_str} ({group})"
 
@@ -2445,7 +2445,7 @@ def _route_to_spec(
             (route.get("capabilities") or {}).get("streaming", False)
         ),
         # Which CACHING MECHANISM the served model uses, derived by
-        # `_caching_flags` from the group's PRIMARY. A spec without them would
+        # `caching_flags` from the group's PRIMARY. A spec without them would
         # declare no mechanism, and marker emission would fall back to a
         # transport check, which gives an Anthropic model reached over an
         # OpenAI-shaped route zero caching, silently, at roughly 10x the
@@ -2802,7 +2802,7 @@ def _resolve_model_json(
             _group = _g
             break
 
-    _pc, _apc = _caching_flags(entry)
+    _pc, _apc = caching_flags(entry)
     _cache_pricing = _cache_pricing_fields(entry)
 
     _params: RegistryParams = _params_copy(entry)

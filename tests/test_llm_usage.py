@@ -708,13 +708,22 @@ def test_empty_and_literal_unknown_models_share_a_row(connection, settings):
     assert run(connection, settings)[0][str(DAY), "router", "unattributed", "unknown"]["calls"] == 2
 
 
-def test_a_codex_session_is_not_counted_again_for_each_call_it_makes_through_the_router(connection, settings):
+@pytest.mark.parametrize("plan", [{"provider": "chatgpt", "tokens": 0, "out": 0}, {"provider": "claude-plan"}])
+def test_a_plan_session_is_not_counted_again_for_each_call_it_makes_through_the_router(connection, settings, plan):
     history(connection)
     trace(connection, "session")
     for number in range(3):
-        router(connection, f"turn-{number}", model="gpt-6-astra", tokens=0, out=0, spend=0, provider="chatgpt")
+        router(connection, f"turn-{number}", spend=0, **plan)
     rows, error = run(connection, settings)
     assert (calls(rows), total(rows)["calls_unpriced"], error) == (1, 0, None)
+
+
+def test_extra_usage_billed_past_a_plan_is_missing_from_the_spend(connection, settings):
+    history(connection)
+    router(connection, "in the plan", provider="claude-plan", spend=0)
+    router(connection, "past the plan", provider="claude-plan", spend=0.5)
+    rows, error = run(connection, settings)
+    assert (calls(rows), total(rows)["spend_usd"], error) == (1, 0.5, None)
 
 
 def test_incomplete_trace_usage_is_unknown_not_zero(connection, settings):

@@ -36,19 +36,17 @@ Outcomes: ``ok``, ``fail`` (a named reason), ``unavailable`` (the route or CLI
 could not be reached from here, or the provider refused every call for want of
 credit: a known external state, reported, never counted as proof) and ``skipped`` (not probeable from this context). The record
 is the fleet check-record shape (``schema_version``, ``check_id``, ``status``,
-``summary``, ``findings``) plus ``results``; :func:`main` writes it to a file
-the operator's scheduler publishes. Nothing here names a host, bucket or
-account: those are operator configuration.
+``summary``, ``findings``) plus ``results``. Nothing here names a host, bucket
+or account: those are operator configuration.
 
-Real calls are billed. :func:`main` refuses to run without ``--live``.
+Real calls are billed. :mod:`krepis.router_probes.model_probe_host` runs this
+on a schedule.
 """
 from __future__ import annotations
 
-import argparse
 import datetime as _dt
 import json
 import os
-import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -78,7 +76,6 @@ __all__ = [
     "probe_agent",
     "probe_all",
     "build_record",
-    "main",
 ]
 
 CHECK_ID = "router-model-probe"
@@ -422,7 +419,6 @@ def run_cli(argv: List[str], stdin: bytes, deadline_s: float = AGENT_DEADLINE_S)
 def probe_all(registry: object, *, exec_context: str,
               api: Callable[..., ProbeResult] = probe_api_model,
               agent: Callable[..., ProbeResult] = probe_agent,
-              only: Optional[Sequence[str]] = None,
               kinds: Sequence[str] = ("api", "agent")) -> List[ProbeResult]:
     """Probe every active API model and agent CLI in *registry*, in id order.
 
@@ -435,8 +431,6 @@ def probe_all(registry: object, *, exec_context: str,
     models: Mapping[str, Mapping[str, object]] = getattr(registry, "models")
     for model_id in sorted(models if "api" in kinds else ()):
         entry = models[model_id]
-        if only and model_id not in only:
-            continue
         if entry.get("status") in mr.EXCLUDED_STATUSES:
             continue
         if entry.get("chaos_probe"):
@@ -461,8 +455,6 @@ def probe_all(registry: object, *, exec_context: str,
     if "agent" in kinds and "agent_registry" in doc:
         agents = mr.load_agents(cast("mr.Registry", registry))
         for agent_id in sorted(agents.agents):
-            if only and agent_id not in only:
-                continue
             if agents.agents[agent_id]["status"] in mr.EXCLUDED_STATUSES:
                 continue
             try:
@@ -530,38 +522,3 @@ def build_record(results: Sequence[ProbeResult], *, ran_at: Optional[str] = None
         "results": [{**asdict(r), "call_ok": r.status == "ok",
                      "outcome": "call_ok" if r.status == "ok" else r.reason} for r in results],
     }
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    from . import model_registry as mr
-    from . import router
-
-    ap = argparse.ArgumentParser(description="Probe every registry model through the router, thinking on.")
-    ap.add_argument("--live", action="store_true", help="required: the probe makes billed calls")
-    ap.add_argument("--out", required=True, help="path the check record is written to")
-    ap.add_argument("--only", action="append", default=None, help="probe only this id (repeatable)")
-    ap.add_argument("--kind", action="append", choices=("api", "agent"), default=None,
-                    help="probe only this kind (repeatable; default both)")
-    args = ap.parse_args(argv)
-    if not args.live:
-        print("refusing to make billed calls without --live", file=sys.stderr)
-        return 2
-    path = router._find_registry()  # pyright: ignore[reportPrivateUsage]
-    if not path:
-        print("LLM_MODEL_REGISTRY.yaml not found; set LLM_MODEL_REGISTRY_PATH", file=sys.stderr)
-        return 2
-    exec_context = router._resolve_exec_context(None)  # pyright: ignore[reportPrivateUsage]
-    results = probe_all(mr.load_registry(path), exec_context=exec_context, only=args.only,
-                        kinds=tuple(args.kind or ("api", "agent")))
-    record = build_record(results)
-    tmp = Path(args.out).with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
-    tmp.replace(args.out)
-    for r in results:
-        print(f"{r.status:<11} {r.kind:<5} {r.id:<40} thinking={r.thinking:<12} {r.reason or r.detail}")
-    print(record["summary"])
-    return 1 if record["status"] == "error" else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

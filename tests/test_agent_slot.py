@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
+from types import SimpleNamespace
 import json
 import os
 import subprocess
@@ -288,6 +290,34 @@ def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_pat
     assert "Environment=API_KEY_FILE=/run/agent-secrets/API_KEY" in unit
     assert "ExecStartPre=/usr/bin/python3 -I -m krepis.agent_slot.secret_files write " in unit
     assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.secret_files remove " in unit
+
+
+def test_the_live_containers_output_reaches_the_units_journal_whatever_the_hosts_default_log_driver(tmp_path, settings,
+                                                                                                     deployment):
+    """A host whose podman defaults to a file log driver kept the agent's start error out of the journal."""
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
+                        role=tmp_path / "role")
+    assert "\nLogDriver=passthrough\n" in unit
+
+
+def test_a_promotion_never_records_the_old_unit_as_failed_on_a_stop_timeout(tmp_path, settings, deployment):
+    """systemd's stop bound fell under podman's own grace, so each swap logged the old unit as timed out (12-27)."""
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        image_spec=tmp_path / "image.json", deployment=deployment, umount=settings.umount,
+                        role=tmp_path / "role")
+    container = int(re.search(r"^StopTimeout=(\d+)$", unit, re.M).group(1))
+    service = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.M).group(1))
+    assert container >= 30 and service > container
+    # The host's own stop call waits longer than the unit may take, so a normal slow stop is never cut off.
+    waited: list[float] = []
+
+    def run(argv, *, timeout):
+        waited.append(timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    live.BoxRuntime._stop(SimpleNamespace(run=run, deployment=SimpleNamespace(unit="example.service")))
+    assert waited and waited[0] > service
 
 
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
@@ -679,7 +709,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    table, index, runner_version, swap, style, insert, *_ = executions
+    table, index, runner_version, swap, style, flaky, insert, *_ = executions
     # The schema is the database's; a login that may not create schemas still writes its rows.
     assert not any(isinstance(e, tuple) and "CREATE SCHEMA" in e[0] for e in executions)
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
@@ -687,6 +717,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
     assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
     assert style[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS style_misses ")
+    assert flaky[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS flaky ")
     sql, params = insert
     assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
@@ -1842,6 +1873,16 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                "agens": {"event": "wiki_push_refused", "error": "non_fast_forward", "msg": "text"},
                                "agens_warnings": [{"event": "lead_silent", "fire": "f1"}], "detail": "free text"}
     now = datetime(2026, 12, 26, tzinfo=timezone.utc)
+    # A lead whose sandbox could not start (2026-12-27) said only bash_sandbox_unavailable off the box: its system
+    # error is published with it, and the free-text bubblewrap line is not.
+    sandbox = {**line, "agens_warnings": [{"event": "bash_sandbox_unavailable", "code": "EACCES", "exit": 1,
+                                           "name": "Error"}] * 8 + [{"event": "lead_silent"}]}
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-lead-gen",
+                                                label="Gen lead", cadence_minutes=60, line=sandbox, now=now)
+    published = [f["detail"] for f in cast("list[dict[str, str]]",
+                                           store.bodies["checks/agent-lead-gen/latest.json"]["findings"])
+                 if f["key"] == "agens_warning"]
+    assert published == ["bash_sandbox_unavailable(code=EACCES name=Error exit=1) x8", "lead_silent"]
     assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
                                                 label="Gen wiki", cadence_minutes=60, line=line, now=now)
     envelope = store.bodies["checks/agent-wiki-gen/latest.json"]
@@ -1849,7 +1890,7 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
     findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]", envelope["findings"])}
     assert findings == {"reason": "wiki_publish_failed", "step": "publish", "exit_code": "2",
                         "agens_event": "wiki_push_refused", "agens_error": "non_fast_forward",
-                        "agens_warnings": "lead_silent"}
+                        "agens_warning": "lead_silent"}
     # A run that published its own verdict keeps it; a failed write leaves the stop hook's envelope.
     assert not publish_agens_health.publish_failure(_Puts(), settings, _envelope, check_id="x", label="x",
                                                     cadence_minutes=60, line={**line, "verdict_published": True},
@@ -1951,3 +1992,74 @@ def test_a_kept_release_staged_on_another_host_starts_under_the_accounts_number_
     monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=uid + 1, pw_gid=gid))
     with pytest.raises(swap.Refused, match=f"^{swap.ACCOUNT_ID_CHANGED}$"):
         runtime.ensure_running(PIN)
+
+
+def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_one_does():
+    """A model-judged case that failed once in one audience failed the whole bench, and the fail stood until reset."""
+    events = [{"event_id": f"e-{audience}-{case}", "kind": audience, "text": case}
+              for case in ("live_value", "greeting") for audience in ("dm", "mention")]
+
+    def row(event, passed):
+        return {"event_id": event["event_id"], "audience": event["kind"], "case": event["text"], "passed": passed,
+                "failed": [] if passed else ["admits_unknown"], "style": [], "error": None,
+                "status": "delivered" if passed else "missing"}
+
+    first = [row(event, event["event_id"] != "e-mention-live_value") for event in events]
+    asked = []
+
+    def bench(second_pass):
+        def run(name, scripted):
+            asked.append((name, [event["event_id"] for event in scripted]))
+            return [row(event, second_pass) for event in scripted]
+        return run
+
+    cases = slot.rerun_failed(first, events, bench(True))
+    # Both audiences of the failed case run again, under new ids; the passing case does not.
+    assert asked == [("rerun", ["e-dm-live_value-again", "e-mention-live_value-again"])]
+    verdict, reason = slot.verdict_of(cases)
+    assert verdict == "pass" and "(1 only on a second try)" in reason
+    noisy = next(c for c in cases if c["event_id"] == "e-mention-live_value")
+    assert noisy["flaky"] and noisy["first_failed"] == ["admits_unknown"] and noisy["failed"] == []
+    # The row is the rerun's reading under the original id: a reply missing the first time reads as delivered.
+    assert noisy["passed"] and noisy["event_id"] == "e-mention-live_value" and noisy["status"] == "delivered"
+    assert slot.verdict_of(slot.rerun_failed(first, events, bench(False)))[0] == "fail"
+    # A case that fails again in its other audience is recorded as the rerun saw it: the DM's second failure is named,
+    # and the mention keeps its first miss beside its rerun pass.
+    swapped = slot.rerun_failed(first, events, lambda name, scripted: [
+        row(event, "e-dm" not in event["event_id"]) for event in scripted])
+    verdict, reason = slot.verdict_of(swapped)
+    assert verdict == "fail" and "dm:live_value admits_unknown (also on a second try)" in reason
+    mention = next(c for c in swapped if c["event_id"] == "e-mention-live_value")
+    assert mention["retried"] and mention["first_failed"] == ["admits_unknown"] and not mention["flaky"]
+    # A rerun the router could not serve leaves the bench unknown, retried later, never a standing fail.
+    unreachable = slot.rerun_failed(first, events, lambda name, scripted: [
+        {**row(event, False), "error": "router_request_failed"} for event in scripted])
+    assert slot.verdict_of(unreachable)[0] == "unknown"
+    # The router failing one audience's rerun marks that row alone: the other audience keeps its own passing rerun.
+    partly = slot.rerun_failed(first, events, lambda name, scripted: [
+        {**row(event, False), "error": "router_request_failed"} if "e-dm" in event["event_id"] else row(event, True)
+        for event in scripted])
+    assert slot.verdict_of(partly) == ("unknown", "router could not serve 1/4 cases (router_request_failed)")
+    recovered = next(c for c in partly if c["event_id"] == "e-mention-live_value")
+    assert recovered["passed"] and recovered["retried"] and recovered["error"] is None
+    from krepis.agent_slot import metrics
+    assert metrics.store_row({"run_id": "r", "agent": AGENT, "verdict": "pass", "reason": "", "ran_at": "t",
+                              "cases": cases})[-1] == 1
+    # A case the router could not serve is not benched again here: it is an unknown, retried after RETRY_S.
+    unserved = [{**c, "passed": False, "error": "router_request_failed"} if c["case"] == "greeting" else c
+                for c in first]
+    asked.clear()
+    slot.rerun_failed([c for c in unserved if c["case"] == "greeting"], events[2:], bench(True))
+    assert asked == []
+
+
+def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_record():
+    """A lead run stopped at the sandbox probe with EACCES, but the kept warning dropped the code: the cause was unseen."""
+    from krepis.agent_slot import job
+    line = ('{"level": 50, "event": "bash_sandbox_unavailable", "step": "probe", "exit": null, "reason": "other", '
+            '"error": "unexpected_error", "name": "Error", "code": "EACCES", "msg": "free text", '
+            '"unmatched": "free text"}\n'
+            '{"level": 40, "event": "lead_silent", "code": "not a token", "name": 3, "exit": "1"}')
+    assert job.agens_warnings(line) == [{"event": "bash_sandbox_unavailable", "error": "unexpected_error",
+                                        "reason": "other", "step": "probe", "code": "EACCES", "name": "Error",
+                                        "exit": None}, {"event": "lead_silent"}]
