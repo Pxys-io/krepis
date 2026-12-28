@@ -19,7 +19,7 @@ from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import live, metrics, network, slot
+from . import job, live, metrics, network, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
 from .settings import Settings
 
@@ -60,6 +60,10 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
         reported = cast(dict[str, object], agens)
         findings += [{"key": f"agens_{key}", "detail": str(reported[key])} for key in ("event", "error", "reason")
                      if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
+        # The cause Agens gives an unnamed error (`unexpected_error`): its system code and error class, kept in the
+        # same fixed shape as a warning's (`job.CAUSE`), so the record says EACCES or ENOENT without the journal.
+        findings += [{"key": f"agens_{key}", "detail": str(reported[key])} for key in ("code", "name")
+                     if job.CAUSE[key](reported.get(key))]
     warnings = line.get("agens_warnings")
     if isinstance(warnings, list):
         # One finding per distinct warning (at most job.MAX_WARNINGS), repeats counted, so no cut drops a cause.

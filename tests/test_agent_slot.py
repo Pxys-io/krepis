@@ -1865,6 +1865,29 @@ def _envelope(*, check_id: str, label: str, status: str, summary: str, cadence_m
     return {"check_id": check_id, "status": status, "summary": summary, "findings": findings, "cadence_minutes": cadence_minutes}
 
 
+def test_an_unnamed_agens_failure_publishes_its_system_code_and_error_class(settings: Settings) -> None:
+    """Gen's first wiki consolidation on a new server (2026-12-28) failed as unexpected_error and its record said
+    nothing more: the EACCES or ENOENT that Agens logged beside it stayed in the server's journal."""
+    store = _Puts()
+    line: dict[str, object] = {"outcome": "error", "reason": "wiki_consolidate_failed", "exit_code": 1,
+                               "agens": {"event": "command_failed", "error": "unexpected_error", "name": "Error",
+                                         "code": "ENOENT", "msg": "free text"}}
+    now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]",
+                                                     store.bodies["checks/agent-wiki-gen/latest.json"]["findings"])}
+    assert (findings["agens_code"], findings["agens_name"]) == ("ENOENT", "Error")
+    # Only the fixed shape is kept: a path or a sentence in either field never reaches the record.
+    store = _Puts()
+    line["agens"] = {"event": "command_failed", "error": "unexpected_error", "code": "/var/lib/x: no such file",
+                     "name": "has spaces"}
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    keys = [f["key"] for f in cast("list[dict[str, str]]", store.bodies["checks/agent-wiki-gen/latest.json"]["findings"])]
+    assert "agens_code" not in keys and "agens_name" not in keys
+
+
 def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Settings) -> None:
     """Gen's first wiki run failed (2026-12-26) and its record said only `exit_status=1`: the reason sat in the
     server's journal, which nobody off the box can read."""
