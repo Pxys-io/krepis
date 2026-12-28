@@ -74,8 +74,8 @@ def copy_pages(pages: PageSource, folder: int, fetch: Fetch, copied: list[dict[s
             continue
         copied.append({"key": url, "file": f"{pages.folder}/{name}.txt", "bytes": len(data)})
     for old in os.listdir(folder):
-        name, dot, _ = old.rpartition(".txt")
-        if dot and name not in names:
+        name = old.removesuffix(".txt")
+        if name != old and name not in names:
             try:
                 os.unlink(old, dir_fd=folder)
             except OSError as error:

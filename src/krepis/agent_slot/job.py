@@ -23,7 +23,6 @@ import math
 import re
 import subprocess
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -200,10 +199,12 @@ class Rows:
     known: list[dict[str, object]]
     #: The keys of every row given today, also of those the file no longer names.
     before: list[str]
+    #: False when today's history could not be read: the container can change it, and it is started anew.
+    history: bool
 
     @staticmethod
     def key(row: dict[str, object]) -> str:
-        return json.dumps([row["kind"], row["item"]])
+        return hashlib.sha256(json.dumps([row["kind"], row["item"]]).encode()).hexdigest()[:16]
 
     @classmethod
     def read(cls, deployment: LiveSettings, name: str, job: str, day: str) -> Rows:
@@ -212,12 +213,17 @@ class Rows:
         with opened(deployment) as folder:
             rows = cast(list[dict[str, object]], listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)[1])
             before: list[str] = []
-            with suppress(FileNotFoundError):
+            history = True
+            try:
                 last, keys = listed(agent_folder.read(folder, f"{job}.given.json", MAX_BYTES), "keys", str)
                 before = cast(list[str], keys) if last.get("day") == day else []
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                history = False
         given = set(before)
         return cls(deployment, job, day, [row for row in rows if cls.key(row) not in given],
-                   [row for row in rows if cls.key(row) in given], before)
+                   [row for row in rows if cls.key(row) in given], before, history)
 
     @property
     def run_id(self) -> str:
@@ -231,11 +237,13 @@ class Rows:
             agent_folder.write(folder, name, json.dumps(document, indent=1).encode())
 
     def give(self) -> None:
+        """Recorded before the job runs, so that no row is posted twice because the record failed after the post."""
         self._write(f"{self.job}.new.json", {"new": self.new, "known": self.known})
-
-    def given(self) -> None:
-        """Kept only after the job succeeded, so that a failed run's rows are new again at the next start."""
         self._write(f"{self.job}.given.json", {"day": self.day, "keys": [*self.before, *map(self.key, self.new)]})
+
+    def take_back(self) -> None:
+        """After a job that failed: its rows are new again at the next start."""
+        self._write(f"{self.job}.given.json", {"day": self.day, "keys": self.before})
 
 
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
@@ -272,14 +280,13 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if name is not None:
         try:
             rows = Rows.read(deployment, name, job, local_date(calendar, now))
-            if rows.new:
-                rows.give()
         except (OSError, ValueError, KeyError, TypeError) as error:
             return failed("rows_failed", error_type=type(error).__name__)
         run_id = event["run_id"] = rows.run_id
-        event.update(new=len(rows.new), known=len(rows.known))
+        event.update(new=len(rows.new), known=len(rows.known), history=rows.history)
         if not rows.new:
             return done(f"nothing new, {len(rows.known)} known")
+
     inspected = command([settings.podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}",
                          deployment.container_name], timeout=60)
     try:
@@ -289,17 +296,31 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     argv = cast(list[object], entrypoint) if isinstance(entrypoint, list) else []
     if not argv or not all(isinstance(part, str) for part in argv):
         return failed("container_not_running")
+
+    def undone(reason: str, **detail: object) -> tuple[int, dict[str, object]]:
+        if rows is not None:
+            try:
+                rows.take_back()
+            except OSError as error:
+                detail["take_back_error"] = type(error).__name__
+        return failed(reason, **detail)
+
+    try:
+        if rows is not None:
+            rows.give()
+    except OSError as error:
+        return undone("rows_failed", error_type=type(error).__name__)
     try:
         result = command([settings.podman, "exec", deployment.container_name, *cast(list[str], argv),
                           "job", "--config", deployment.config_target, "--job", job, "--run-id", run_id],
                          timeout=EXEC_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        return failed("job_timeout")
+        return undone("job_timeout")
+    except OSError as error:
+        return undone("job_not_started", error_type=type(error).__name__)
     if result.returncode != 0:
-        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
+        return undone("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout))
-    if rows is not None:
-        rows.given()
     return done(f"run {run_id} done" + (f", {len(rows.new)} new" if rows is not None else ""))
 
 
