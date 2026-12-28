@@ -229,7 +229,7 @@ def _plan_models(registry: Path) -> list[dict[str, object]]:
     return [{"model_name": name + PLAN_MODEL, "model_info": {"mode": PLAN_MODE},
              # Under a name of its own: litellm keeps one `mode` for all entries of the same model.
              "litellm_params": {"model": f"anthropic/claude-plan/{keyword.versions[0].model}",
-                                "api_base": "https://plan.invalid",
+                                "api_base": "http://127.0.0.1:1",  # where nothing listens
                                 "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}}
             for name, keyword in keywords.items() if document.models[name].get("provider") == "anthropic"]
 
