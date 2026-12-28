@@ -176,6 +176,8 @@ class InputSettings(StrictModel):
             raise ValueError("inputs needs files, pages or both")
         if self.files and self.bucket is None:
             raise ValueError("inputs files need a bucket")
+        if any(name.endswith((".new.json", ".given.json")) for name in self.files):
+            raise ValueError("inputs files may not end in .new.json or .given.json: the jobs write those")
         if self.pages is not None and self.pages.folder in self.files:
             raise ValueError("inputs pages folder must not be a file name")
         return self

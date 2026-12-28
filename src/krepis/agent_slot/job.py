@@ -9,8 +9,8 @@ on one UTC day never posts twice; release staging refuses a calendar with two st
 A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
 file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
 start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
-called and nothing is posted. Otherwise the job finds `<job>.json` beside it, `{"new": [rows], "known": [rows]}`, which
-its prompt tells it to read, and the run id comes from the date and the new rows.
+called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows]}`,
+which its prompt tells it to read, and the run id comes from the date and the new rows.
 
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
 prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
@@ -187,6 +187,8 @@ class Rows:
     day: str
     new: list[dict[str, object]]
     known: list[dict[str, object]]
+    #: The keys of every row given today, also of those the file no longer names.
+    before: list[str]
 
     @staticmethod
     def key(row: dict[str, object]) -> str:
@@ -196,12 +198,12 @@ class Rows:
     def read(cls, folder: Path, name: str, job: str, day: str) -> Rows:
         rows = cast(dict[str, list[dict[str, object]]], json.loads((folder / name).read_text()))["rows"]
         try:
-            before = cast(dict[str, object], json.loads((folder / f"{job}-given.json").read_text()))
+            before = cast(dict[str, object], json.loads((folder / f"{job}.given.json").read_text()))
         except FileNotFoundError:
             before = {}
         given = cast(list[str], before["keys"]) if before.get("day") == day else []
         return cls(folder, job, day, [row for row in rows if cls.key(row) not in given],
-                   [row for row in rows if cls.key(row) in given])
+                   [row for row in rows if cls.key(row) in given], given)
 
     @property
     def run_id(self) -> str:
@@ -214,12 +216,11 @@ class Rows:
         write(self.folder, name, json.dumps(document, indent=1).encode())
 
     def give(self) -> None:
-        self._write(f"{self.job}.json", {"new": self.new, "known": self.known})
+        self._write(f"{self.job}.new.json", {"new": self.new, "known": self.known})
 
     def given(self) -> None:
         """Kept only after the job succeeded, so that a failed run's rows are new again at the next start."""
-        keys = [self.key(row) for row in [*self.known, *self.new]]
-        self._write(f"{self.job}-given.json", {"day": self.day, "keys": keys})
+        self._write(f"{self.job}.given.json", {"day": self.day, "keys": [*self.before, *map(self.key, self.new)]})
 
 
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,

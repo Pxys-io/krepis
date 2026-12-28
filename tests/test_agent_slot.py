@@ -1405,7 +1405,7 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
             return subprocess.CompletedProcess(argv, 0, ANALYZED.replace("2026-12-24", "2027-12-24"), "")
         if "inspect" in argv:
             return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
-        given = json.loads((inputs / "sweep.json").read_text())
+        given = json.loads((inputs / "sweep.new.json").read_text())
         asked.append((argv[-1], [r["item"] for r in given["new"]], [r["item"] for r in given["known"]]))
         return subprocess.CompletedProcess(argv, code, "", "")
 
@@ -1430,6 +1430,9 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     assert run(morning, "a", "b") == (0, None, [(["b"], ["a"])])
     # 7 PM in Los Angeles is the next day in UTC, and still the same day for the job.
     assert run(morning + timedelta(hours=12), "a", "b") == (0, None, [])
+    # "a" is gone for one run and comes back the same day: it was given before.
+    assert run(morning, "b", "c") == (0, None, [(["c"], ["b"])])
+    assert run(morning, "a", "d") == (0, None, [(["d"], ["a"])])
     assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
     (inputs / "stuck.json").unlink()
     status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
