@@ -485,3 +485,61 @@ def test_a_busy_server_does_not_refuse_a_run_whose_isolation_probes_take_longer_
     assert bounds == [lead_run.EXEC_TIMEOUT_S] * 2 and lead_run.EXEC_TIMEOUT_S > network.EXEC_TIMEOUT_S
     assert lead_run.SETUP_S >= 60 + network.NFT_TIMEOUT_S + network.IP_TIMEOUT_S + network.INSPECT_TIMEOUT_S \
         + 2 * lead_run.EXEC_TIMEOUT_S
+
+
+def test_agent_write_applied(folder: Path, config: Path, capsys) -> None:
+    """A write file the agent left becomes one bot request and an outcome file with the issue URL."""
+    proposal = "write-0001"
+    (folder / f"write-{proposal}.json").write_text(json.dumps({
+        "proposal": proposal, "run_id": "run-0001", "repo": "example/tools",
+        "action": {"action": "issue-create", "title": "T", "body": "B"}}))
+    asked = []
+
+    def ask(request):
+        asked.append(request)
+        return {"outcome": "ok", "url": "https://github.com/example/tools/issues/12"}
+
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT, ask=ask, apply="apply")
+    assert asked == [{"action": "issue-create", "repo": "tools", "title": "T", "body": "B"}]
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text()) == {
+        "proposal": proposal, "outcome": "done", "url": "https://github.com/example/tools/issues/12"}
+    assert sorted(path.name for path in folder.iterdir()) == [f"outcome-{proposal}.json"]
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert {key: line[key] for key in ("agent", "proposal", "repo", "outcome", "run_id")} == {
+        "agent": AGENT, "proposal": proposal, "repo": "example/tools", "outcome": "done", "run_id": "run-0001"}
+    assert records == [line]
+
+
+def test_agent_write_outside_repos_refused(folder: Path, config: Path, capsys) -> None:
+    """A write naming a repository outside the bot's lead repositories is refused without a request."""
+    proposal = "write-0002"
+    (folder / f"write-{proposal}.json").write_text(json.dumps({
+        "proposal": proposal, "run_id": "run-0002", "repo": "example/other",
+        "action": {"action": "issue-comment", "number": 12, "body": "No."}}))
+    asked = []
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda request: asked.append(request) or {"outcome": "ok"}, apply="apply")
+    assert asked == []
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text()) == {
+        "proposal": proposal, "outcome": "failed", "reason": "lead_repo_refused"}
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (line["proposal"], line["repo"], line["outcome"], line["run_id"]) == (
+        proposal, "example/other", "failed", "run-0002")
+    assert records == [line]
+
+
+def test_agent_write_record_mode(folder: Path, config: Path, capsys) -> None:
+    """Under `apply: record` nothing is sent and the write's outcome says planned."""
+    proposal = "write-0003"
+    (folder / f"write-{proposal}.json").write_text(json.dumps({
+        "proposal": proposal, "run_id": "run-0003", "repo": "example/library",
+        "action": {"action": "issue-edit", "number": 9, "labels_add": ["ready:shipru"]}}))
+    asked = []
+    lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                          ask=lambda request: asked.append(request) or {"outcome": "ok"}, apply="record")
+    assert asked == []
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text()) == {
+        "proposal": proposal, "outcome": "planned"}
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (line["proposal"], line["repo"], line["outcome"], line["run_id"]) == (
+        proposal, "example/library", "planned", "run-0003")

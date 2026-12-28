@@ -90,6 +90,10 @@ class LeadBot(StrictModel):
     role: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9+=,.@_-]{1,64}$")]
     #: The GitHub owner of every track repository: the bot takes a repository name without its owner.
     owner: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,39}$")]
+    #: Optional explicit lead repositories for the bot (`owner/name` or `name`); otherwise the agent's listed tracks.
+    repos: list[str] = Field(default_factory=list)
+    #: Alternative spelling of `repos`, accepted in deployment inputs.
+    repositories: list[str] = Field(default_factory=list)
 
 
 class LeadSettings(StrictModel):
