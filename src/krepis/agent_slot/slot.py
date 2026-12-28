@@ -80,7 +80,7 @@ class Slot:
     prompts: tuple[Prompt, ...] | None = None
     live_secrets: dict[str, str] = field(default_factory=dict)  # live unit only (agent.yaml `live.secrets`)
     proc_unmask: tuple[str, ...] = ()  # agent.yaml `slot.proc_unmask`, for the bench and the live unit alike
-    jobs: dict[str, str] = field(default_factory=dict)  # job name -> systemd calendar (agent.yaml `live.jobs`)
+    jobs: dict[str, ctx.LiveJob] = field(default_factory=dict)  # by job name (agent.yaml `live.jobs`)
 
 
 def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
@@ -142,7 +142,7 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
                 env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
-                jobs={name: calendar for name, (_, calendar) in ctx.live_jobs(doc).items()})
+                jobs=ctx.live_jobs(doc))
 
 
 # ---------------------------------------------------------------------------

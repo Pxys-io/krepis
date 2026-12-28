@@ -8,6 +8,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, 
 
 from krepis.strict_config import yaml_document
 
+from .agent_folder import INPUT_NAME, JOB_ENDINGS
 from .context import Layout, mapping, with_defaults
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
@@ -164,8 +165,8 @@ class InputSettings(StrictModel):
     (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
 
     bucket: S3BucketName | None = None
-    #: File name in the inputs folder -> S3 key. A plain file name, so a copy never leaves the folder.
-    files: dict[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")],
+    #: File name in the inputs folder -> S3 key.
+    files: dict[Annotated[str, StringConstraints(pattern=INPUT_NAME)],
                 Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
         default_factory=dict)
     pages: PageSource | None = None
@@ -179,6 +180,8 @@ class InputSettings(StrictModel):
             raise ValueError("inputs needs files, pages or both")
         if self.files and self.bucket is None:
             raise ValueError("inputs files need a bucket")
+        if any(name.endswith(JOB_ENDINGS) for name in self.files):
+            raise ValueError("inputs files may not end in .new.json or .given.json: the jobs write those")
         if self.pages is not None and self.pages.folder in self.files:
             raise ValueError("inputs pages folder must not be a file name")
         return self
