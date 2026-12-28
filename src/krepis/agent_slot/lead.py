@@ -235,6 +235,11 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started,
                           exit_code=result.returncode, agens=agens_line(result.stdout),
                           agens_warnings=agens_warnings(result.stdout))
+        claim_failed = [r for r in write_records if r.get("reason") == lead_run.WRITE_CLAIM_FAILED]
+        if claim_failed:
+            return failed(lead_run.WRITE_CLAIM_FAILED,
+                          detail="; ".join(str(r.get("proposal")) for r in claim_failed)[:200],
+                          writes=write_records, runs_started=started)
     if result.returncode != 0:
         return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout), **fields)
