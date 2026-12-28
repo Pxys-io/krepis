@@ -9,8 +9,9 @@ on one UTC day never posts twice; release staging refuses a calendar with two st
 A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
 file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
 start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
-called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows]}`,
-which its prompt tells it to read. Each such start has a run id of its own, and its rows are new again until a run with
+called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows],
+"later": count}`, which its prompt tells it to read. A start is given NEW_ROWS at most, in the file's order; the next
+start brings those that wait. Each such start has a run id of its own, and its rows are new again until a run with
 them ended well.
 
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
 
 #: Agens bounds a job's work by its own deadline; this also covers the container exec's start.
 EXEC_TIMEOUT_S = 5 * 60
+#: New rows for one run. A run with the whole first list, 41 rows, did not end before its deadline, and every start
+#: after it would have been given the same 41 again.
+NEW_ROWS = 8
 #: The cadence a failure envelope claims: the job's next start is unknown to the stop hook.
 FAILED_CADENCE_MINUTES = 24 * 60
 #: One start in `systemd-analyze calendar` output under TZ=UTC: "Next elapse:", then "Iteration #N:"
@@ -205,6 +209,8 @@ class Rows:
     day: str
     new: list[dict[str, object]]
     known: list[dict[str, object]]
+    #: How many more are new, and wait for the next start.
+    later: int
     #: Today's record once this run has ended well.
     record: bytes
     #: False when today's record could not be read: the container can change it, and it is begun anew.
@@ -233,11 +239,13 @@ class Rows:
             except (OSError, ValueError):
                 history = False
         before = set(given)
-        new = [row for row in rows if cls.key(row) not in before]
+        waiting = [row for row in rows if cls.key(row) not in before]
+        new = waiting[:NEW_ROWS]
         record = json.dumps({"day": day, "keys": [*given, *map(cls.key, new)]}).encode()
         if len(record) > MAX_BYTES:
             raise ValueError("more rows in one day than the next start can read")
-        return cls(deployment, job, day, new, [row for row in rows if cls.key(row) in before], record, history)
+        return cls(deployment, job, day, new, [row for row in rows if cls.key(row) in before],
+                   len(waiting) - len(new), record, history)
 
     def _write(self, name: str, data: bytes) -> None:
         from .fetch_inputs import opened
@@ -246,7 +254,8 @@ class Rows:
             agent_folder.write(folder, name, data)
 
     def give(self) -> None:
-        self._write(f"{self.job}.new.json", json.dumps({"new": self.new, "known": self.known}).encode())
+        self._write(f"{self.job}.new.json", json.dumps(
+            {"new": self.new, "known": self.known, "later": self.later}).encode())
 
     def given(self) -> None:
         self._write(f"{self.job}.given.json", self.record)
@@ -289,7 +298,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
         except (OSError, ValueError, KeyError, TypeError) as error:
             return failed("rows_failed", error_type=type(error).__name__)
         run_id = event["run_id"] = f"{job}-{now.strftime('%Y-%m-%d-%H%M%S.%f')}"
-        event.update(new=len(rows.new), known=len(rows.known), history=rows.history)
+        event.update(new=len(rows.new), known=len(rows.known), later=rows.later, history=rows.history)
         if not rows.new:
             return done(f"nothing new, {len(rows.known)} known")
 
@@ -324,7 +333,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
             rows.given()
     except OSError as error:
         return failed("rows_not_recorded", error_type=type(error).__name__)
-    return done(f"run {run_id} done" + (f", {len(rows.new)} new" if rows is not None else ""))
+    return done(f"run {run_id} done" + (f", {len(rows.new)} new, {rows.later} later" if rows is not None else ""))
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
