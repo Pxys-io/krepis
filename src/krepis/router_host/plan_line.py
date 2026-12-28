@@ -16,7 +16,7 @@ import tomllib
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Protocol, cast
+from typing import Annotated, Generic, Protocol, TypeVar, cast
 
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -33,6 +33,7 @@ FRESH = timedelta(hours=6)
 #: How long to keep what was read, and how soon to look again after a failure.
 KEEP_S, RETRY_S = 300, 30
 
+T = TypeVar("T")
 Number = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
@@ -71,11 +72,18 @@ def _store() -> _Store:
     return cast(_Store, boto3.client("s3", config=quick))  # pyright: ignore[reportUnknownMemberType]
 
 
+def unusable(record: Record, now: datetime) -> str | None:
+    """Why *record* says nothing about now."""
+    if record.utc < now - FRESH:
+        return "stale"
+    return None if record.weekly.week_start <= now < record.weekly.resets_at else "another_week"
+
+
 def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
     """Whether new work may start, and if not, when the line reaches what is used, or the next week begins."""
-    week = record.weekly
-    if not now - FRESH <= record.utc or not week.week_start <= now < week.resets_at:
+    if unusable(record, now):
         return {"open": None}
+    week = record.weekly
     until = week.resets_at
     if week.used_percent < line.percent:
         until = min(until, week.week_start + timedelta(hours=week.used_percent * line.hours / line.percent))
@@ -85,37 +93,45 @@ def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
 
 
 class PlanLine:
+    """Reads the limits file and each record again after some minutes, and logs what is wrong with it once for each read."""
+
     def __init__(self, usage: PlanUsage, store: Callable[[], _Store] = _store,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         self._usage, self._store, self._clock = usage, store, clock
-        self._kept: dict[str, tuple[float, Record | None]] = {}
+        self._line, self._records = _Kept[Line](), {mode: _Kept[Record]() for mode in usage.records}
 
     def header(self) -> tuple[bytes, bytes]:
         return HEADER, json.dumps({mode: self._plan(mode) for mode in self._usage.records}).encode()
 
     def _plan(self, mode: str) -> dict[str, object]:
-        try:
-            limits = tomllib.loads(Path(self._usage.limits).read_text(encoding="utf-8"))
-            line = Line.model_validate(limits[TABLE])
-        except Exception as error:  # noqa: BLE001 - another product's file: whatever is wrong with it, no work starts
-            log("plan_usage", "limits", "failed", reason=failure(error))
-            return {"open": None}
-        if (record := self._record(mode)) is None:
-            return {"open": None}
-        said = standing(record, line, self._clock())
-        if said["open"] is None:
-            log("plan_usage", mode, "stale", recorded=record.utc.isoformat())
-        return said
+        line = self._line.get("limits", self._read_line)
+        record = self._records[mode].get(mode, lambda: self._read_record(mode))
+        return standing(record, line, self._clock()) if line and record else {"open": None}
 
-    def _record(self, mode: str) -> Record | None:
-        until, record = self._kept.get(mode, (0.0, None))
-        if time.monotonic() < until:
-            return record
+    def _read_line(self) -> Line:
+        limits = tomllib.loads(Path(self._usage.limits).read_text(encoding="utf-8"))
+        return Line.model_validate(limits[TABLE])
+
+    def _read_record(self, mode: str) -> Record:
         bucket, _, key = self._usage.records[mode].removeprefix("s3://").partition("/")
-        try:
-            record = Record.model_validate_json(self._store().get_object(Bucket=bucket, Key=key)["Body"].read())
-        except Exception as error:  # noqa: BLE001 - without a record no work starts, and the model list is still served
-            record = None
-            log("plan_usage", mode, "failed", reason=failure(error))
-        self._kept[mode] = time.monotonic() + (KEEP_S if record else RETRY_S), record
+        record = Record.model_validate_json(self._store().get_object(Bucket=bucket, Key=key)["Body"].read())
+        if why := unusable(record, self._clock()):
+            log("plan_usage", mode, why, recorded=record.utc.isoformat())
         return record
+
+
+class _Kept(Generic[T]):
+    """The last thing read, or None after a failure, until it is time to read again."""
+
+    def __init__(self) -> None:
+        self._until, self._value = 0.0, cast("T | None", None)
+
+    def get(self, source: str, read: Callable[[], T]) -> T | None:
+        if time.monotonic() >= self._until:
+            try:
+                self._value = read()
+            except Exception as error:  # noqa: BLE001 - whatever is wrong, no work starts, and the model list is still served
+                self._value = None
+                log("plan_usage", source, "failed", reason=failure(error))
+            self._until = time.monotonic() + (KEEP_S if self._value else RETRY_S)
+        return self._value
