@@ -31,7 +31,7 @@ def memory(high: int) -> dict[str, str]:
 def document() -> Doc:
     return {
         "deploy": {"product": "example", "root": "/srv/example", "source": {"config": "example/config.yaml"},
-                   "enable": ["not read here"],
+                   "enable": ["not read here"], "deploy_unit": {},
                    "health": {"commands": [["/usr/bin/systemctl", "start", "krepis-edge-secrets.service"]]}},
         "systemd": {
             "path": ["/usr/local/bin", "/usr/bin", "/bin"],
@@ -159,6 +159,7 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),
     (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
     (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),
+    (changed(None, "deploy", "deploy_unit"), "deploy.deploy_unit"),
     (changed([["/usr/bin/true"]], "deploy", "health", "commands"), "edge_not_started_at_deploy"),
     (changed([["/usr/bin/systemctl", "--no-block", "start", "krepis-edge-secrets.service"]], "deploy", "health", "commands"),
      "edge_not_started_at_deploy"),

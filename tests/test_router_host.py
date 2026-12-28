@@ -67,7 +67,7 @@ def restore_input_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def document() -> dict[str, object]:
     return {
-        "deploy": {"product": "example-router", "root": "/srv/example", "source": {"config": "router/config.yaml"},
+        "deploy": {"product": "example-router", "root": "/srv/example", "source": {"config": "router/config.yaml"}, "deploy_unit": {},
                    "release": {"version": "1.2.3", "lock_sha256": "0" * 64}},
         "router": {
             "user": "router",

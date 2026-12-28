@@ -35,6 +35,8 @@ class Deploy(_Deploy):
     root: UnitPath
     source: Source
     health: Health = Health()
+    #: Required here: without it nothing would deploy the product again.
+    deploy_unit: dict[str, object]
 
 
 class Units:
