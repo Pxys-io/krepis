@@ -424,7 +424,8 @@ def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
 
 
 @pytest.mark.parametrize(("settings", "problem"), [
-    ({"scan_requests": False}, "claude_plan_needs_scan_requests"),
+    ({"scan_requests": False}, "plan_needs_scan_requests"),
+    ({"claude_plan_callers": [], "chatgpt_plan_callers": ["builder"], "scan_requests": False}, "plan_needs_scan_requests"),
     ({"claude_plan_callers": [], "scan_requests": False, "plan_usage": {
         "limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}}, "plan_usage_needs_scan_requests"),
     # litellm would send its own key in place of the caller's sign-in, or that sign-in to another address.
@@ -439,11 +440,11 @@ def test_a_claude_plan_is_never_unscanned_or_replaced_by_a_key(
     assert f"router: {problem}" in capfd.readouterr().err
 
 
-def test_the_scan_learns_who_may_use_the_claude_plan_and_by_default_nobody_may(tmp_path: Path) -> None:
+def test_the_scan_learns_who_may_use_which_plan_and_by_default_nobody_may(tmp_path: Path) -> None:
     off, on = (loaded(release(tmp_path / name, _set("router", **more)))[0]
-               for name, more in (("off", {}), ("on", {"claude_plan_callers": ["builder", "other"]})))
+               for name, more in (("off", {}), ("on", {"claude_plan_callers": ["builder", "other"], "chatgpt_plan_callers": ["other"]})))
     assert PLAN_CALLERS not in host._litellm_environment(off)
-    assert host._litellm_environment(on)[PLAN_CALLERS] == "builder,other"
+    assert json.loads(host._litellm_environment(on)[PLAN_CALLERS]) == {"claude-plan": ["builder", "other"], "chatgpt-plan": ["other"]}
 
 
 def test_the_gate_learns_where_the_use_of_a_plan_is_written(tmp_path: Path) -> None:
@@ -466,19 +467,32 @@ def test_a_plan_model_never_takes_the_name_of_another_model(tmp_path: Path) -> N
         host.proxy_config(*loaded(config))
 
 
-def test_only_a_live_model_that_anthropic_itself_serves_is_offered_on_the_plan(tmp_path: Path) -> None:
-    rows = (("claude-on", "v", "active"), ("claude-off", "v", "unavailable"), ("claude-resold", "anthropic/v", "active"))
+@pytest.mark.parametrize(("callers", "offered"), [
+    ({}, {}),
+    ({"claude_plan_callers": ["builder"]}, {"claude-on-plan": ("claude-plan", "anthropic/claude-plan/v"),
+                                            "claude-unfunded-plan": ("claude-plan", "anthropic/claude-plan/w")}),
+    ({"chatgpt_plan_callers": ["builder"]}, {"gpt-unfunded-plan": ("chatgpt-plan", "openai/chatgpt-plan/x")}),
+], ids=["no plan", "claude", "chatgpt"])
+def test_a_plan_offers_the_models_that_its_own_provider_serves_also_while_our_account_has_no_credit(
+    tmp_path: Path, callers: dict[str, list[str]], offered: dict[str, tuple[str, str]],
+) -> None:
+    rows = (("claude-on", "anthropic", "v", "active"), ("claude-unfunded", "anthropic", "w", "unavailable"),
+            ("claude-resold", "anthropic", "anthropic/v", "active"), ("gpt-unfunded", "openai", "responses/x", "unavailable"),
+            ("another", "deepinfra", "y", "active"))
 
     def named(doc: Any, _: Path) -> None:
-        doc["models"] += [{"id": name, "name": f"{name.title()} (API)", "model": model, "provider": "anthropic", "route": "egress_proxy", "status": status}
-                          for name, model, status in rows]
+        doc["models"] += [{"id": name, "name": f"{name.title()} (API)", "model": model, "provider": provider, "route": "egress_proxy", "status": status}
+                          for name, provider, model, status in rows]
         doc["keywords"] = {name: {"offers": "a/v", "versions": [{"model": model, "offered_as": "a/v", "since": date(2026, 1, 1)}]}
-                           for name, model, _status in rows}
+                           for name, _provider, model, _status in rows}
 
-    config = release(tmp_path, _set("router", claude_plan_callers=["builder"]))
+    config = release(tmp_path, _set("router", **callers))
     _registry(named)(config.parent)
-    names = {row["model_name"] for row in yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]}
-    assert {name for name in names if name.startswith("claude-")} == {"claude-on", "claude-on-plan", "claude-resold"}
+    served = yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]
+    assert {"claude-on", "claude-resold", "another"} <= {row["model_name"] for row in served}
+    assert "gpt-unfunded" not in {row["model_name"] for row in served}
+    assert {row["model_name"]: (row["model_info"]["mode"], row["litellm_params"]["model"])
+            for row in served if row["model_name"].endswith("-plan")} == offered
 
 
 def test_a_person_sees_only_names_without_a_version_each_with_the_version_it_runs(tmp_path: Path) -> None:
@@ -524,7 +538,7 @@ def test_only_claude_code_with_a_plan_sign_in_reaches_the_plan(
 ) -> None:
     from krepis.router_host import request_scan
 
-    monkeypatch.setattr(request_scan, "CALLERS", frozenset(callers))
+    monkeypatch.setattr(request_scan, "CALLERS", {"claude-plan": list(callers)} if callers else {"chatgpt-plan": ["builder"]})
     passed: list[object] = []
     sent: list[dict[str, Any]] = []
 
@@ -548,7 +562,7 @@ def test_only_a_named_app_uses_the_claude_plan(
     from krepis.session_dlp import DLP_OK, DLPVerdict
 
     scanned: list[object] = []
-    monkeypatch.setattr(request_scan, "CALLERS", frozenset(callers))
+    monkeypatch.setattr(request_scan, "CALLERS", {"claude-plan": list(callers)} if callers else {"chatgpt-plan": ["builder"]})
     monkeypatch.setattr(request_scan, "_redact", lambda data, _: scanned.append(data) or DLPVerdict(DLP_OK, "", 0.0, 1.0))
     key, data = SimpleNamespace(request_route="/anthropic/v1/messages", key_alias=alias), {"model": "m"}
     ask = request_scan.scan.async_pre_call_hook(cast("Any", key), cast("Any", None), data, "pass_through_endpoint")
@@ -1137,7 +1151,7 @@ def test_an_error_has_the_status_of_its_kind_on_every_ordinary_route(
     pytest.importorskip("litellm")
     from krepis.router_host import request_scan
 
-    monkeypatch.setattr(request_scan, "CALLERS", frozenset({"builder"}))
+    monkeypatch.setattr(request_scan, "CALLERS", {"claude-plan": ["builder"]})
     monkeypatch.setattr(request_scan, "_from_claude_code", lambda _: True)
     seen: list[Any] = []
 
