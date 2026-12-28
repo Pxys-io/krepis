@@ -364,6 +364,8 @@ http {{
     ("/example/beta", "x" * 513, "secret_not_a_token"),
     ("/example/beta", STORE["/example/alpha"], "secret_shared"),
     ("/example/beta", STORE["/example/alpha"] + "\n", "secret_shared"),
+    ("/example/beta", "sk-" + STORE["/example/alpha"], "secret_shared"),
+    ("/example/alpha", "sk-" + STORE["/example/beta"], "secret_shared"),
     ("/example/up", "", "secret_not_a_token"),
     ("/example/up", STORE["/example/alpha"], "secret_shared"),
 ])
@@ -379,7 +381,7 @@ def test_unusable_secret_changes_nothing(edge, store, capfd, parameter, value, c
     assert edge() == 2
     record = refusal(capfd, store)
     assert (record["code"], record["rollback"]) == (code, "served")
-    assert record["consumer"] == ("beta" if parameter == "/example/beta" else "(upstream)")
+    assert record["consumer"] == ("(upstream)" if parameter == "/example/up" else "beta")
     assert edge.settled() == before
     assert edge.calls == []
 
@@ -1030,7 +1032,7 @@ def test_real_nginx_sends_each_consumer_its_own_key(tmp_path, store, router, edg
     monkeypatch.undo()
     monkeypatch.setattr(edge_secrets, "ssm_secret", lambda parameter, *, region: LONG[parameter])
     seen = []
-    upstream = serve(lambda headers: seen.append(headers["Authorization"]) or b"")
+    upstream = serve(lambda headers: seen.append((headers["Authorization"], headers["x-litellm-api-key"])) or b"")
     with socket.socket() as first, socket.socket() as second:
         first.bind(("127.0.0.1", 0))
         second.bind(("127.0.0.1", 0))
@@ -1051,6 +1053,12 @@ http {{
     location / {{
       if ($router_consumer = "") {{ return 401; }}
       proxy_set_header Authorization $router_upstream_authorization;
+      proxy_set_header x-litellm-api-key "";
+      proxy_pass http://127.0.0.1:{upstream.server_port};
+    }}
+    location /plan {{
+      if ($router_consumer = "") {{ return 401; }}
+      proxy_set_header x-litellm-api-key $router_upstream_authorization;
       proxy_pass http://127.0.0.1:{upstream.server_port};
     }}
   }}
@@ -1060,12 +1068,23 @@ http {{
     assert edge(status_url=f"http://127.0.0.1:{status_port}/generation", test_command=[*base, "-t"], reload_command=base,
                 confirm_seconds=10) == 0
     try:
-        for token in ("/example/alpha", "/example/beta"):
+        def status(path, **headers):
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            connection.request("GET", "/", headers={"Authorization": f"Bearer {LONG[token]}"})
-            assert connection.getresponse().status == 200
-            connection.close()
-        assert seen == [f"Bearer sk-{LONG['/example/alpha']}", f"Bearer sk-{LONG['/example/beta']}"]
+            connection.request("GET", path, headers={name.replace("_", "-"): value for name, value in headers.items()})
+            try:
+                return connection.getresponse().status
+            finally:
+                connection.close()
+
+        alpha, beta = (f"sk-{LONG[token]}" for token in ("/example/alpha", "/example/beta"))
+        for key in LONG["/example/alpha"], LONG["/example/beta"], alpha:
+            assert status("/", Authorization=f"Bearer {key}") == 200
+        assert seen == [(f"Bearer {key}", None) for key in (alpha, beta, alpha)]
+        seen.clear()
+        assert status("/plan", Authorization="Bearer own-sign-in", x_litellm_api_key=alpha) == 200
+        assert seen == [("Bearer own-sign-in", f"Bearer {alpha}")], "the caller's own sign-in goes on"
+        for wrong in {"x_litellm_api_key": alpha + "x"}, {"x_litellm_api_key": "wrong", "Authorization": f"Bearer {alpha}"}, {}:
+            assert status("/plan", **{"Authorization": "Bearer own-sign-in", **wrong}) == 401, wrong
     finally:
         subprocess.run([*base, "-s", "stop"], check=True, capture_output=True)
         upstream.shutdown()

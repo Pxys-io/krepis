@@ -150,6 +150,17 @@ RestartPreventExitStatus=2
 StandardOutput=journal
 StandardError=journal
 """
+    swap_timer = f"""[Unit]
+Description=Promote agent %i and recover failed health every {deployment.slot.slot_cadence} minutes
+
+[Timer]
+Unit=agent-swap@%i.service
+OnCalendar={calendar}
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+"""
     deploy_base = f"{release.product}-deploy"
     deploy_service = f"""[Unit]
 Description=Reconcile {release.product} with its configuration repository and pinned host release
@@ -195,14 +206,34 @@ WantedBy=timers.target
         ("agent-slot@.service", slot_service),
         ("agent-slot@.timer", slot_timer),
         ("agent-swap@.service", swap_service),
+        ("agent-swap@.timer", swap_timer),
     ]
+    # host_release accepts only unit files in systemd/. The drop-ins sit alongside it.
+    sysusers = directory.parent / "sysusers.d"
+    tmpfiles = directory.parent / "tmpfiles.d"
+    for folder in (directory, sysusers, tmpfiles):
+        folder.mkdir(parents=True, exist_ok=True)
     for name, agent in sorted(deployment.live.items()):
+        state = PurePosixPath(agent.state).parent
+        if len(state.parts) < 3 or state == PurePosixPath("/var/lib") or ".." in state.parts:
+            raise RenderRefused("an agent needs its own state folder")
+        account = agent.account
+        uid = agent.uid if agent.uid is not None else "-"
+        _ = (sysusers / f"agent-{name}.conf").write_text(f"u {account} {uid}\n", encoding="utf-8")
+        _ = (tmpfiles / f"agent-{name}.conf").write_text(
+            f"d {state} 0700 {account} {account} -\n"
+            f"d {agent.root} 0700 root root -\n"
+            f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
+
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory)
-    directory.mkdir(parents=True, exist_ok=True)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
+
+    # host_deploy reads enable again from the staged release after the render command exits.
+    if directory.name == "systemd" and directory.parent.name.endswith(".new"):
+        deployment.write_staged_enable(directory.parent / "config" / release.source.config.name)
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
