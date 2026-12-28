@@ -216,13 +216,6 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         # exit: a failed read of a track never holds back an approved run.
         started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root))
         fields = {"runs_started": started}
-        # Approved issue writes the agent left are applied through the same bot path as a run's plan.
-        write_records = lead_run.apply_writes(
-            runs, agent, config_source=Path(sources[deployment.config_target]), bot=leads.bot,
-            ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot),
-            apply=leads.apply)
-        if write_records:
-            fields["writes"] = write_records
         # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
         try:
             published_runs(s3, settings, agent, leads.check_minutes, runs, now)

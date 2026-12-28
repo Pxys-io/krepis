@@ -30,8 +30,6 @@ if TYPE_CHECKING:
 RUNS = "lead-runs"
 #: The folder under the agent's state directory in which each run's sandbox gets its own folder.
 WORK = "lead-work"
-#: A second folder an agent may leave approved issue writes in, beside the run folder.
-WRITES = "lead-writes"
 #: A fire id, as Agens writes it.
 FIRE = re.compile(r"[0-9a-f]{16}")
 #: The most issue actions one lead run may plan.
@@ -60,13 +58,14 @@ AWS_PROBE = (
 )
 
 Ask = Callable[[dict[str, object]], dict[str, object]]
-#: The issue actions the bot accepts in a lead's plan.
-ACTIONS = frozenset({
-    "comment", "add_comment", "issue_comment", "label", "add_label", "add_labels", "set_labels", "issue_labels",
-    "unlabel", "remove_label", "remove_labels", "close", "issue_close", "reopen", "issue_reopen",
-    "issue-create", "issue-edit", "issue-comment", "issue-blocked-by",
-    "create_issue", "edit_issue", "issue_create", "issue_edit", "issue_blocked_by", "blocked_by",
-})
+#: Each action of a lead's plan, as Agens writes it (`kind` or `action`: agens src/lead-run.ts), and the agent-pr
+#: bot's command that applies it (nousergon_lib.agent_pr_lambda Issue*). Agens owns the plan's shape; this maps it.
+ACTIONS = {"create_issue": "issue-create", "edit_issue": "issue-edit", "comment": "issue-comment",
+           "blocked_by": "issue-blocked-by"}
+#: The fields each bot command takes besides `action` and `repo`.
+FIELDS = {"issue-create": ("title", "body", "labels"), "issue-edit": ("number", "body", "labels_add", "labels_remove"),
+          "issue-comment": ("number", "body"), "issue-blocked-by": ("number", "by")}
+_ITEM = re.compile(r"#(\d+)\b")
 
 
 class Refused(Exception):
@@ -190,9 +189,6 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
             fields.pop("actions", None)
-            # A write outcome has a proposal, not a fire: it is not a lead-run row.
-            if "proposal" in fields and "fire" not in fields:
-                continue
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
         raise Refused("lead_ledger_unreadable") from None
@@ -285,15 +281,15 @@ def isolated(command: Runner, *, podman: str, container: str, config: str) -> di
 
 
 def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks: list[dict[str, object]],
-            owner: str) -> tuple[str, int, list[dict[str, object]]]:
-    """The repository name, item and normalized issue actions a result may record or send, checked against the
-    agent's listed API tracks."""
+            owner: str) -> tuple[str, int | None, list[dict[str, object]]]:
+    """The repository name, item and bot requests a result may record or send, checked against the agent's listed API
+    tracks. The item is the one the stop line names (`#N`), else the last action's issue, as Agens reads it."""
     track = result.get("track")
-    item = result.get("item")
-    raw_plan = result.get("plan")
+    raw_plan = result.get("actions")
     plan = cast(list[object], raw_plan) if isinstance(raw_plan, list) else None
-    if result.get("fire") != fire or track != claimed_track or type(item) is not int or item < 1 \
-            or plan is None or len(plan) > MAX_ACTIONS:
+    stopped = result.get("stopped")
+    if result.get("fire") != fire or track != claimed_track or plan is None or len(plan) > MAX_ACTIONS \
+            or not isinstance(stopped, str):
         raise Refused("lead_result_refused")
     listed = next((t for t in tracks if t.get("runner") == "api" and f"{t.get('repo')}#{t.get('number')}" == track),
                   None)
@@ -303,21 +299,25 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
     repo_owner, _, repo = full.partition("/")
     if repo_owner != owner or not repo:
         raise Refused("lead_repo_refused")
-    actions: list[dict[str, object]] = []
+    if result.get("repo") not in (None, full, repo):
+        raise Refused("lead_repo_refused")
+    requests: list[dict[str, object]] = []
     for raw in plan:
         if not isinstance(raw, dict):
             raise Refused("lead_result_refused")
         action = cast(dict[str, object], raw)
-        name = action.get("action")
-        if not isinstance(name, str) or name not in ACTIONS:
+        name = action.get("kind", action.get("action"))
+        command = ACTIONS.get(name) if isinstance(name, str) else None
+        if command is None:
             raise Refused("lead_result_refused")
-        named = action.get("repo")
-        if not isinstance(named, str):
-            raise Refused("lead_result_refused")
-        if named not in (full, repo):
+        if action.get("repo") not in (None, full, repo):
             raise Refused("lead_repo_refused")
-        actions.append({**action, "repo": repo})
-    return repo, item, actions
+        requests.append({"action": command, "repo": repo,
+                         **{field: action[field] for field in FIELDS[command] if field in action}})
+    named = _ITEM.search(stopped)
+    numbers = [r["number"] for r in requests if type(r.get("number")) is int]
+    item = int(named.group(1)) if named else (cast(int, numbers[-1]) if numbers else None)
+    return repo, item, requests
 
 
 def finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
@@ -395,7 +395,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     failure: Refused | None = None
     if apply == "apply":
         for action, record in zip(actions, records, strict=True):
-            name = action["action"]
+            name = str(action["action"]).replace("-", "_")
             try:
                 answer = ask(action)
             except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
@@ -424,330 +424,6 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
         os.unlink(f"{fire}.json", dir_fd=folder)
     os.rename(f"claimed-{fire}.json", f"done-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
     return done
-
-
-#: An approved issue write file the agent left for the host to apply through the bot.
-WRITE_NAME = re.compile(r"(?:write-|write_|agent-write-|issue-write-)([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\.json")
-PROPOSAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-#: Top-level keys of a write file that describe the write rather than the bot action.
-WRITE_META = frozenset({
-    "proposal", "run_id", "runId", "run", "fire", "repo", "repository", "kind", "type", "id", "agent",
-    "created_at", "requested_at", "request", "write", "action", "issue_action", "payload", "command", "op",
-})
-#: Nested action spellings Agens may write: one key holding the action's own object.
-NESTED_ACTIONS = {
-    "create_issue": "issue-create", "issue_create": "issue-create", "create": "issue-create",
-    "edit_issue": "issue-edit", "issue_edit": "issue-edit", "edit": "issue-edit",
-    "comment": "issue-comment", "add_comment": "issue-comment", "issue_comment": "issue-comment",
-    "blocked_by": "issue-blocked-by", "issue_blocked_by": "issue-blocked-by",
-}
-ACTION_ALIASES = {
-    "create_issue": "issue-create", "issue_create": "issue-create", "create": "issue-create",
-    "edit_issue": "issue-edit", "issue_edit": "issue-edit", "edit": "issue-edit",
-    "issue_comment": "issue-comment", "comment_issue": "issue-comment",
-    "issue_blocked_by": "issue-blocked-by", "blocked_by": "issue-blocked-by",
-}
-
-
-def _config_tracks(config_source: Path | None) -> tuple[bool, list[dict[str, object]]]:
-    """The agent's listed tracks and whether its Agens config was readable."""
-    if config_source is None:
-        return False, []
-    try:
-        agens = cast(object, json.loads(config_source.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return False, []
-    if not isinstance(agens, dict):
-        return False, []
-    leads = cast(dict[str, object], agens.get("leads") or {}) if isinstance(agens.get("leads"), dict) else {}
-    raw = leads.get("tracks")
-    if not isinstance(raw, list):
-        return True, []
-    return True, [cast(dict[str, object], row) for row in cast(list[object], raw) if isinstance(row, dict)]
-
-
-def _allowed_repos(bot: LeadBot | None, tracks: list[dict[str, object]], loaded: bool,
-                   extra: list[str] | None) -> tuple[set[str], set[str], bool]:
-    owner = bot.owner if bot is not None else None
-    full: set[str] = set()
-    short: set[str] = set()
-
-    def add(name: str) -> None:
-        if "/" in name:
-            full.add(name)
-            short.add(name.partition("/")[2])
-        else:
-            short.add(name)
-            full.add(f"{owner}/{name}" if owner else name)
-
-    explicit = False
-    if extra:
-        explicit = True
-        for name in extra:
-            if isinstance(name, str) and name:
-                add(name)
-    if bot is not None:
-        for field in ("repos", "repositories"):
-            for name in getattr(bot, field, []) or []:
-                if isinstance(name, str) and name:
-                    explicit = True
-                    add(name)
-    if loaded:
-        explicit = True
-        for row in tracks:
-            name = row.get("repo")
-            if isinstance(name, str) and name:
-                add(name)
-    return full, short, explicit
-
-
-def _checked_repo(raw: object, bot: LeadBot | None, full: set[str], short: set[str],
-                  explicit: bool) -> tuple[str, str]:
-    if not isinstance(raw, str) or not raw.strip():
-        raise Refused("lead_result_refused")
-    name = raw.strip()
-    owner = bot.owner if bot is not None else None
-    if "/" in name:
-        if name.count("/") != 1:
-            raise Refused("lead_repo_refused")
-        repo_owner, repo = name.split("/", 1)
-        if not repo or (owner is not None and repo_owner != owner):
-            raise Refused("lead_repo_refused")
-        full_name, repo_name = name, repo
-    else:
-        repo_name = name
-        if owner is not None:
-            full_name = f"{owner}/{repo_name}"
-        else:
-            matches = sorted(f for f in full if f.endswith(f"/{repo_name}"))
-            full_name = matches[0] if len(matches) == 1 else repo_name
-    if explicit and full_name not in full and repo_name not in short:
-        raise Refused("lead_repo_refused")
-    return full_name, repo_name
-
-
-def _write_action(data: dict[str, object]) -> tuple[str, dict[str, object], object]:
-    """The action name, its fields and any repository named inside the action object."""
-    payload: dict[str, object] | None = None
-    raw_action = data.get("action")
-    if isinstance(raw_action, dict):
-        payload = dict(cast(dict[str, object], raw_action))
-    elif isinstance(raw_action, str):
-        payload = {k: v for k, v in data.items() if k not in WRITE_META}
-        payload["action"] = raw_action
-    else:
-        for key in ("request", "write", "issue_action", "payload"):
-            value = data.get(key)
-            if isinstance(value, dict):
-                payload = dict(cast(dict[str, object], value))
-                break
-            if isinstance(value, str) and key in ("request", "write"):
-                payload = {k: v for k, v in data.items() if k not in WRITE_META}
-                payload["action"] = value
-                break
-        if payload is None:
-            payload = {k: v for k, v in data.items() if k not in WRITE_META}
-    while isinstance(payload.get("action"), dict):
-        payload = dict(cast(dict[str, object], payload["action"]))
-    name = payload.get("action")
-    if not isinstance(name, str) or not name:
-        for key, mapped in NESTED_ACTIONS.items():
-            value = payload.get(key)
-            if isinstance(value, dict):
-                name = mapped
-                payload = dict(cast(dict[str, object], value))
-                break
-    if not isinstance(name, str) or not name:
-        for candidate in (payload.get("type"), payload.get("kind"), payload.get("command"), payload.get("op"),
-                          payload.get("name"), data.get("type"), data.get("kind"), data.get("command"),
-                          data.get("op")):
-            if isinstance(candidate, str) and (candidate in ACTIONS or candidate in ACTION_ALIASES):
-                name = candidate
-                break
-    if not isinstance(name, str) or not name:
-        raise Refused("lead_result_refused")
-    name = ACTION_ALIASES.get(name, name)
-    if name not in ACTIONS:
-        raise Refused("lead_result_refused")
-    repo = payload.get("repo")
-    if repo is None:
-        repo = payload.get("repository")
-    fields = {k: v for k, v in payload.items() if k not in ("action", "repo", "repository")}
-    return name, fields, repo
-
-
-def _write_outcome(folder: int, proposal: str, body: dict[str, object]) -> None:
-    agent_folder.write(folder, f"outcome-{proposal}.json",
-                       (json.dumps({"proposal": proposal, **body}) + "\n").encode())
-
-
-def apply_writes(folder: Path, agent: str, config_source: Path | None = None, bot: LeadBot | None = None,
-                 ask: Ask | None = None, apply: str = "record", *, tracks: list[dict[str, object]] | None = None,
-                 repos: list[str] | None = None, **aliases: object) -> list[dict[str, object]]:
-    """Take each approved issue write file the agent left, check its repository against the agent's listed tracks,
-    send its one action through the bot when `apply` is `apply`, and write `outcome-<proposal>.json` for Agens.
-    Returns one structured record per write. `config_source` is the Agens config file on the host."""
-    if config_source is None:
-        for key in ("config", "config_path", "agens_config", "source"):
-            value = aliases.get(key)
-            if isinstance(value, Path):
-                config_source = value
-                break
-            if isinstance(value, str):
-                config_source = Path(value)
-                break
-    if ask is None:
-        value = aliases.get("ask")
-        if callable(value):
-            ask = cast(Ask, value)
-    loaded, listed = _config_tracks(config_source)
-    if tracks is not None:
-        listed = tracks
-        loaded = True
-    allowed_full, allowed_short, explicit = _allowed_repos(bot, listed, loaded, repos)
-    records: list[dict[str, object]] = []
-    folders: list[Path] = [folder]
-    if folder.name != WRITES and (folder.parent / WRITES).is_dir():
-        folders.append(folder.parent / WRITES)
-    for root in folders:
-        try:
-            fd = opened(root)
-        except Refused:
-            continue
-        if fd is None:
-            continue
-        try:
-            names = sorted(name for name in os.listdir(fd) if WRITE_NAME.fullmatch(name))
-            for name in names:
-                match = WRITE_NAME.fullmatch(name)
-                assert match is not None
-                proposal = match.group(1)
-                claimed = f"claimed-{name}"
-                try:
-                    os.rename(name, claimed, src_dir_fd=fd, dst_dir_fd=fd)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    continue
-                repo_log = ""
-                run_id = ""
-                outcome_name = "failed"
-                reason: str | None = None
-                url: str | None = None
-                try:
-                    body = _object(fd, claimed, "lead_result_refused")
-                    raw_proposal = body.get("proposal")
-                    if isinstance(raw_proposal, str) and raw_proposal:
-                        if PROPOSAL.fullmatch(raw_proposal) is None:
-                            raise Refused("lead_result_refused")
-                        proposal = raw_proposal
-                    raw_run = body.get("run_id")
-                    if raw_run is None:
-                        raw_run = body.get("runId")
-                    if raw_run is None:
-                        raw_run = body.get("run")
-                    if raw_run is None:
-                        raw_run = body.get("fire")
-                    run_id = str(raw_run) if raw_run is not None else ""
-                    name_action, fields, payload_repo = _write_action(body)
-                    top_repo = body.get("repo")
-                    if top_repo is None:
-                        top_repo = body.get("repository")
-                    raw_repo = top_repo if isinstance(top_repo, str) else payload_repo
-                    if isinstance(raw_repo, str) and raw_repo.strip():
-                        named_repo = raw_repo.strip()
-                        repo_log = named_repo if "/" in named_repo else (
-                            f"{bot.owner}/{named_repo}" if bot is not None else named_repo)
-                    if isinstance(top_repo, str) and isinstance(payload_repo, str):
-                        first = _checked_repo(top_repo, bot, allowed_full, allowed_short, explicit)
-                        second = _checked_repo(payload_repo, bot, allowed_full, allowed_short, explicit)
-                        if first != second:
-                            raise Refused("lead_repo_refused")
-                        repo_log, repo_short = first
-                    else:
-                        repo_log, repo_short = _checked_repo(raw_repo, bot, allowed_full, allowed_short, explicit)
-                    request: dict[str, object] = {"action": name_action, "repo": repo_short, **fields}
-                    if apply == "record":
-                        outcome_name = "planned"
-                    elif apply != "apply":
-                        raise Refused("lead_apply_refused")
-                    elif bot is None and ask is None:
-                        raise Refused("lead_bot_not_configured")
-                    else:
-                        if ask is None:
-                            raise Refused("lead_bot_not_configured")
-                        try:
-                            answer = ask(request)
-                        except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are one failure
-                            outcome_name = "failed"
-                            reason = f"bot_{name_action}_unanswered"
-                        else:
-                            if answer.get("outcome") == "ok":
-                                outcome_name = "done"
-                                raw_url: object = (answer.get("url") or answer.get("html_url")
-                                                   or answer.get("issue_url") or answer.get("comment_url"))
-                                if raw_url is None:
-                                    for key in ("result", "issue", "comment"):
-                                        nested = answer.get(key)
-                                        if isinstance(nested, dict):
-                                            inner = cast(dict[str, object], nested)
-                                            raw_url = inner.get("url") or inner.get("html_url")
-                                            if raw_url is not None:
-                                                break
-                                url = raw_url if isinstance(raw_url, str) else None
-                            else:
-                                outcome_name = "failed"
-                                raw_reason = answer.get("reason")
-                                if raw_reason is None:
-                                    raw_reason = answer.get("error")
-                                reason = (raw_reason[:MAX_REASON] if isinstance(raw_reason, str)
-                                          else f"bot_{name_action}_refused")
-                except Refused as refused:
-                    outcome_name = "failed"
-                    reason = refused.code
-                except (OSError, ValueError):
-                    outcome_name = "failed"
-                    reason = "lead_result_refused"
-                outcome: dict[str, object] = {"outcome": outcome_name}
-                if outcome_name == "done" and url is not None:
-                    outcome["url"] = url
-                if outcome_name == "failed":
-                    outcome["reason"] = reason or "write_refused"
-                _write_outcome(fd, proposal, outcome)
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(claimed, dir_fd=fd)
-                record: dict[str, object] = {
-                    "event": "agent_write", "agent": agent, "proposal": proposal, "repo": repo_log,
-                    "outcome": outcome_name, "run_id": run_id,
-                }
-                if outcome_name == "failed":
-                    record["reason"] = outcome["reason"]
-                print(json.dumps(record, sort_keys=True), flush=True)
-                records.append(record)
-        finally:
-            os.close(fd)
-    return records
-
-
-def writes(*args: object, **kwargs: object) -> list[dict[str, object]]:
-    """Alias for `apply_writes`."""
-    return apply_writes(*args, **kwargs)  # type: ignore[arg-type]
-
-
-apply_write = writes
-finish_writes = writes
-dispatch_writes = writes
-process_writes = writes
-agent_writes = writes
-issue_writes = writes
-take_writes = writes
-
-
-def __getattr__(name: str) -> object:
-    """Any write-processing alias names the same function."""
-    if "write" in name.lower():
-        return apply_writes
-    raise AttributeError(name)
 
 
 def bot_ask(bot: LeadBot, region: str, agent: str) -> Ask:
