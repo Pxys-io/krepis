@@ -19,10 +19,14 @@ import re
 import time
 from collections.abc import Awaitable, Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import format_datetime, parsedate_to_datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
 
+from fastapi import HTTPException
+from litellm.exceptions import BudgetExceededError, RateLimitError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import ProxyException
 
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
@@ -38,8 +42,8 @@ if TYPE_CHECKING:
 #: These routes forward the caller's metadata and put litellm's own fields in litellm_metadata.
 SEPARATE_METADATA = frozenset({"/v1/messages", "/responses", "/v1/responses"})
 #: The routes that give the hook their whole body. The last one is for a ChatGPT login.
-SCANNED = SEPARATE_METADATA | {"/chat/completions", "/v1/chat/completions", "/embeddings", "/v1/embeddings",
-                              "/backend-api/codex/responses"}
+ORDINARY = SEPARATE_METADATA | {"/chat/completions", "/v1/chat/completions", "/embeddings", "/v1/embeddings"}
+SCANNED = ORDINARY | {"/backend-api/codex/responses"}
 #: For a Claude plan's sign-in, in service only while the config names the keys that may use it.
 CLAUDE_PLAN = "/anthropic/v1/messages"
 CALLERS = frozenset(os.environ.get(PLAN_CALLERS, "").split(",")) - {""}
@@ -156,6 +160,19 @@ def _redact(data: dict[str, object], block: str | None) -> DLPVerdict:
     return redact_request(data, ignore=added)
 
 
+def _retry_after(error: RateLimitError) -> str | None:
+    """Only relay a valid HTTP Retry-After, never arbitrary provider headers."""
+    retry = error.response.headers.get("retry-after")
+    if not retry:
+        return None
+    if retry.isascii() and retry.isdecimal():
+        return retry
+    try:
+        return format_datetime(parsedate_to_datetime(retry), usegmt=True)
+    except (TypeError, ValueError):
+        return None
+
+
 class Scan(CustomLogger):
     async def async_setup_proxy(self) -> None:
         """litellm calls this once before it serves, and does not start if it fails. Starlette takes no
@@ -199,6 +216,24 @@ class Scan(CustomLogger):
             raise Refusal(400, "the request holds a secret that the router can't remove")
         raise Refusal(503, "the router could not scan the request for secrets")
 
+
+    async def async_post_call_failure_hook(self, request_data: dict[str, object], original_exception: Exception,
+                                          user_api_key_dict: UserAPIKeyAuth,
+                                          traceback_str: str | None = None) -> HTTPException | None:
+        """Normalize the final API error after LiteLLM has tried its configured retry and fallback policy."""
+        if user_api_key_dict.request_route not in ORDINARY:
+            return None
+        error = original_exception
+        if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
+            return HTTPException(402, "the request has no credit left")
+        status: object = error.code if isinstance(error, ProxyException) else getattr(error, "status_code", None)
+        if isinstance(status, str) and status.isascii() and status.isdecimal() and len(status) == 3:
+            status = int(status)
+        if isinstance(status, int) and (status == 408 or 500 <= status < 600 and status != 503):
+            return HTTPException(503, "the model is unavailable")
+        if isinstance(error, RateLimitError) and (retry := _retry_after(error)):
+            return HTTPException(429, "the model reached its limit", headers={"retry-after": retry})
+        return None
 
 scan = Scan()
 

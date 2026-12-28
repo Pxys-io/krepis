@@ -69,12 +69,23 @@ FORMS = [(b"multipart/form-data; boundary=b", b"a"), (b"multipart/form-data; bou
          (b"application/json; a=multipart/form-data; boundary=b", b"a")]
 received = []
 arrived = []
+provider_status = 200
 
 
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         arrived.append({name.lower(): value for name, value in self.headers.items()})
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
+        if provider_status != 200:
+            text = json.dumps({"error": {"message": "fixture failure", "type": "fixture", "code": "fixture"}}).encode()
+            self.send_response(provider_status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(text)))
+            if provider_status == 429:
+                self.send_header("retry-after", "30")
+            self.end_headers()
+            self.wfile.write(text)
+            return
         self.do_GET()
 
     def do_GET(self):  # litellm also asks for models when it starts
@@ -181,7 +192,18 @@ with tempfile.TemporaryDirectory() as folder:
         check(received == [] or ("cache_control" in received[0]) == (model != "one" and model != "med"),
               f"{model}: only what goes to Claude is marked to be cached")
         time.sleep(1)  # litellm adds the cost up after it has answered
+    path = f"{address}/v1/chat/completions"
+    for provider_status, expected in ((429, 429), (402, 402), (500, 503)):
+        answer = requests.post(path, headers=MASTER, json={**ask, "model": "one"}, timeout=60)
+        check(answer.status_code == expected, f"provider HTTP {provider_status} becomes {expected}: {answer.status_code}")
+        if provider_status == 429:
+            check(answer.headers.get("retry-after") == "30", "the provider's retry-after reaches the caller")
+    provider_status = 200
     received.clear()
+    for headers, model, expected in (({"Authorization": "Bearer invented-invalid-key"}, "one", 401),
+                                     (MASTER, "not-listed", 400)):
+        answer = requests.post(path, headers=headers, json={**ask, "model": model}, timeout=60)
+        check(answer.status_code == expected and not received, f"router HTTP {expected}: {answer.status_code}")
     known = requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
     for name in (row["model_info"]["id"] for row in known):  # one of them falls back to "one"
         requests.post(f"{address}/v1/chat/completions", json={"model": name, **ask}, headers=MASTER, timeout=60)
