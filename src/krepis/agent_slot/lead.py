@@ -10,11 +10,13 @@ Success publishes an `ok` envelope; a failure prints one structured line with a 
 the unit's `failure_page` stop hook pages."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pwd
 import re
 import subprocess
+import tempfile
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
@@ -41,6 +43,8 @@ OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
 RUN_TIMEOUT_S = 4 * 60
 #: Per track, the newest open item time at the track's last fire, under the agent's state folder.
 FIRES = "lead-fires.json"
+#: The last check's observations, for a fire that reports only the track it started.
+ITEMS = "lead-items.json"
 
 
 #: A run's own envelope is written only when a run ends, which may be days apart: it is never stale before then.
@@ -150,7 +154,9 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     image, command_line, mounts_seen = live
     state_dir = str(Path(deployment.state).parent)
     sources = {destination: source for destination, (source, _) in mounts_seen.items()}
-    runs = Path(sources[state_dir]) / lead_run.RUNS
+    state_root = Path(sources[state_dir])
+    runs = state_root / lead_run.RUNS
+    observed = _fires(state_root / ITEMS) if args[0] == "fire" else None
     if args[0] == "run":
         # An API lead runs in the live container itself, whose sandbox holds no write credential.
         try:
@@ -225,27 +231,44 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         rows = track_rows(result.stdout)
         if rows is None:
             return failed("lead_tracks_unread", runs_started=started)
-        state_root = Path(sources[state_dir])
-        paths = _fire_ledger_paths(state_root, runs)
-        ledger_path = next((path for path in paths if path.exists()), paths[0])
-        fires = _read_fires(ledger_path)
+        fires = _fires(state_root / FIRES)
         if fires is None:
             return failed("lead_fire_ledger_unread", runs_started=started)
         idle, skipped = _select_idle(rows, fires)
-        if idle:
-            updated = dict(fires)
-            newest = {track: value for track, _, _, value, _ in rows}
-            updated.update({track: newest[track] for track in idle})
-            try:
-                _write_fires(ledger_path, updated)
-            except OSError as error:
-                return failed("lead_fire_ledger_write_failed", error_type=type(error).__name__,
-                              runs_started=started)
+        try:
+            _write_times(state_root / ITEMS, {track: newest for track, _, _, newest, _ in rows})
+        except OSError as error:
+            return failed("lead_items_write_failed", error_type=type(error).__name__, runs_started=started)
         fields["tracks_idle"] = idle
         fields["tracks_seen"] = len(rows)
         fields["tracks_woken"] = len(idle)
         fields["tracks_skipped"] = skipped
         findings = [{"key": "track_idle", "detail": track} for track in idle]
+    else:
+        line = agens_line(result.stdout)
+        if line is None:
+            return failed("lead_fire_unread")
+        if "outcome" in line:
+            if line["outcome"] not in ("ok", "started", "fired"):
+                return failed("lead_fire_failed", agens=line)
+        elif line.get("event") != "lead_fired":
+            return failed("lead_fire_unread")
+        track = line.get("track")
+        if not isinstance(track, str) or not track.endswith(f"#{args[2]}"):
+            return failed("lead_fire_unread")
+        if "newest_item_at" in line:
+            newest = line["newest_item_at"]
+        elif observed is not None and track in observed:
+            newest = observed[track]
+        else:
+            return failed("lead_fire_unread")
+        if not _parse_time(newest)[0]:
+            return failed("lead_fire_unread")
+        try:
+            if not _record_fire(state_root, track, newest if isinstance(newest, str) else None):
+                return failed("lead_fire_ledger_unread")
+        except OSError as error:
+            return failed("lead_fire_ledger_write_failed", error_type=type(error).__name__)
     return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields, findings)
 
 
@@ -260,12 +283,12 @@ def _parse_time(value: object) -> tuple[bool, datetime | None]:
     if not isinstance(value, str):
         return False, None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return True, parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return False, None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return True, parsed.astimezone(timezone.utc)
 
 
 def track_rows(stdout: str) -> list[TrackRow] | None:
@@ -282,7 +305,9 @@ def track_rows(stdout: str) -> list[TrackRow] | None:
         track, live, items = entry.get("track"), entry.get("live"), entry.get("open_items")
         if not isinstance(track, str) or type(live) is not bool or type(items) is not int or items < 0:
             return None
-        newest = entry.get("newest_item_at")
+        if "newest_item_at" not in entry:
+            return None
+        newest = entry["newest_item_at"]
         ok, when = _parse_time(newest)
         if not ok:
             return None
@@ -296,7 +321,9 @@ def _fires(source: object) -> dict[str, str | None] | None:
         return {}
     if isinstance(source, (str, Path)):
         try:
-            source = cast(object, json.loads(Path(source).read_text(encoding="utf-8")))
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as data:
+                source = cast(object, json.load(data))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError):
@@ -326,22 +353,31 @@ def _fires(source: object) -> dict[str, str | None] | None:
     return fires
 
 
-def _read_fires(path: Path) -> dict[str, str | None] | None:
-    return _fires(path)
+def _write_times(path: Path, times: dict[str, str | None]) -> None:
+    # The container can plant links in its state folder. Create a fresh file exclusively and replace the name.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        try:
+            json.dump(times, output, sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.replace(output.name, path)
+        finally:
+            Path(output.name).unlink(missing_ok=True)
 
 
-def _write_fires(path: Path, fires: dict[str, str | None]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as output:
-        json.dump(fires, output, sort_keys=True)
-        output.write("\n")
-    os.replace(temporary, path)
-
-
-def _fire_ledger_paths(state_root: Path, runs: Path) -> list[Path]:
-    """Where the fire ledger may live: the state folder's file first, then the run folder's own ledger files."""
-    return [state_root / FIRES, runs / "fires.json", runs / "fire-ledger.json", state_root / "fires.json"]
+def _record_fire(folder: Path, track: str, newest: str | None) -> bool:
+    """Different fire units may finish together. Lock the directory across the ledger's read and replace."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        fires = _fires(folder / FIRES)
+        if fires is None:
+            return False
+        fires[track] = newest
+        _write_times(folder / FIRES, fires)
+        return True
+    finally:
+        os.close(fd)
 
 
 def _select_idle(rows: list[TrackRow], fires: dict[str, str | None]) -> tuple[list[str], int]:

@@ -1465,6 +1465,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     from datetime import datetime, timezone
 
     from krepis.agent_slot import failure_page, lead, render, secret_files
+    from krepis.agent_slot.deployment import Deployment
     from krepis.agent_slot.settings import LeadSettings
     from krepis.unit_memory import Memory
 
@@ -1476,6 +1477,11 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     deployment = deployment.model_copy(update={"leads": leads})
     state_dir = str(Path(deployment.state).parent)
     host_state = tmp_path / "srv-state"
+    host_state.mkdir()
+    ledger = host_state / lead.FIRES
+    target = tmp_path / "outside"
+    target.write_text("untouched")
+    (host_state / "lead-fires.json.tmp").symlink_to(target)
     binds = json.dumps([{"Destination": state_dir, "Source": str(host_state)},
                         {"Destination": deployment.config_target, "Source": "/srv/config.json"},
                         {"Destination": secret_files.MOUNT, "Source": "/srv/live-credentials"}])
@@ -1507,16 +1513,23 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
 
     op_dir = ["fire-42"]
 
+    def build(**kwargs):
+        return {"status": kwargs["status"], "findings": kwargs["findings"]}
+
     def run(command, op="fire-42"):
         op_dir[0] = op
         return lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment, command=command,
                         resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
-                        build=lambda **kwargs: {"status": kwargs["status"]}, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
+                        build=build, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
                         mounts=str(mounts), identity=lambda _: (os.getuid(), os.getgid()))
 
-    calls, seen, command = command_for(0)
+    # A manual fire before the first check records the item time reported by the fire itself.
+    fired = {"event": "lead_fired", "track": "acme/widgets#42", "newest_item_at": "2026-12-23T00:00:00Z"}
+    calls, seen, command = command_for(0, json.dumps(fired))
     status, line = run(command)
-    assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
+    assert json.loads(ledger.read_text()) == {"acme/widgets#42": fired["newest_item_at"]}
+    assert target.read_text() == "untouched"
+    assert (status, line["outcome"], published[-1]["status"]) == (0, "ok", "ok")
     assert seen == ["value-of-/example/routine-token"] and not (credentials / AGENT / "fire-42").exists()
     remove = ["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-fire-42"]
     # A stale container is removed before the run and the run's own after it, timed out or not.
@@ -1561,15 +1574,33 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
         {"track": "acme/widgets#7", "live": True, "open_items": 2, "newest_item_at": "2026-12-24T00:00:00Z"},
         {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
         {"track": "acme/widgets#9", "live": False, "open_items": 0, "newest_item_at": None}]}
+
+    def unavailable(*args):
+        raise OSError
+
+    with monkeypatch.context() as patch:
+        patch.setattr("krepis.agent_slot.publish_agens_health.publish_envelope", unavailable)
+        status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+        assert (status, line["reason"]) == (1, "publish_failed")
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
-    assert (status, line["tracks_idle"], published[-1]) == (0, ["acme/widgets#8"], {"status": "ok"})
+    assert (status, line["tracks_idle"], published[-1]["status"]) == (0, ["acme/widgets#8"], "ok")
+    assert {"key": "track_idle", "detail": "acme/widgets#8"} in published[-1]["findings"]
     assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (3, 1, 0)
     # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
     records = cast("list[dict[str, object]]", published)
     assert len(records) == 2
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
+    # Reporting idle, a refusal and a failed fire all leave the finding for the next check.
+    fired = {"event": "lead_fired", "track": "acme/widgets#8"}
+    assert run(command_for(0)[2], op="fire-8")[0] == 1
+    assert run(command_for(1, json.dumps(fired))[2], op="fire-8")[0] == 1
+    status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+    assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
+    assert run(command_for(0, json.dumps(fired))[2], op="fire-8")[0] == 0
+    assert json.loads(ledger.read_text()) == {"acme/widgets#42": "2026-12-23T00:00:00Z",
+                                             "acme/widgets#8": "2026-12-24T00:00:00Z"}
     # An unchanged fired track is skipped and counted; a never-fired track is still woken.
     unchanged = {"event": "lead_tracks", "tracks": [
         {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-24T00:00:00Z"},
@@ -1599,6 +1630,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
         with pytest.raises(SystemExit):
             lead.main(["--config", str(config), "--agent", AGENT, "--op", op, "--cleanup"])
     assert sibling.is_dir() and (credentials / AGENT / "check" / "ROUTINE_TOKEN").exists() and not removed
+    mounted = secret_files.mounted
+    monkeypatch.setattr(secret_files, "mounted", lambda path, _: mounted(path, str(mounts)))
     # A stop hook after a deploy that removed leads still empties its ramfs: the root is fixed.
     del doc["live"][AGENT]["leads"]
     config.write_text(json.dumps(doc))
@@ -1637,7 +1670,6 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # at any depth, may sit inside the fixed lead root or around it: it would carry a mounted lead ramfs inside.
     from pydantic import ValidationError
 
-    from krepis.agent_slot.deployment import Deployment
     with pytest.raises(ValidationError):
         LeadSettings(secrets={}, check_minutes=60)
     root = "/run/agent-lead"
@@ -1788,6 +1820,7 @@ def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candi
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": -1}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": 1, '
      '"newest_item_at": "soon"}]}', None),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": 1}]}', None),
     ('{"event": "lead_ended"}', None),
     ("not json", None),
 ])
