@@ -312,38 +312,50 @@ class BoxRuntime:
         if match is None:
             return unit
         identity = self._identity()
-        state = Path(self.deployment.state).parent
-        if state.is_dir() and state.stat().st_uid != identity.pw_uid:
-            # A moved folder that kept the old owner: no mapping can open it, so starting would only crash-loop.
-            raise swap.Refused(swap.ACCOUNT_ID_CHANGED)
+        self._check_owner(identity)
         fixed = rebound(unit, image_uid=int(match.group(1)), uid=identity.pw_uid, gid=identity.pw_gid)
         staged = swap.release_dir(self.root, release)
         refs = staged / "secrets.json"
         held = object_file(refs) if refs.is_file() else {}
-        if fixed == unit and (not held or (held.get("uid"), held.get("gid")) == (identity.pw_uid, identity.pw_gid)):
+        # The installed unit counts too: after a move it can be the only file with the old numbers.
+        old = self._stale_uid(release, identity)
+        if fixed == unit and old is None:
             return unit
         print(json.dumps({"event": "agent_account_rebound", "agent": self.agent, "release": release,
-                          "from_uid": int(match.group(2)), "to_uid": identity.pw_uid}))
+                          "from_uid": int(match.group(2)) if fixed != unit else old, "to_uid": identity.pw_uid}))
         atomic_text(staged / Path(self.deployment.quadlet_path).name, fixed)
         if held:
             swap.atomic_json(refs, {**held, "uid": identity.pw_uid, "gid": identity.pw_gid})
         return fixed
 
-    def _stale(self, release: str | None) -> bool:
-        """Whether the installed unit, or the live release's secret refs, name a number the account no longer has."""
+    def _check_owner(self, identity: pwd.struct_passwd) -> None:
+        """Refused when the agent's state folder belongs to another number: no mapping can open it, so starting
+        would only crash-loop (a moved folder that kept the old owner)."""
+        state = Path(self.deployment.state).parent
+        if state.is_dir() and state.stat().st_uid != identity.pw_uid:
+            raise swap.Refused(swap.ACCOUNT_ID_CHANGED)
+
+    def _stale_uid(self, release: str, identity: pwd.struct_passwd) -> int | None:
+        """The old host uid that the installed unit, or the live release's secret refs, still name; None when both
+        name the account's numbers here."""
         installed = Path(self.deployment.quadlet_path)
-        if release is None or not installed.is_file():
-            return False
-        match = USERNS.search(installed.read_text())
-        if match is None:
-            return False
-        identity = self._identity()
+        match = USERNS.search(installed.read_text()) if installed.is_file() else None
         refs = swap.release_dir(self.root, release) / "secrets.json"
         held = object_file(refs) if refs.is_file() else {}
-        numbers = {(int(match.group(2)), int(match.group(4)))}
+        numbers = [(int(match.group(2)), int(match.group(4)))] if match else []
         if held:
-            numbers.add((cast(int, held.get("uid")), cast(int, held.get("gid"))))
-        return numbers != {(identity.pw_uid, identity.pw_gid)}
+            numbers.append((cast(int, held.get("uid")), cast(int, held.get("gid"))))
+        return next((uid for uid, gid in numbers if (uid, gid) != (identity.pw_uid, identity.pw_gid)), None)
+
+    def _stale(self, release: str | None) -> bool:
+        """Whether the installed unit, or the live release's secret refs, name a number the account no longer has.
+        Refused when the state folder has another owner, which no rebinding repairs."""
+        installed = Path(self.deployment.quadlet_path)
+        if release is None or not installed.is_file() or USERNS.search(installed.read_text()) is None:
+            return False
+        identity = self._identity()
+        self._check_owner(identity)
+        return self._stale_uid(release, identity) is not None
 
     def _stage_timers(self, image_dir: Path, jobs: dict[str, str]) -> None:
         """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""

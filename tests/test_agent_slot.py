@@ -1994,6 +1994,43 @@ def test_a_kept_release_staged_on_another_host_starts_under_the_accounts_number_
         runtime.ensure_running(PIN)
 
 
+def test_a_moved_unit_is_rebound_with_its_alarm_and_a_foreign_owned_state_folder_is_refused_even_when_numbers_match(
+        tmp_path, settings, deployment, monkeypatch, capsys):
+    """Review of the account rebind: only the installed unit kept the old number, so the repair restarted it without
+    the agent_account_rebound line; and a state folder with another owner passed as healthy when the numbers matched."""
+    from types import SimpleNamespace
+    uid, gid = os.getuid(), os.getgid()
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=uid, pw_gid=gid))
+    Path(deployment.state).parent.mkdir(parents=True, exist_ok=True)
+    systemd, release = Systemd(local=True), "rel:" + "d" * 64
+    runtime = box(tmp_path, settings, deployment, systemd)
+    swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
+    staged = swap.release_dir(tmp_path, release)
+    (staged / "jobs").mkdir(parents=True)
+    right = f"[Container]\n{live.userns(999, uid, gid)}\n"
+    (staged / Path(deployment.quadlet_path).name).write_text(right)
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": uid, "gid": gid, "parameters": {}})
+    Path(deployment.quadlet_path).write_text(f"[Container]\n{live.userns(999, uid + 7, gid + 7)}\n")
+    systemd.active = True
+    capsys.readouterr()
+    assert runtime.ensure_running(PIN) == swap.LIVE_ACCOUNT_REBOUND
+    assert Path(deployment.quadlet_path).read_text() == right
+    rebound = [json.loads(line) for line in capsys.readouterr().out.splitlines()
+               if '"agent_account_rebound"' in line]
+    assert [(event["from_uid"], event["to_uid"]) for event in rebound] == [(uid + 7, uid)]
+    # Every file names the account's number, but the folder belongs to another: refused, never reported healthy.
+    other = uid + 1
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=other, pw_gid=gid))
+    moved = f"[Container]\n{live.userns(999, other, gid)}\n"
+    Path(deployment.quadlet_path).write_text(moved)
+    (staged / Path(deployment.quadlet_path).name).write_text(moved)
+    swap.atomic_json(staged / "secrets.json", {"dir": "/run/x", "uid": other, "gid": gid, "parameters": {}})
+    for active in (True, False):
+        systemd.active = active
+        with pytest.raises(swap.Refused, match=f"^{swap.ACCOUNT_ID_CHANGED}$"):
+            runtime.ensure_running(PIN)
+
+
 def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_one_does():
     """A model-judged case that failed once in one audience failed the whole bench, and the fail stood until reset."""
     events = [{"event_id": f"e-{audience}-{case}", "kind": audience, "text": case}
