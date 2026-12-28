@@ -52,7 +52,7 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
     """Publish a failed run's own error envelope, with the reason its structured line gives, so the cause is read off
     the box and not only in its journal. Skipped when the run already published its verdict (`verdict_published`). Whether it
     was written; a failed write leaves the stop hook's generic failure envelope as the backstop."""
-    if line.get("outcome") != "error" or line.get("verdict_published") is True:
+    if line.get("outcome") not in {"error", "refused"} or line.get("verdict_published") is True:
         return False
     findings = [{"key": key, "detail": str(line[key])} for key in FAILURE_FIELDS if line.get(key) is not None]
     agens = line.get("agens")

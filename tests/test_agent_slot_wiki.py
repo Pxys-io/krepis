@@ -557,7 +557,7 @@ def test_snapshot_fails_when_gitleaks_did_not_read_the_whole_page(tmp_path, monk
     assert wiki.scan(Path(folder), rules) == 2
 
 
-def test_snapshot_old_snapshot_over_three_hours_old_fails_freshness(setup, tmp_path):
+def test_snapshot_unchanged_old_snapshot_is_not_stale(setup, tmp_path):
     _, _, config, mounts = setup
     role = _role(tmp_path)
     old = {"schema": 1, "commit": "c" * 40, "committed_at": "2026-12-27T04:00:00+00:00",
@@ -567,7 +567,7 @@ def test_snapshot_old_snapshot_over_three_hours_old_fails_freshness(setup, tmp_p
                                commit="c" * 40, committed_at="2026-12-27T04:00:00+00:00")
     status, line = _go_snapshot(setup, tmp_path, command, store)
     assert (status, line["outcome"], line["reason"], line["pages"]) == (
-        1, "error", "wiki_snapshot_stale", 1)
+        0, "unchanged", "wiki_snapshot_unchanged", 1)
     assert store.puts == []
 
 
@@ -581,10 +581,11 @@ def test_snapshot_publishes_a_freshness_check_that_goes_stale_after_three_hours(
                                commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
     status, line = _go_snapshot(setup, tmp_path, command, store, build=load_builder())
     assert (status, line["outcome"]) == (0, "uploaded")
+    check = wiki.snapshot_check_id(AGENT)
     assert [put["Key"] for put, _ in store.puts] == [
-        "checks/wiki/snapshot.json", "checks/wiki/latest.json"]
+        "checks/wiki/snapshot.json", f"checks/{check}/latest.json"]
     envelope = store.puts[1][1]
-    assert envelope["check_id"] == "wiki" and envelope["status"] == "ok"
+    assert envelope["check_id"] == check and envelope["status"] == "ok"
     assert envelope["valid_until"] == "2026-12-27T12:23:00+00:00"
 
 
@@ -652,6 +653,113 @@ def test_snapshot_front_matter_keeps_indented_delimiters_and_boolean_words(setup
     assert index["body"] == "Body.\n"
     assert (flag["name"], flag["description"], flag["updated"], flag["body"]) == (
         "No", "Off", "yes", "Flag.\n")
+
+
+def test_snapshot_front_matter_keeps_numeric_words_as_written(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    pages = {"index.md": "---\nname: 0012\ndescription: 1:30\n---\nBody.\n"}
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, pages,
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"]) == (0, "uploaded")
+    [(_, document)] = store.puts
+    assert document["pages"][0]["name"] == "0012"
+    assert document["pages"][0]["description"] == "1:30"
+
+
+@pytest.mark.skipif(__import__("shutil").which("gitleaks") is None, reason="gitleaks not on PATH")
+def test_snapshot_scans_exported_metadata(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    pages = {"index.md": '---\nname: "secret-\\x74oken-1234"\n---\nBody.\n'}
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, pages,
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"]) == (1, "refused", "wiki_snapshot_refused")
+    assert store.puts == []
+
+
+@pytest.mark.skipif(__import__("shutil").which("gitleaks") is None, reason="gitleaks not on PATH")
+def test_snapshot_scans_page_paths(setup, tmp_path):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    pages = {"secret-token-1234.md": "---\nname: Harmless\n---\nBody.\n"}
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, pages,
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"]) == (1, "refused", "wiki_snapshot_refused")
+    assert store.puts == []
+
+
+def test_snapshot_page_listing_error_fails_instead_of_uploading_empty(setup, tmp_path, monkeypatch):
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    store = _snapshot_store()
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="a" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    monkeypatch.setattr(wiki, "_page_files", lambda root: (_ for _ in ()).throw(PermissionError("denied")))
+    status, line = _go_snapshot(setup, tmp_path, command, store)
+    assert (status, line["outcome"], line["reason"]) == (1, "error", "wiki_snapshot_page_failed")
+    assert store.puts == []
+
+
+def test_snapshot_unchanged_retries_a_missing_freshness_envelope(setup, tmp_path):
+    from krepis.agent_slot.publish_agens_health import load_builder
+
+    _, _, config, mounts = setup
+    role = _role(tmp_path)
+    old = {"schema": 1, "commit": "c" * 40, "committed_at": "2026-12-27T08:00:00+00:00",
+           "generated_at": "2026-12-27T09:00:00Z", "pages": []}
+    store = _snapshot_store(old)
+    command = _snapshot_runner(config, mounts, role, {"index.md": "---\nname: Index\n---\nBody.\n"},
+                               commit="c" * 40, committed_at="2026-12-27T08:00:00+00:00")
+    status, line = _go_snapshot(setup, tmp_path, command, store, build=load_builder())
+    assert (status, line["outcome"], line["reason"]) == (0, "unchanged", "wiki_snapshot_unchanged")
+    [(put, envelope)] = store.puts
+    assert put["Key"] == f"checks/{wiki.snapshot_check_id(AGENT)}/latest.json"
+    assert envelope["ran_at"] == "2026-12-27T09:00:00+00:00"
+    assert envelope["valid_until"] == "2026-12-27T12:00:00+00:00"
+
+
+def test_snapshot_check_id_avoids_configured_check_ids(setup):
+    _, deployment, _, _ = setup
+    from krepis.agent_slot.settings import HealthPublishSettings
+
+    base = wiki.snapshot_check_id(AGENT)
+    health = HealthPublishSettings(check_id=base, label="Health", cadence_minutes=60, stale_after_s=60,
+                                   record_key="r", details_key="d", metrics_outbox="m",
+                                   run_id_prefix="x", run_key="k", run_name="n", run_source="s")
+    colliding = deployment.model_copy(update={"health_publish": health})
+    assert wiki.snapshot_check_id(AGENT, colliding) != base
+
+
+def test_snapshot_scanner_uses_system_path_when_unit_path_is_narrow(monkeypatch):
+    import shutil
+
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    found = shutil.which("gitleaks", path="/usr/bin:/bin:/usr/local/bin")
+    if found is not None:
+        assert wiki._gitleaks() == found
+
+
+def test_snapshot_fails_when_scan_times_out(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    rules = _role(tmp_path) / context.WIKI_SCAN_RULES
+    folder = tmp_path / "pages"
+    folder.mkdir()
+    (folder / "index.md").write_text("wiki page\n", encoding="utf-8")
+
+    def timeout(*args, **kwargs):
+        assert kwargs.get("timeout") == wiki.SCAN_TIMEOUT_S
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(wiki.subprocess, "run", timeout)
+    assert wiki.scan(Path(folder), rules) == 2
 
 
 def test_the_snapshot_step_runs_before_the_wiki_run_and_cannot_block_it():
