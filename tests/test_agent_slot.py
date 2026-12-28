@@ -1429,7 +1429,6 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
         if "inspect" in argv:
             return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
         given = json.loads((inputs / "sweep.new.json").read_text())
-        ids.append(argv[-1])
         asked.append((argv[-1], [r["item"] for r in given["new"]], [r["item"] for r in given["known"]]))
         if code is None:
             raise subprocess.TimeoutExpired(argv, timeout)
@@ -1448,16 +1447,13 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
 
     morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
     assert run(morning) == (0, None, [])
-    ids = []
+    # A run that failed, or whose end is unknown, was not given its rows: they come again.
     code = 3
     assert run(morning, "a") == (1, "job_failed", [(["a"], [])])
-    # Its end is unknown: the same rows with the same id, so that Agens can't post them twice.
     code = None
-    assert run(morning, "a") == (1, "job_timeout", [(["a"], [])]) and ids[1] != ids[0]
-    code = 3
-    assert run(morning, "a", "b") == (1, "job_failed", [(["a"], [])]) and ids[2] == ids[1]
+    assert run(morning, "a") == (1, "job_timeout", [(["a"], [])])
     code = 0
-    assert run(morning, "a") == (0, None, [(["a"], [])]) and ids[3] != ids[2]
+    assert run(morning, "a") == (0, None, [(["a"], [])])
     assert run(morning, "a") == (0, None, [])
     assert run(morning, "a", "b") == (0, None, [(["b"], ["a"])])
     # 7 PM in Los Angeles is the next day in UTC, and still the same day for the job.
