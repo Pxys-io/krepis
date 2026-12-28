@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from krepis.agent_slot import lead_run, network, swap
+from krepis.agent_slot import agent_folder, lead_run, network, swap
 from krepis.agent_slot.settings import LeadBot
 
 AGENT = "gen"
@@ -148,6 +148,17 @@ def test_a_bundle_carrying_any_other_ref_pushes_nothing(folder, config):
     with pytest.raises(lead_run.Refused, match="lead_bundle_refused"):
         finish(folder, config, setup_run(folder, heads=heads)[1], asked)
     assert asked == []
+
+
+@pytest.mark.parametrize("kind", ["folder", "pipe"])
+def test_a_result_that_is_not_a_file_is_refused_and_leaves_nothing_open(tmp_path, kind):
+    (os.mkdir if kind == "folder" else os.mkfifo)(tmp_path / "x.json")
+    folder = agent_folder.open_folder(tmp_path)
+    before = os.listdir("/proc/self/fd")
+    with pytest.raises(ValueError, match="regular"):
+        agent_folder.read(folder, "x.json", 10)
+    assert len(os.listdir("/proc/self/fd")) == len(before)
+    os.close(folder)
 
 
 def test_a_link_left_in_place_of_the_result_is_never_followed(folder, config, tmp_path):

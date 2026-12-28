@@ -41,10 +41,16 @@ def open_folder(root: Path, *below: str, create: bool = False) -> int:
 def read(folder: int, name: str, limit: int) -> bytes:
     """OSError when the file is missing or a link, ValueError when it is not a regular file of at most `limit` bytes."""
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-    with os.fdopen(fd, "rb") as handle:
-        # Checked on what was read, not on the size before it: the container can still be writing the file.
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or len(data := handle.read(limit + 1)) > limit:
-            raise ValueError("not a regular file within the limit")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(limit + 1)
+    finally:
+        os.close(fd)
+    # Checked on what was read, not on the size before it: the container can still be writing the file.
+    if len(data) > limit:
+        raise ValueError("more than the limit")
     return data
 
 
