@@ -23,6 +23,10 @@ const events = [
   { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage },
   { type: 'message_stop' },
 ];
+// As plain text: a character of the key can mean something else in a pattern.
+const withoutSecrets = (text) => {
+  for (const secret of [key, signIn, 'unwanted-']) assert.equal(text.includes(secret), false, secret);
+};
 
 /** An answer that uses one of Claude Code's own tools. */
 const uses = ({ name, input }) => [
@@ -136,7 +140,7 @@ async function fixture(t, { statuses = [200], tool, mode = 'write', externalTool
     await closed;
     assert.equal(existsSync(join(cwd, 'hooked.txt')), false, "a hook of the project's ran");
     rmSync(cwd, { recursive: true, force: true });
-    assert.doesNotMatch(seen.join('\n') + stderr, new RegExp(key + '|' + signIn + '|unwanted-'));
+    withoutSecrets(seen.join('\n') + stderr);
   });
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
@@ -204,7 +208,7 @@ test('runs a shell command in write mode without a question, and with the variab
   assert.equal((await prompt()).result?.stopReason, 'end_turn');
   assert.deepEqual(asked, [], 'a product that says no to every question gets no work done');
   assert.match(seen.join('\n'), /cargo=\/example\/cargo telemetry=[^1]/);
-  assert.doesNotMatch(readFileSync(join(cwd, 'made.txt'), 'utf8'), new RegExp(key + '|' + signIn));
+  withoutSecrets(readFileSync(join(cwd, 'made.txt'), 'utf8'));
   assert.match(JSON.stringify(requests[0].body.system), /CLAUDE\.md or AGENTS\.md/);
   // The judge of auto mode is another Claude model, which has no tools.
   assert.ok(requests.some(({ body }) => body.model !== version), 'the judge was asked');
