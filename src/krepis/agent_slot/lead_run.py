@@ -15,14 +15,13 @@ import contextlib
 import json
 import os
 import re
-import stat
 import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from . import network, swap
+from . import agent_folder, network, swap
 from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
@@ -80,7 +79,7 @@ def opened(folder: Path) -> int | None:
     """The run folder as a directory descriptor, never through a link the container left in its place: every later
     read, rename and removal is relative to it. None when there is no folder yet."""
     try:
-        return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return agent_folder.open_folder(folder)
     except FileNotFoundError:
         return None
     except OSError:
@@ -231,20 +230,11 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
 def _read(folder: int, name: str, limit: int) -> bytes:
     """A regular file in the run folder of at most `limit` bytes, never through a link the run left in its place."""
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        return agent_folder.read(folder, name, limit)
     except OSError:
         raise Refused("lead_result_missing", file=name) from None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise Refused("lead_result_refused", file=name)
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            data = handle.read(limit + 1)
-    finally:
-        os.close(fd)
-    # Checked on what was read, not on the size before it: the run can still be writing the file.
-    if len(data) > limit:
-        raise Refused("lead_result_refused", file=name)
-    return data
+    except ValueError:
+        raise Refused("lead_result_refused", file=name) from None
 
 
 def _object(folder: int, name: str, code: str) -> dict[str, object]:
@@ -350,13 +340,7 @@ def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
     through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
     if FIRE.fullmatch(fire) is None:
         return
-    temporary = f".outcome-{fire}.tmp"
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(temporary, dir_fd=folder)
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=folder)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps({"fire": fire, **outcome}) + "\n")
-    os.rename(temporary, f"outcome-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
+    agent_folder.write(folder, f"outcome-{fire}.json", (json.dumps({"fire": fire, **outcome}) + "\n").encode())
 
 
 def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],

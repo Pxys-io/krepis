@@ -5,6 +5,7 @@ import io
 import re
 from types import SimpleNamespace
 import json
+import os
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -1385,6 +1386,28 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
 
 
+def test_a_link_that_the_container_leaves_in_its_folder_is_never_followed(tmp_path):
+    from krepis.agent_slot import agent_folder
+
+    state, outside = tmp_path / "state", tmp_path / "outside"
+    state.mkdir()
+    outside.mkdir()
+    (outside / "secret").write_text("x")
+    (state / "inputs").symlink_to(outside)
+    with pytest.raises(OSError):
+        agent_folder.open_folder(state, "inputs", create=True)
+    (state / "inputs").unlink()
+    folder = agent_folder.open_folder(state, "inputs", create=True)
+    (state / "inputs" / "rows.json").symlink_to(outside / "secret")
+    (state / "inputs" / ".rows.json.tmp").symlink_to(outside / "secret")
+    with pytest.raises(OSError):
+        agent_folder.read(folder, "rows.json", 9)
+    agent_folder.write(folder, "rows.json", b"{}")
+    os.close(folder)
+    assert (outside / "secret").read_text() == "x" and list(outside.iterdir()) == [outside / "secret"]
+    assert (state / "inputs" / "rows.json").read_text() == "{}"
+
+
 def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_day(tmp_path, settings, deployment):
     """A quiet start calls no model. Rows whose run failed are new again; rows given yesterday are new today, by the
     calendar's own time zone."""
@@ -1434,10 +1457,14 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     assert run(morning, "b", "c") == (0, None, [(["c"], ["b"])])
     assert run(morning, "a", "d") == (0, None, [(["d"], ["a"])])
     assert run(morning + timedelta(days=1), "a", "b") == (0, None, [(["a", "b"], [])])
-    (inputs / "stuck.json").unlink()
-    status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
-                           s3=Store(), build=lambda **kwargs: {}, now=morning)
-    assert (status, line["reason"]) == (1, "rows_unreadable")
+    # A record of another shape is not a quiet day, and neither is none.
+    for body in ('{"rows": {}}', '{"rows": ""}', '{"rows": ["x"]}', '[]', '{"rows": [{"item": "a"}]}', None):
+        (inputs / "stuck.json").unlink()
+        if body is not None:
+            (inputs / "stuck.json").write_text(body)
+        status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                               s3=Store(), build=lambda **kwargs: {}, now=morning)
+        assert (status, line["reason"]) == (1, "rows_failed"), body
     job_entry = {"prompt": "p.md", "calendar": "*-*-* 07,09:35 America/Los_Angeles", "rows": "stuck.json"}
     assert context.live_jobs({"live": {"jobs": {"sweep": job_entry}}})["sweep"].rows == "stuck.json"
     with pytest.raises(ValueError, match=r"rows must be the name of a \.json file"):

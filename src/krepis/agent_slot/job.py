@@ -23,6 +23,7 @@ import math
 import re
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from krepis.safe_arguments import ArgumentParser
 
+from . import agent_folder
 from .context import JOB, LiveJob
 
 if TYPE_CHECKING:
@@ -178,11 +180,20 @@ def local_date(calendar: str, now: datetime) -> str:
     return now.astimezone(zone).date().isoformat()
 
 
+def listed(data: bytes, name: str, kind: type) -> tuple[dict[str, object], list[object]]:
+    """A JSON object and its list `name`, whose entries are all of `kind`; ValueError for anything else."""
+    document = cast(object, json.loads(data))
+    entries = cast(dict[str, object], document).get(name) if isinstance(document, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(entry, kind) for entry in cast(list[object], entries)):
+        raise ValueError(f"needs a list named {name}")
+    return cast(dict[str, object], document), cast(list[object], entries)
+
+
 @dataclass(frozen=True)
 class Rows:
     """What the file names now, split by what the job was given before on the same day."""
 
-    folder: Path
+    deployment: LiveSettings
     job: str
     day: str
     new: list[dict[str, object]]
@@ -195,15 +206,18 @@ class Rows:
         return json.dumps([row["kind"], row["item"]])
 
     @classmethod
-    def read(cls, folder: Path, name: str, job: str, day: str) -> Rows:
-        rows = cast(dict[str, list[dict[str, object]]], json.loads((folder / name).read_text()))["rows"]
-        try:
-            before = cast(dict[str, object], json.loads((folder / f"{job}.given.json").read_text()))
-        except FileNotFoundError:
-            before = {}
-        given = cast(list[str], before["keys"]) if before.get("day") == day else []
-        return cls(folder, job, day, [row for row in rows if cls.key(row) not in given],
-                   [row for row in rows if cls.key(row) in given], given)
+    def read(cls, deployment: LiveSettings, name: str, job: str, day: str) -> Rows:
+        from .fetch_inputs import MAX_BYTES, opened
+
+        with opened(deployment) as folder:
+            rows = cast(list[dict[str, object]], listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)[1])
+            before: list[str] = []
+            with suppress(FileNotFoundError):
+                last, keys = listed(agent_folder.read(folder, f"{job}.given.json", MAX_BYTES), "keys", str)
+                before = cast(list[str], keys) if last.get("day") == day else []
+        given = set(before)
+        return cls(deployment, job, day, [row for row in rows if cls.key(row) not in given],
+                   [row for row in rows if cls.key(row) in given], before)
 
     @property
     def run_id(self) -> str:
@@ -211,9 +225,10 @@ class Rows:
         return f"{self.job}-{self.day}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
 
     def _write(self, name: str, document: dict[str, object]) -> None:
-        from .fetch_inputs import write
+        from .fetch_inputs import opened
 
-        write(self.folder, name, json.dumps(document, indent=1).encode())
+        with opened(self.deployment) as folder:
+            agent_folder.write(folder, name, json.dumps(document, indent=1).encode())
 
     def give(self) -> None:
         self._write(f"{self.job}.new.json", {"new": self.new, "known": self.known})
@@ -226,7 +241,6 @@ class Rows:
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> tuple[int, dict[str, object]]:
     """One job run: its exit status and the structured line `main` prints."""
-    from .fetch_inputs import folder
     from .publish_agens_health import publish_envelope
 
     identity = check_id(agent, job)
@@ -257,14 +271,15 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     rows: Rows | None = None
     if name is not None:
         try:
-            rows = Rows.read(folder(deployment), name, job, local_date(calendar, now))
+            rows = Rows.read(deployment, name, job, local_date(calendar, now))
+            if rows.new:
+                rows.give()
         except (OSError, ValueError, KeyError, TypeError) as error:
-            return failed("rows_unreadable", error_type=type(error).__name__)
+            return failed("rows_failed", error_type=type(error).__name__)
         run_id = event["run_id"] = rows.run_id
         event.update(new=len(rows.new), known=len(rows.known))
         if not rows.new:
             return done(f"nothing new, {len(rows.known)} known")
-        rows.give()
     inspected = command([settings.podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}",
                          deployment.container_name], timeout=60)
     try:
