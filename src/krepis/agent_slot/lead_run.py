@@ -150,8 +150,11 @@ def _start(command: Runner, agent: str, fire: str, started: list[str], failed: l
 
 #: How long an ended run stays in the agent's leads record.
 LEDGER_KEEP_S = 7 * 24 * 3600
-#: The largest run file the leads record reads: start, claimed and outcome files are one short JSON line.
+#: Start, claimed and done files are one short JSON line.
 LEDGER_FILE = 4 << 10
+#: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
+MAX_REASON = 256
+MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
 STEP = re.compile(r"(start|claimed|done|outcome)-([0-9a-f]{16})\.json")
 
 
@@ -176,12 +179,15 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 continue
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                body: object = json.loads(_read(fd, name, LEDGER_FILE))
+                limit = MAX_OUTCOME if match.group(1) == "outcome" else LEDGER_FILE
+                body: object = json.loads(_read(fd, name, limit))
             except (Refused, OSError, ValueError):
                 body, info = None, None
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
-            files.setdefault(match.group(2), {})[match.group(1)] = (info, cast(dict[str, object], body))
+            fields = cast(dict[str, object], body)
+            fields.pop("actions", None)
+            files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
         raise Refused("lead_ledger_unreadable") from None
     finally:
@@ -336,7 +342,13 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
                            entrypoint=entrypoint, config_target=config_target, config_source=config_source, folder=fd,
                            runs_target=runs_target, bot=bot, ask=ask, apply=apply)
         except Refused as refused:
-            _outcome(fd, fire, {"outcome": "failed", "reason": refused.code})
+            outcome: dict[str, object] = {"outcome": "failed", "reason": refused.code}
+            if "actions" not in refused.detail:
+                refused.detail.update(fire=fire, planned=0, applied=0, refused=0, run_id=fire)
+            else:
+                outcome.update(actions=refused.detail.pop("actions"), item=refused.detail["item"],
+                               track=refused.detail["track"])
+            _outcome(fd, fire, outcome)
             raise
         _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
                             "actions": done.get("actions"), "item": done.get("item"),
@@ -387,38 +399,41 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
                       agens_warnings=agens_warnings(ran.stdout), **proof)
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
-    records: list[dict[str, object]] = []
+    records = [{**action, "outcome": "planned"} for action in actions]
     applied = refused = 0
+    failure: Refused | None = None
     run_id = result.get("run_id") if isinstance(result.get("run_id"), str) else None
-    if apply == "record":
-        records = [{**action, "outcome": "planned"} for action in actions]
-    else:
-        for action in actions:
-            name = str(action["action"])
-            answer = _asked(ask, name, action, proof)
+    if apply == "apply":
+        for action, record in zip(actions, records, strict=True):
+            name = action["action"]
+            try:
+                answer = ask(action)
+            except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
+                # The bot may have acted before the connection broke. Leave the rest of the plan unsent.
+                record["outcome"] = "unanswered"
+                failure = Refused(f"bot_{name}_unanswered", error=type(error).__name__)
+                break
             if answer.get("outcome") == "ok":
                 applied += 1
-                records.append({**action, "outcome": "applied"})
+                record["outcome"] = "applied"
             else:
                 refused += 1
-                record = {**action, "outcome": "refused"}
-                if isinstance(answer.get("reason"), str):
-                    record["reason"] = answer["reason"]
-                records.append(record)
+                record["outcome"] = "refused"
+                reason = answer.get("reason")
+                if isinstance(reason, str):
+                    record["reason"] = reason[:MAX_REASON]
+                if failure is None:
+                    failure = Refused(f"bot_{name}_refused")
+    done = {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
+            "planned": len(actions), "applied": applied, "refused": refused,
+            "run_id": run_id or fire, **proof}
+    if failure is not None:
+        failure.detail.update(done)
+        raise failure
     with contextlib.suppress(FileNotFoundError):
         os.unlink(f"{fire}.json", dir_fd=folder)
     os.rename(f"claimed-{fire}.json", f"done-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
-    return {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
-            "planned": len(actions), "applied": applied, "refused": refused,
-            "run_id": run_id or fire, **proof}
-
-
-def _asked(ask: Ask, action: str, request: dict[str, object], proof: dict[str, object]) -> dict[str, object]:
-    """One bot call; a transport failure is a fixed reason, never an uncaught exception."""
-    try:
-        return ask({"action": action, **request})
-    except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
-        raise Refused(f"bot_{action}_unanswered", error=type(error).__name__, **proof) from None
+    return done
 
 
 def bot_ask(bot: LeadBot, region: str, agent: str) -> Ask:

@@ -119,6 +119,18 @@ def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder
         "actions": [{**action, "outcome": "planned"} for action in plan()]}
 
 
+def test_a_long_recorded_comment_stays_readable_until_the_run_expires(folder, config):
+    comment = {**plan()[0], "body": "é" * 60000}
+    written = json.dumps(result(plan=[comment]), ensure_ascii=False)
+    finish(folder, config, setup_run(folder, written)[1], [])
+    path = folder / f"outcome-{FIRE}.json"
+    assert json.loads(path.read_text())["actions"] == [{**comment, "outcome": "planned"}]
+    ended = path.stat().st_mtime
+    [row] = lead_run.ledger(folder, AGENT, ended)
+    assert (row["step"], row["item"]) == ("review", "example/tools#12")
+    assert lead_run.ledger(folder, AGENT, ended + lead_run.LEDGER_KEEP_S + 1) == []
+
+
 def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, config):
     calls, command = setup_run(folder)
     asked = []
@@ -151,6 +163,9 @@ def test_a_run_naming_another_repository_or_an_unknown_action_sends_nothing(fold
     with pytest.raises(lead_run.Refused) as refused:
         finish(folder, config, setup_run(folder, written=written)[1], asked, apply="apply")
     assert refused.value.code == code and asked == []
+    detail = refused.value.detail
+    assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
+        FIRE, FIRE, 0, 0, 0)
 
 
 def test_a_track_owned_elsewhere_or_unlisted_sends_nothing(folder, config):
@@ -248,6 +263,53 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, co
     with pytest.raises(lead_run.Refused, match="bot_comment_unanswered"):
         finish(folder, config, setup_run(folder)[1], [], ask=broken, apply="apply")
     assert [request["action"] for request in asked] == ["comment"]
+
+
+def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config):
+    asked = []
+
+    def broken(request):
+        asked.append(request)
+        if len(asked) == 2:
+            raise TimeoutError("read timed out")
+        return {"outcome": "ok"}
+
+    command = setup_run(folder, result(run_id="run-42"))[1]
+    with pytest.raises(lead_run.Refused, match="bot_label_unanswered") as failed:
+        finish(folder, config, command, asked, ask=broken, apply="apply")
+    assert asked == plan()[:2]
+    detail = failed.value.detail
+    assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
+        FIRE, "run-42", 3, 1, 0)
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_label_unanswered")
+    assert outcome["actions"] == [{**plan()[0], "outcome": "applied"},
+                                  {**plan()[1], "outcome": "unanswered"},
+                                  {**plan()[2], "outcome": "planned"}]
+
+
+@pytest.mark.parametrize("denied", [1, 3])
+def test_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, denied):
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        if len(asked) <= denied:
+            return {"outcome": "refused", "reason": "denied"}
+        return {"outcome": "ok"}
+
+    with pytest.raises(lead_run.Refused, match="bot_comment_refused") as failed:
+        finish(folder, config, setup_run(folder)[1], asked, ask=answer, apply="apply")
+    assert asked == plan()
+    detail = failed.value.detail
+    assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 3 - denied, denied)
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["outcome"] == "failed"
+    assert outcome["actions"][:denied] == [
+        {**action, "outcome": "refused", "reason": "denied"} for action in plan()[:denied]]
+    assert outcome["actions"][denied:] == [{**action, "outcome": "applied"} for action in plan()[denied:]]
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_comment_refused", "example/tools#12")
 
 
 def test_a_run_unit_outlasts_its_setup_run_and_every_bot_call():
