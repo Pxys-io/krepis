@@ -20,8 +20,8 @@ from pydantic import (
 from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
-from .context import (Layout, local_config_defaults, local_manifest_defaults, manifest_defaults_with,
-                      mapping, missing_shared_defaults, text, with_defaults)
+from .context import (Layout, local_config_defaults, local_manifest_defaults, manifest_with_defaults,
+                      mapping, missing_shared_defaults, product_folder, text, with_defaults)
 from .lead import check_timer as lead_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
@@ -111,7 +111,16 @@ class Deployment(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(deployment_document(path))
+        document = deployment_document(path)
+        deployment = cls.model_validate(document)
+        missing = missing_shared_defaults(path, document, deployment.layout)
+        if missing:
+            raise ValueError("shared defaults present in git are missing from the release: " + ", ".join(missing))
+        product = product_folder(document)
+        if product is not None:
+            _ = local_manifest_defaults(path, product, deployment.layout)
+            _ = local_config_defaults(path, product, deployment.layout)
+        return deployment
 
 
 def _normal(path: str) -> PurePosixPath:
@@ -136,13 +145,6 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     health check then reads a file nobody writes, and still reports a sound result."""
     folder = PurePosixPath(deployment.deploy.source.config).parent
     product = folder.as_posix()
-    document: dict[str, object] = {"deploy": {
-        "root": str(deployment.deploy.root),
-        "source": {"config": deployment.deploy.source.config},
-    }}
-    missing = missing_shared_defaults(config, document, deployment.layout)
-    if missing:
-        return [f"shared defaults present in git are missing from the release: {', '.join(missing)}"]
 
     def local(relative: str) -> Path:
         return config.parent / PurePosixPath(relative).relative_to(folder)
@@ -151,9 +153,10 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     for name, agent in sorted(deployment.live.items()):
         try:
             file_defaults, _ = local_manifest_defaults(config, product, deployment.layout)
-            shared = manifest_defaults_with(deployment.layout, file_defaults)
-            manifest = with_defaults(shared, mapping(yaml_document(
-                local(deployment.layout.manifest(name)).read_text(encoding="utf-8")), "agent.yaml"), name)
+            manifest = manifest_with_defaults(
+                deployment.layout, file_defaults,
+                mapping(yaml_document(local(deployment.layout.manifest(name)).read_text(encoding="utf-8")),
+                        "agent.yaml"), name)
             config_path = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
             config_defaults, _ = local_config_defaults(config, product, deployment.layout, config_path)
             own = mapping(json_document(local(config_path).read_text(encoding="utf-8")), "agent config")

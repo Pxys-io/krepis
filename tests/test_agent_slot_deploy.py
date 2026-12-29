@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -334,14 +335,13 @@ def test_shared_agent_defaults_give_the_same_bench_and_live_inputs_as_full_copie
             manifest += f"  - {{case: own, kind: talk, text: Own {agent}}}\nlive:\n  secrets: {{LIVE: /{agent}/live}}\n"
             if not shared:
                 manifest += "image: {policies: [host/core.md]}\n"
-                manifest = yaml.safe_dump(yaml.safe_load(manifest), sort_keys=True)
             (folder / "agent.yaml").write_text(manifest)
             own = {"state_path": f"/var/lib/{agent}/state.db", "bash": {"timeout_s": 9}}
             if not shared:
                 own.update(leads={"tracks": [{"number": 7}]}, health_path=f"/run/{agent}/health.json",
                            bash={"timeout_s": 9, "workdir": "/work"})
             (folder / "agens-config.json").write_text(
-                json.dumps(own, sort_keys=True) if not shared else json.dumps(own, indent=2))
+                json.dumps(own, indent=4) if not shared else json.dumps(own, indent=2, sort_keys=True))
         git(tmp_path, "add", ".")
         git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
         return git(tmp_path, "rev-parse", "HEAD")
@@ -389,7 +389,7 @@ def test_config_check_reads_shared_defaults_from_a_release_holding_only_the_prod
     assert main(["config", "check", "--config", str(config)]) == 0
 
 
-def test_each_shared_defaults_file_is_optional_and_absent_files_leave_committed_bytes(
+def test_each_shared_defaults_file_is_optional_and_leaves_the_other_inputs_unchanged(
     tmp_path: Path,
 ) -> None:
     git = test_agent_slot.git
@@ -411,8 +411,10 @@ def test_each_shared_defaults_file_is_optional_and_absent_files_leave_committed_
     out = tmp_path / "none"
     context.stage(tmp_path, sha, test_agent_slot.AGENT, out, layout, role=test_agent_slot.ROLE,
                   digest=test_agent_slot.DIGEST)
-    assert (out / "agent.yaml").read_bytes() == manifest
-    assert (out / "config.json").read_bytes() == config
+    baseline_manifest = (out / "agent.yaml").read_bytes()
+    baseline_config = (out / "config.json").read_bytes()
+    assert yaml.safe_load(baseline_manifest) == yaml.safe_load(manifest)
+    assert json.loads(baseline_config) == json.loads(config)
 
     (tmp_path / "host" / "agent_defaults.yaml").write_text(
         "slot:\n  prompts: [{case: shared, kind: talk, text: Shared}]\n")
@@ -420,7 +422,7 @@ def test_each_shared_defaults_file_is_optional_and_absent_files_leave_committed_
     out = tmp_path / "manifest-only"
     context.stage(tmp_path, sha, test_agent_slot.AGENT, out, layout, role=test_agent_slot.ROLE,
                   digest=test_agent_slot.DIGEST)
-    assert (out / "config.json").read_bytes() == config
+    assert (out / "config.json").read_bytes() == baseline_config
     assert b"Shared" in (out / "agent.yaml").read_bytes()
 
     (tmp_path / "host" / "agent_defaults.yaml").unlink()
@@ -429,7 +431,7 @@ def test_each_shared_defaults_file_is_optional_and_absent_files_leave_committed_
     out = tmp_path / "config-only"
     context.stage(tmp_path, sha, test_agent_slot.AGENT, out, layout, role=test_agent_slot.ROLE,
                   digest=test_agent_slot.DIGEST)
-    assert (out / "agent.yaml").read_bytes() == manifest
+    assert (out / "agent.yaml").read_bytes() == baseline_manifest
     assert json.loads((out / "config.json").read_bytes()) == {
         "bash": {"timeout_s": 5}, "health_path": "/run/example/health.json"}
 
@@ -459,8 +461,125 @@ def test_shared_defaults_present_in_git_but_missing_from_the_release_are_refused
         f"name: {agent}\nslot:\n  config: host/agents/{agent}/agens.json\n")
     (product / "agents" / agent / "agens.json").write_text(
         json.dumps({"state_path": live["state"], "health_path": live["health_path"]}))
+    loaded, live_agents = Settings.load(config)
+    assert loaded.layout.agents_dir == "host/agents" and agent in live_agents
     with pytest.raises(ValueError, match="missing from the release"):
         Deployment.load(config)
     with pytest.raises(SystemExit) as error:
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(("loader", "body"), [
+    (context.manifest_defaults_document, b""),
+    (context.manifest_defaults_document, b"  \n"),
+    (context.config_defaults_document, b""),
+    (context.config_defaults_document, b" \n"),
+])
+def test_empty_shared_defaults_file_is_refused_not_read_as_empty(loader, body: bytes) -> None:
+    with pytest.raises(ValueError):
+        loader(body, "shared defaults")
+
+
+def test_shared_defaults_refuse_keys_that_collide_after_filling_in_the_agent_name() -> None:
+    job = {"prompt": "p", "calendar": "* * * * *"}
+    shared = {"live": {"jobs": {"{agent}": job, "assistant": job}}}
+    with pytest.raises(ValueError, match="repeats a key"):
+        context.with_defaults(shared, {}, "assistant")
+    with pytest.raises(ValueError, match="repeats a key"):
+        context.manifest_with_defaults(context.Layout("host/agents"), shared, {}, "assistant")
+
+
+@pytest.mark.parametrize(("agent", "shared"), [
+    ("secrets", {"slot": {"{agent}": {"KEY": "/param"}}, "live": {"{agent}": {"LIVE": "/live"}}}),
+    ("slot", {"{agent}": {"secrets": {"KEY": "/param"}}}),
+    ("live", {"{agent}": {"secrets": {"KEY": "/param"}}}),
+])
+def test_shared_defaults_never_bring_secret_references_after_the_name_is_filled_in(
+    agent: str, shared: dict[str, object],
+) -> None:
+    own = {"name": agent, "slot": {"secrets": {"OWN": "/own"}}, "live": {"secrets": {"OWN_LIVE": "/own-live"}}}
+    manifest = context.manifest_with_defaults(context.Layout("host/agents"), shared, own, agent)
+    assert manifest["slot"] == {"secrets": {"OWN": "/own"}}
+    assert manifest["live"] == {"secrets": {"OWN_LIVE": "/own-live"}}
+
+
+@pytest.mark.parametrize("name", ["agens-defaults.json", "agent_defaults.yaml"])
+def test_shared_defaults_outside_the_product_are_not_satisfied_by_a_flattened_release_file(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings, name: str,
+) -> None:
+    git = test_agent_slot.git
+    agent = test_agent_slot.AGENT
+    source = tmp_path / "deploy" / "source"
+    (source / "host" / "agents" / agent).mkdir(parents=True)
+    git(source, "init", "-q")
+    content = '{"bash": {"timeout_s": 5}}' if name.endswith(".json") else "slot:\n  config: host/{agent}/agens.json\n"
+    (source / name).write_text(content)
+    (source / "host" / name).write_text(content)
+    (source / "host" / "agents" / agent / "agent.yaml").write_text(
+        f"name: {agent}\nslot:\n  config: host/agents/{agent}/agens.json\n")
+    (source / "host" / "agents" / agent / "agens.json").write_text("{}")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "shared")
+    document = test_agent_slot.config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host"}
+    document["deploy"]["root"] = str(tmp_path / "deploy")
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    product = tmp_path / "releases" / "candidate" / "config"
+    (product / "agents" / agent).mkdir(parents=True)
+    config = product / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    live = document["live"][agent]
+    (product / "agents" / agent / "agent.yaml").write_text(
+        f"name: {agent}\nslot:\n  config: host/agents/{agent}/agens.json\n")
+    (product / "agents" / agent / "agens.json").write_text(
+        json.dumps({"state_path": live["state"], "health_path": live["health_path"]}))
+    (product / name).write_text(content)
+    with pytest.raises(ValueError, match="missing from the release"):
+        Deployment.load(config)
+
+
+def test_config_relative_defaults_present_in_git_but_missing_from_release_are_refused(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    git = test_agent_slot.git
+    agent = test_agent_slot.AGENT
+    source = tmp_path / "deploy" / "source"
+    (source / "host" / "agents" / agent).mkdir(parents=True)
+    git(source, "init", "-q")
+    (source / "host" / "agents" / agent / "agent.yaml").write_text(
+        f"name: {agent}\nslot:\n  config: host/agents/{agent}/agens.json\n")
+    (source / "host" / "agents" / agent / "agens.json").write_text("{}")
+    (source / "host" / "agents" / agent / "agens-defaults.json").write_text(
+        '{"bash": {"timeout_s": 5}}')
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "shared")
+    document = test_agent_slot.config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host/agents"}
+    document["deploy"]["root"] = str(tmp_path / "deploy")
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    product = tmp_path / "releases" / "candidate" / "config"
+    (product / "agents" / agent).mkdir(parents=True)
+    config = product / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    live = document["live"][agent]
+    (product / "agents" / agent / "agent.yaml").write_text(
+        f"name: {agent}\nslot:\n  config: host/agents/{agent}/agens.json\n")
+    (product / "agents" / agent / "agens.json").write_text(
+        json.dumps({"state_path": live["state"], "health_path": live["health_path"]}))
+    with pytest.raises(ValueError, match="missing from the release"):
+        Deployment.load(config)
+
+
+def test_unreadable_committed_shared_defaults_are_refused_not_treated_as_absent(tmp_path: Path) -> None:
+    git = test_agent_slot.git
+    git(tmp_path, "init", "-q")
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host" / "agent_defaults.yaml").write_text("slot: {}\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "shared")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    blob = git(tmp_path, "rev-parse", f"{sha}:host/agent_defaults.yaml")
+    (tmp_path / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        context.optional_show(tmp_path, sha, "host/agent_defaults.yaml")

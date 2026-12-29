@@ -85,7 +85,13 @@ def named(value: object, agent: str) -> object:
         return (value.replace("{agent}", agent).replace("{Agent}", agent.replace("-", " ").title())
                 .replace("{AGENT}", agent.replace("-", "_").upper()))
     if isinstance(value, dict):
-        return {named(key, agent): named(item, agent) for key, item in cast(dict[object, object], value).items()}
+        filled: dict[object, object] = {}
+        for key, item in cast(dict[object, object], value).items():
+            name = named(key, agent)
+            if name in filled:
+                raise ValueError("a mapping repeats a key after filling in the agent name")
+            filled[name] = named(item, agent)
+        return filled
     if isinstance(value, list):
         return [named(item, agent) for item in cast(list[object], value)]
     return value
@@ -106,27 +112,30 @@ def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str)
     return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
-def manifest_defaults_with(layout: Layout, file_defaults: dict[str, object]) -> dict[str, object]:
-    """The manifest defaults from the shared file, under any the deployment file names itself."""
-    return cast(dict[str, object], _merged(file_defaults, layout.manifest_defaults)) if file_defaults \
+def _without_secrets(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: _without_secrets(item) for key, item in cast(dict[object, object], value).items()
+                if key != "secrets"}
+    if isinstance(value, list):
+        return [_without_secrets(item) for item in cast(list[object], value)]
+    return value
+
+
+def manifest_with_defaults(layout: Layout, file_defaults: dict[str, object], own: dict[str, object],
+                           agent: str) -> dict[str, object]:
+    """One agent's manifest: the shared file defaults with its name filled in and no secrets, under any the
+    deployment file names itself, then the agent's own file."""
+    file_shared = cast(dict[str, object], _without_secrets(named(file_defaults, agent))) if file_defaults else {}
+    shared = cast(dict[str, object], _merged(file_shared, layout.manifest_defaults)) if file_shared \
         else layout.manifest_defaults
+    return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
 def manifest_defaults_document(body: bytes, where: str) -> dict[str, object]:
-    if not body.strip():
-        return {}
-    defaults = mapping(yaml_document(body.decode()), where)
-    # Secret references in the shared file must never reach another agent.
-    for section in ("slot", "live"):
-        block = defaults.get(section)
-        if isinstance(block, dict):
-            cast(dict[str, object], block).pop("secrets", None)
-    return defaults
+    return mapping(yaml_document(body.decode()), where)
 
 
 def config_defaults_document(body: bytes, where: str) -> dict[str, object]:
-    if not body.strip():
-        return {}
     return mapping(json_document(body.decode()), where)
 
 
@@ -170,13 +179,13 @@ def show(repo: Path, commit: str, path: str) -> bytes:
 
 
 def optional_show(repo: Path, commit: str, path: str) -> bytes | None:
-    """`show`, or None when the optional shared defaults file is not in the commit."""
-    try:
-        return show(repo, commit, path)
-    except subprocess.CalledProcessError as error:
-        if error.returncode == 128:
-            return None
-        raise
+    """`show`, or None when the optional shared defaults file is not in the commit. A failure to read an
+    existing object is raised, never read as absence."""
+    if not COMMIT.fullmatch(commit):
+        raise ValueError("a full 40-hex commit is required")
+    if not git(repo, "ls-tree", "-z", commit, "--", relative(path)):
+        return None
+    return show(repo, commit, path)
 
 
 def _file_defaults_git(repo: Path, commit: str, paths: tuple[str, ...],
@@ -201,29 +210,19 @@ def product_folder(document: dict[str, object]) -> str | None:
 
 
 def _local_candidate_paths(config_path: Path, product: str, candidate: str) -> tuple[Path, ...]:
-    root = config_path.parent
+    root = config_path.absolute().parent
     product_path = PurePosixPath(product)
-    repo_root = root
-    if product_path.as_posix() not in ("", "."):
-        for _ in product_path.parts:
-            repo_root = repo_root.parent
-    paths: list[Path] = []
-
-    def add(path: Path) -> None:
-        if path not in paths:
-            paths.append(path)
-
     candidate_path = PurePosixPath(candidate)
-    if product_path.as_posix() not in ("", "."):
+    if product_path.as_posix() in ("", "."):
+        relative_path = candidate_path
+    else:
         try:
             relative_path = candidate_path.relative_to(product_path)
         except ValueError:
-            relative_path = None
-        if relative_path is not None and relative_path.parts:
-            add(root / Path(*relative_path.parts))
-    add(repo_root / Path(*candidate_path.parts))
-    add(root / candidate_path.name)
-    return tuple(paths)
+            return ()
+    if not relative_path.parts:
+        return ()
+    return (root / Path(*relative_path.parts),)
 
 
 def local_defaults(config_path: Path, product: str, candidates: tuple[str, ...],
@@ -257,25 +256,31 @@ def _git_root(path: Path) -> Path | None:
     try:
         result = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], check=False,
                                 capture_output=True, timeout=120, env={**os.environ, "LC_ALL": "C"})
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"git repository lookup failed: {type(error).__name__}") from error
     if result.returncode != 0:
-        return None
+        if result.returncode == 128 and b"not a git repository" in result.stderr.lower():
+            return None
+        raise ValueError(f"git repository lookup exited {result.returncode}")
     root = result.stdout.decode(errors="replace").strip()
-    return Path(root) if root else None
+    if not root:
+        raise ValueError("git repository lookup returned no root")
+    return Path(root)
 
 
-def _git_head(root: Path) -> str | None:
+def _git_head(root: Path) -> str:
     try:
         result = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
                                 check=False, capture_output=True, timeout=120,
                                 env={**os.environ, "LC_ALL": "C"})
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"git HEAD lookup failed: {type(error).__name__}") from error
     if result.returncode != 0:
-        return None
+        raise ValueError(f"git HEAD lookup exited {result.returncode}")
     commit = result.stdout.decode().strip()
-    return commit if COMMIT.fullmatch(commit) else None
+    if not COMMIT.fullmatch(commit):
+        raise ValueError("git HEAD is not a full commit")
+    return commit
 
 
 def _deployment_git_roots(config_path: Path, document: dict[str, object]) -> list[Path]:
@@ -295,33 +300,43 @@ def _deployment_git_roots(config_path: Path, document: dict[str, object]) -> lis
     return roots
 
 
+def _first_shared(repo: Path, commit: str, candidates: tuple[str, ...]) -> str | None:
+    for candidate in candidates:
+        if optional_show(repo, commit, candidate) is not None:
+            return candidate
+    return None
+
+
 def missing_shared_defaults(config_path: Path, document: dict[str, object], layout: Layout) -> list[str]:
     """Shared files present in the source commit but absent from this release product folder."""
     product = product_folder(document)
     if product is None:
         return []
     missing: list[str] = []
+    seen: set[str] = set()
+
+    def require(candidate: str | None) -> None:
+        if candidate is None or candidate in seen:
+            return
+        seen.add(candidate)
+        if not any(path.is_file() for path in _local_candidate_paths(config_path, product, candidate)):
+            missing.append(candidate)
+
     roots = _deployment_git_roots(config_path, document)
-    for candidates in (layout.manifest_defaults_paths(), layout.config_defaults_paths()):
-        matched: str | None = None
-        for root in roots:
-            commit = _git_head(root)
-            if commit is None:
+    live = document.get("live")
+    agents = tuple(str(name) for name in cast(dict[object, object], live)) if isinstance(live, dict) else ()
+    for root in roots:
+        commit = _git_head(root)
+        require(_first_shared(root, commit, layout.manifest_defaults_paths()))
+        require(_first_shared(root, commit, layout.config_defaults_paths()))
+        for agent in agents:
+            if optional_show(root, commit, layout.manifest(agent)) is None:
                 continue
-            for candidate in candidates:
-                try:
-                    _ = show(root, commit, candidate)
-                except subprocess.CalledProcessError as error:
-                    if error.returncode == 128:
-                        continue
-                    raise
-                matched = candidate
-                break
-            if matched is not None:
-                break
-        if matched is not None and not any(path.is_file() for path in
-                                           _local_candidate_paths(config_path.absolute(), product, matched)):
-            missing.append(matched)
+            _, manifest, _ = _manifest_parts(root, commit, agent, layout)
+            agent_config = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
+            candidates = tuple(candidate for candidate in layout.config_defaults_paths(agent_config)
+                               if candidate != relative(agent_config))
+            require(_first_shared(root, commit, candidates))
     return missing
 
 
@@ -348,8 +363,7 @@ def _manifest_parts(repo: Path, commit: str, agent: str,
         raise ValueError(f"{path}: name must be {agent!r}")
     file_defaults, applied = _file_defaults_git(repo, commit, layout.manifest_defaults_paths(),
                                                 manifest_defaults_document)
-    shared = manifest_defaults_with(layout, file_defaults)
-    return raw, with_defaults(shared, doc, agent), applied
+    return raw, manifest_with_defaults(layout, file_defaults, doc, agent), applied
 
 
 def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
@@ -462,15 +476,15 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    raw, doc, shared_manifest = _manifest_parts(repo, commit, agent, layout)
+    _, doc, _ = _manifest_parts(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
     config_path = text(slot, "config", "slot")
-    config_raw, config, shared_config = _config_parts(repo, commit, config_path, layout, agent)
-    # Shared defaults change the effective inputs, so they are hashed in their merged form; without them
-    # the committed bytes stay the inputs, leaving every existing release id unchanged.
+    _, config, _ = _config_parts(repo, commit, config_path, layout, agent)
+    # Inputs are hashed in their merged, canonical form, so formatting in the agent's own files and moving
+    # shared settings into defaults produce the same bytes and release id.
     own = {
-        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode() if shared_manifest else raw,
-        "config.json": json.dumps(config, sort_keys=True).encode() if shared_config else config_raw,
+        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode(),
+        "config.json": json.dumps(config, sort_keys=True).encode(),
     }
     if layout.manifest_defaults:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()
