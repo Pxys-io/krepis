@@ -7,6 +7,8 @@ retries the process. A release calls these in order:
 - ``prepare`` (root, while its environment is built) generates and compiles litellm's Prisma client.
 - ``qualify`` (the router's user, before activation) proves what the start will need.
 - ``migrate`` (the router's user, before activation) brings the key store to this release's schema.
+- ``identity`` (before each start, and then by a timer) writes the proof with which litellm signs in to a
+  provider that takes the host's identity in place of a key.
 - ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
   config into the unit's runtime directory and execs litellm with a clean environment. It leaves out
   the models of a provider whose key it can't get; ``qualify`` refuses a release for that.
@@ -43,7 +45,7 @@ from contextlib import suppress
 from functools import partial
 from ipaddress import ip_address
 from pathlib import Path
-from typing import IO, NoReturn, cast
+from typing import IO, NoReturn, Protocol, cast
 
 import yaml
 
@@ -53,7 +55,18 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, PLAN_MODEL, PLAN_USAGE, PLANS, UPSTREAM_KEY, Router
+from .settings import (
+    FEDERATION,
+    IDENTITY,
+    PLAN_CALLERS,
+    PLAN_MODEL,
+    PLAN_USAGE,
+    PLANS,
+    RUNTIME,
+    UPSTREAM_KEY,
+    Router,
+    Upstream,
+)
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -189,6 +202,12 @@ def upstream_key_name(host: str) -> str:
     return UPSTREAM_KEY + host.upper().replace("-", "__").replace(".", "_")
 
 
+def _sign_in(host: str, upstream: Upstream) -> dict[str, str]:
+    """What litellm signs in to *host* with: its setting, and the variable in its environment that holds the value."""
+    name = upstream_key_name(host)
+    return {"api_key": name} if upstream.key else {setting: f"{name}_{field.upper()}" for field, setting in FEDERATION.items()}
+
+
 def _limit_spend(router: Router, config: dict[str, object]) -> None:
     """Give litellm the budgets of the upstreams that have one. It adds up cost by provider name, which is
     the wire a row speaks and not its host, and its limit for a deployment would count each model alone.
@@ -269,6 +288,13 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
+    for host, upstream in router.upstreams.items():
+        for deployment in deployments if upstream.federation else ():
+            params = deployment["litellm_params"]
+            if params["api_key"] == f"os.environ/{upstream_key_name(host)}":
+                del params["api_key"]  # litellm would take it first
+                params.update({setting: f"os.environ/{name}" for setting, name in _sign_in(host, upstream).items()},
+                              anthropic_identity_token_file=IDENTITY)
     served = cast("list[dict[str, object]]", config["model_list"])
     offered = _name_models(folder / inputs.registry, served, router.plan_callers)
     aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
@@ -287,6 +313,9 @@ def _litellm_environment(router: Router) -> dict[str, str]:
         **router.environment,
         **base_environment(router.path),
         "AWS_DEFAULT_REGION": router.region,
+        # litellm reads a proof only from a folder named here, and keeps the sign-in that it got for one in the other.
+        **(dict.fromkeys(("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", "LITELLM_TOKEN_EXCHANGE_CACHE_DIR"), RUNTIME)
+           if router.proves_identity else {}),
         **({PLAN_CALLERS: json.dumps(router.plan_callers)} if router.plan_callers else {}),
         **({PLAN_USAGE: router.plan_usage.model_dump_json()} if router.plan_usage else {}),
     }
@@ -326,22 +355,48 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
 
 
 def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[dict[str, str], list[str]]:
-    """The providers' keys by variable, and the hosts that have none. One provider's key must not decide
+    """The providers' keys, or ids, by variable, and the hosts that have none. One provider's key must not decide
     whether the others are served, so nothing is raised here."""
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for host, upstream in router.upstreams.items():
+        values: dict[str, str] = {}
         try:
-            value, reason = fetch(upstream.key).strip(), "empty"
+            value, reason = fetch(upstream.key or upstream.federation or "").strip(), "empty"
+            ids = cast("dict[str, str]", json.loads(value)) if upstream.federation else {}
+            given = {FEDERATION[field]: ids[field] for field in FEDERATION} if ids else {"api_key": value}
+            values = {name: given[setting] for setting, name in _sign_in(host, upstream).items()}
         except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
             value, reason = "", failure(error)
         if value:
-            resolved[upstream_key_name(host)] = value
+            resolved.update(values)
             log("resolve_upstream_key", host, "ok")
         else:
             missing.append(host)
             log("resolve_upstream_key", host, "not_served", reason=reason)
     return resolved, missing
+
+
+class _Sts(Protocol):
+    def get_web_identity_token(self, *, Audience: list[str], SigningAlgorithm: str, DurationSeconds: int) -> dict[str, str]: ...
+
+
+def write_identity(router: Router, folder: Path = Path(RUNTIME)) -> None:
+    """Write a new proof of this host's AWS role, made out to the providers in ``upstreams`` with a ``federation``."""
+    import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+    if not folder.is_dir():
+        log("write_identity", IDENTITY, "router_stopped")
+        return
+    sts = cast(_Sts, boto3.client("sts", region_name=router.region))  # pyright: ignore[reportUnknownMemberType]
+    answer = sts.get_web_identity_token(Audience=[upstream.address for upstream in router.upstreams.values() if upstream.federation],
+                                        SigningAlgorithm="RS256", DurationSeconds=900)
+    # litellm can read it at any moment. mkstemp lets nobody but this user in.
+    descriptor, name = tempfile.mkstemp(dir=folder)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        _ = file.write(answer["WebIdentityToken"])
+    _ = Path(name).replace(folder / Path(IDENTITY).name)
+    log("write_identity", IDENTITY, "ok")
 
 
 def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
@@ -428,7 +483,8 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
     if not answer.json()["data"]:
         raise Refused("the router offers no model")
-    if missing := [host for host in router.upstreams if upstream_key_name(host) not in environment]:
+    if missing := [host for host, upstream in router.upstreams.items()
+                   if not environment.keys() >= set(_sign_in(host, upstream).values())]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}
