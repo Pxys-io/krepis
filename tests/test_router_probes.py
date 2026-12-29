@@ -630,6 +630,23 @@ def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tm
     assert {f["key"] for f in rec.checks[0]["findings"]} == found
 
 
+@pytest.mark.parametrize("group", ["low", "alpha"])  # a group may have the name of a model that is in none
+@pytest.mark.parametrize("name", ["alpha", "laptop-only", "in-no-registry"])
+@pytest.mark.parametrize(("verdict", "severity", "says"), [
+    ("servable", None, ""), ("unauthorized", "CRITICAL", "can serve NOTHING"), ("no answer", "WARNING", "could not be measured")])
+def test_a_model_in_no_group_stops_answering_and_nobody_is_told(tmp_path, monkeypatch, group, name, verdict, severity, says):
+    waited = []
+    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
+    registry = {**REGISTRY, "model_groups": {group: ["beta"], "chaos_probe": ["chaos"]}}
+    rec = Recorder()
+    router = fd.RouterIO(list_models=lambda: _offer(*{"alpha", "beta", "chaos", name}),
+                         serve=lambda m: ("servable", 200) if m != name or verdict == "servable" else (verdict, 0 if severity == "WARNING" else 401))
+    fd.run(RouterProbeSettings.load(_settings(tmp_path, registry=registry, group_providers=1)), rec.io(), router, dry_run=False, now=NOW)
+    assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == ([(severity, f"router-funded-depth:{severity}:{name}")] if severity else [])
+    assert all(f"model(s) {name} {says}" in text for text, _ in rec.alerts)
+    assert len(waited) == bool(severity)  # it is asked again before a person is told
+
+
 def _with_beta_off():
     models = [{**row, "status": "unavailable"} if row["id"] == "beta" else row for row in REGISTRY["models"]]
     return {**REGISTRY, "models": models, "model_groups": {"low": ["alpha"], "chaos_probe": ["chaos"]},
