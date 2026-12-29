@@ -1,7 +1,6 @@
 """Run one `agens lead` command for an agent (live `leads`) in its own short-lived container.
 
-The rendered `agent-lead-check@<agent>.service` runs the check on its timer, and `agent-lead-run-<fire>@<agent>.service`
-runs each fire: `fire-<track>` is started by hand
+The rendered `agent-lead-<agent>@<op>.service` runs this: `check` on its timer, `fire-<track>` when started by hand
 or by the executor. The container runs the live container's own image (by its image id) with the live config and
 state directory, plus the lead's credentials on a ramfs mounted at LEAD_MOUNT. The live container never mounts that
 directory, so the Agens process that calls the model, and its sandbox, cannot read the routine token: Agens refuses
@@ -65,7 +64,7 @@ def check_id(agent: str, op: str = "check") -> str:
 
 def check_timer(agent: str) -> str:
     """The unit that runs an agent's `lead check` on its schedule."""
-    return f"agent-lead-check@{agent}.timer"
+    return f"agent-lead-{agent}-check.timer"
 
 
 def label(agent: str, op: str = "check") -> str:

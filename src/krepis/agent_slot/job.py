@@ -1,6 +1,6 @@
 """Run one scheduled agent job (agent.yaml `live.jobs`) in the live container and publish its check.
 
-The release's timer (`timer` below) starts the rendered `agent-job-<job>@<agent>.service`, which
+The release's timer (`timer` below) starts the rendered `agent-job-<agent>@<job>.service`, which
 runs this. The job runs as `<image entrypoint> job --config <config target> --job <job> --run-id
 <job>-<UTC date>` by `podman exec` in the running live container, so it uses the live release's
 pinned prompt, config and credentials. Agens claims the run id before it posts, so a second start
@@ -115,16 +115,11 @@ def label(agent: str, job: str) -> str:
 
 def timer_name(agent: str, job: str) -> str:
     """The timer of one agent.yaml `live.jobs` entry: an instance of the rendered job service template."""
-    return f"agent-job-{job}@{agent}.timer"
-
-
-def service_name(agent: str, job: str) -> str:
-    """The service template instance the job's timer starts."""
-    return f"agent-job-{job}@{agent}.service"
+    return f"agent-job-{agent}@{job}.timer"
 
 
 def timer(agent: str, job: str, entry: LiveJob) -> str:
-    """Starts `agent-job-<job>@<agent>.service` on the job's calendar. Persistent= runs a start missed while the host
+    """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start missed while the host
     was down; the run id keeps that from posting twice. systemd ignores `X-Rows`, which this module reads back."""
     rows = f"X-Rows={entry.rows}\n" if entry.rows else ""
     return f"""[Unit]

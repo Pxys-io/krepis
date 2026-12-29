@@ -448,70 +448,6 @@ def box(tmp_path, settings, deployment, run):
     return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
 
 
-def test_every_rendered_per_agent_unit_is_named_agent_kind_at_agent(tmp_path, settings, deployment):
-    from krepis.agent_slot.deployment import Deployment
-    from krepis.agent_slot import render
-
-    document = config_document(settings, deployment)
-    document["slot"]["state_root"] = "/var/lib/example-slot"
-    document["live"][AGENT]["root"] = "/var/lib/example-agent/assistant"
-    document["live"][AGENT]["state_backup"] = {
-        "bucket": "example-backups", "key_prefix": "example/state", "check_id": "sample_state_backup",
-        "label": "Sample agent state", "stale_after_s": 129600,
-    }
-    document["live"][AGENT]["inputs"] = {
-        "bucket": "example-records", "every_minutes": 15, "check_id": "sample_inputs",
-        "label": "Sample agent records", "files": {"tool-a.json": "a.json"},
-    }
-    document["live"][AGENT]["wiki"] = {
-        "remote": "git@github.com:example/wiki.git", "key_repo": "/srv/wiki-key",
-        "key": "/wiki", "known_hosts": ["github.com ssh-ed25519 AAAA"],
-    }
-    document["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
-    config = Deployment.model_validate(document)
-    output = tmp_path / "units"
-    render.render(config, output)
-    per_agent = set(config.deploy.enable) - {f"{AGENT}-deploy.timer"}
-    assert per_agent and all(re.fullmatch(rf"agent-[a-z-]+@{re.escape(AGENT)}\.timer", name) for name in per_agent)
-    assert {path.name for path in output.glob("agent-*@*.timer")} <= {
-        "agent-slot@.timer", "agent-swap@.timer", "agent-health@.timer", "agent-inputs@.timer",
-        "agent-state-backup@.timer", "agent-wiki@.timer", "agent-lead-check@.timer",
-    }
-    for name in (f"agent-health@{AGENT}.timer", f"agent-inputs@{AGENT}.timer",
-                 f"agent-state-backup@{AGENT}.timer", f"agent-wiki@{AGENT}.timer",
-                 f"agent-lead-check@{AGENT}.timer"):
-        assert name in config.deploy.enable
-
-
-def test_swap_retires_old_per_agent_unit_names_once(tmp_path, settings, deployment):
-    release = "rel:" + "b" * 64
-    timers = tmp_path / "units"
-    timers.mkdir()
-    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
-    swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
-    staged = swap.release_dir(tmp_path, release)
-    (staged / "jobs").mkdir(parents=True)
-    (staged / Path(deployment.quadlet_path).name).write_text("[Container]\n")
-    old = sorted(swap.legacy_units(AGENT)) + [f"agent-job-{AGENT}@retired.timer"]
-    for name in old:
-        (timers / name).write_text("[Unit]\n")
-    wants = timers / "timers.target.wants"
-    wants.mkdir()
-    (wants / f"{AGENT}-health.timer").symlink_to(timers / f"{AGENT}-health.timer")
-    calls = []
-
-    def run(argv, *, timeout):
-        calls.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run).activate(release)
-    assert ["systemctl", "disable", "--now", *sorted(old)] in [
-        [*call[:3], *sorted(call[3:])] if call[:3] == ["systemctl", "disable", "--now"] else call for call in calls]
-    assert all(not (timers / name).exists() for name in old)
-    assert not (wants / f"{AGENT}-health.timer").exists()
-    assert not any(name in calls[-1] for name in old)
-
-
 def test_swap_restarts_stopped_live_unit_when_release_unchanged(tmp_path, settings, deployment):
     systemd = Systemd(local=True)
     assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
@@ -526,12 +462,11 @@ def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_f
     staged = swap.release_dir(tmp_path, release)
     (staged / "jobs").mkdir(parents=True)
     (staged / Path(deployment.quadlet_path).name).write_text("[Container]\n")
-    (staged / "jobs" / "agent-job-daily@assistant.timer").write_text("[Timer]\n")
-    (staged / "jobs" / "agent-job-daily@.service").write_text("[Service]\n")
+    (staged / "jobs" / "agent-job-assistant@daily.timer").write_text("[Timer]\n")
     Path(deployment.quadlet_path).unlink(missing_ok=True)
     assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTORED
     assert Path(deployment.quadlet_path).read_text() == "[Container]\n" and systemd.active
-    assert (tmp_path / "units" / "agent-job-daily@assistant.timer").is_file() and ["systemctl", "enable"] in systemd.calls
+    assert (tmp_path / "units" / "agent-job-assistant@daily.timer").is_file() and ["systemctl", "enable"] in systemd.calls
     (staged / Path(deployment.quadlet_path).name).unlink()
     Path(deployment.quadlet_path).unlink()
     systemd.active = False
@@ -1373,7 +1308,7 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     release = image.Release(id=git(repo, "rev-parse", f"{sha}:{settings.config_folder}"), pin=PIN, role=ROLE)
     timers = tmp_path / "systemd"
     timers.mkdir()
-    (timers / "agent-job-retired@assistant.timer").write_text("[Timer]\n")
+    (timers / "agent-job-assistant@retired.timer").write_text("[Timer]\n")
     deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
     Path(deployment.generator).touch()
     Path(deployment.bundle_unit).write_text("[Service]\nExecStart=/usr/bin/python3\n")
@@ -1404,11 +1339,11 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     assert config["jobs"] == {"report": {"channel": "C1", "prompt_path": f"{slot.ROLE_DIR}/jobs/report.md",
                                          "prompt_sha256": hashlib.sha256(b"Write the report.").hexdigest()}}
     runtime.activate(key)
-    timer = timers / "agent-job-report@assistant.timer"
+    timer = timers / "agent-job-assistant@report.timer"
     assert "OnCalendar=Mon..Fri 13:00 UTC\n" in timer.read_text()
-    assert not (timers / "agent-job-retired@assistant.timer").exists()
-    assert ["systemctl", "disable", "--now", "agent-job-retired@assistant.timer"] in calls
-    assert calls[-1] == ["systemctl", "enable", "--now", "agent-job-report@assistant.timer"]
+    assert not (timers / "agent-job-assistant@retired.timer").exists()
+    assert ["systemctl", "disable", "--now", "agent-job-assistant@retired.timer"] in calls
+    assert calls[-1] == ["systemctl", "enable", "--now", "agent-job-assistant@report.timer"]
     runtime.activate(None)
     assert not timer.exists() and calls[-1][-1] == deployment.unit
     # The bench runs bash in its own run directory: its root filesystem is read-only.
@@ -1765,7 +1700,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
     assert line["runs_started"] == ["0123456789abcdef"]
-    assert ["systemctl", "start", "--no-block", f"agent-lead-run-0123456789abcdef@{AGENT}.service"] in calls
+    assert ["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-0123456789abcdef.service"] in calls
     ran = [argv for argv in calls if argv[:2] == ["podman", "run"]]
     assert ran[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
 
@@ -1876,13 +1811,13 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
                               path="PATH=/usr/bin", failure_page="/usr/bin/python3 -I -m krepis.agent_slot.failure_page",
                               registry="/etc/pages", limits=Memory(high="96M", max="128M"))
     names = dict(units)
-    assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent %i" \
-        in names["agent-lead-check@.service"]
+    assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent {AGENT}" \
+        in names[f"agent-lead-{AGENT}@.service"]
     # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
-    assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent %i " \
-        "--op check --cleanup\n" in names["agent-lead-check@.service"]
+    assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent {AGENT} " \
+        "--op %i --cleanup\n" in names[f"agent-lead-{AGENT}@.service"]
     assert len({lead.credential_dir(a, op) for a in ("a", "b") for op in ("check", "fire-42")}) == 4
-    assert "Unit=agent-lead-check@%i.service" in names["agent-lead-check@.timer"]
+    assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
 
     # systemd refuses `*:0/60`. A live container binds its folders recursively, so no live path, of any field and
     # at any depth, may sit inside the fixed lead root or around it: it would carry a mounted lead ramfs inside.
@@ -2130,18 +2065,18 @@ def test_lead_runs_unknown_to_systemd_never_count_as_idle(
         tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
     def runtime(listed: str, code: int, jobs: str = "") -> live.BoxRuntime:
         def run(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str]:
-            assert argv[1] in ("list-units", "list-jobs") and argv[-1] == f"agent-lead-run-*@{AGENT}.service"
+            assert argv[1] in ("list-units", "list-jobs") and argv[-1] == f"agent-lead-{AGENT}@run-*.service"
             if argv[1] == "list-units":
                 assert "--state=activating,active,deactivating" in argv
             return subprocess.CompletedProcess(argv, code, listed if argv[1] == "list-units" else jobs, "")
         return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
 
-    line = f"agent-lead-run-f1@{AGENT}.service loaded active running lead run\n"
-    other = f"agent-lead-run-f2@{AGENT}.service loaded activating start lead run\n"
+    line = f"agent-lead-{AGENT}@run-f1.service loaded active running lead run\n"
+    other = f"agent-lead-{AGENT}@run-f2.service loaded activating start lead run\n"
     assert runtime(line + other, 0).leads_running() == 2
     assert runtime("", 0).leads_running() == 0
     # A run started with --no-block is a queued start job before it is activating: it counts, once.
-    queued = f"7 agent-lead-run-f3@{AGENT}.service start waiting\n8 agent-lead-run-f1@{AGENT}.service start running\n"
+    queued = f"7 agent-lead-{AGENT}@run-f3.service start waiting\n8 agent-lead-{AGENT}@run-f1.service start running\n"
     assert runtime(line, 0, queued).leads_running() == 2
     with pytest.raises(swap.Refused):
         runtime("", 1).leads_running()
