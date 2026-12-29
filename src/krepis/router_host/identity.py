@@ -2,15 +2,13 @@
 
 litellm trades the proof for a sign-in and renews that by itself, but it can't ask AWS for the proof: it reads one from a
 file. The router's unit runs this before each start, and a timer runs it every few minutes, because each proof is taken once.
+Whether Anthropic takes them is what ``report`` finds out.
 """
 from __future__ import annotations
 
 import argparse
-import base64
-import json
 import os
 import tempfile
-import time
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -26,19 +24,6 @@ class _Sts(Protocol):
     def get_web_identity_token(self, *, Audience: list[str], SigningAlgorithm: str, DurationSeconds: int) -> dict[str, str]: ...
 
 
-def seconds_left(proof: str) -> float:
-    """How long *proof*, a signed JWT, is still valid. Raises if it is none."""
-    claims = proof.split(".")[1]
-    return float(json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["exp"]) - time.time()
-
-
-def is_valid(file: Path) -> bool:
-    try:
-        return seconds_left(file.read_text(encoding="utf-8")) > 0
-    except (OSError, LookupError, TypeError, ValueError):  # no file, or no proof in it
-        return False
-
-
 def write(router: Router, folder: Path = Path(RUNTIME)) -> None:
     import boto3  # pyright: ignore[reportMissingTypeStubs]
 
@@ -48,13 +33,12 @@ def write(router: Router, folder: Path = Path(RUNTIME)) -> None:
     sts = cast(_Sts, boto3.client("sts", region_name=router.region))  # pyright: ignore[reportUnknownMemberType]
     proof = sts.get_web_identity_token(Audience=[router.upstreams[cast(str, router.federated)].address],
                                        SigningAlgorithm="RS256", DurationSeconds=PROOF_S)["WebIdentityToken"]
-    left = round(seconds_left(proof))  # so that what is no proof never replaces one
     # litellm can read it at any moment. mkstemp lets nobody but this user in.
     descriptor, name = tempfile.mkstemp(dir=folder)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
         _ = file.write(proof)
     _ = Path(name).replace(folder / Path(IDENTITY).name)
-    log("write_identity", IDENTITY, "ok", seconds_left=left)
+    log("write_identity", IDENTITY, "ok")
 
 
 def main(argv: list[str] | None = None) -> int:

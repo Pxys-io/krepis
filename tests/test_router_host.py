@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import socket
@@ -342,12 +341,6 @@ FEDERATION = {"anthropic_federation_rule_id": "example-rule", "anthropic_organiz
 FEDERATED: dict[str, object] = {"address": "https://example.com/v1", "federation": FEDERATION}
 
 
-def _proof(seconds: float, name: str = "example") -> str:
-    """What AWS signs, with an invented signature."""
-    claims = json.dumps({"sub": name, "exp": int(time.time() + seconds)}).encode()
-    return f"e30.{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.signature"
-
-
 def _federated(root: Path) -> Path:
     config = release(root, _upstreams({PROVIDER: FEDERATED}))
     _registry(lambda doc, _: doc["models"][0].update(endpoints={"anthropic": "http://127.0.0.1:9"}))(config.parent)
@@ -424,22 +417,21 @@ def test_a_new_proof_replaces_the_old_one_and_only_the_router_can_read_it(
     monkeypatch.setattr(boto3, "client", lambda *_args, **_settings: client)
     router, _ = loaded(_federated(tmp_path))
     folder = tmp_path / "runtime"
-    first, second = _proof(900, "first"), _proof(900, "second")
     with Stubber(client) as sts:
         identity.write(router, folder)  # the router is stopped, and the timer runs on
         folder.mkdir()
-        for answer, kept in ((first, first), (second, second), ("no-proof", second)):
-            sts.add_response("get_web_identity_token", {"WebIdentityToken": answer}, {
+        for proof in ("first-proof", "second-proof"):
+            sts.add_response("get_web_identity_token", {"WebIdentityToken": proof}, {
                 "Audience": ["https://example.com/v1"], "SigningAlgorithm": "RS256", "DurationSeconds": 900})
-            if answer == kept:
-                identity.write(router, folder)
-            else:
-                with pytest.raises(LookupError):
-                    identity.write(router, folder)
+            identity.write(router, folder)
             [file] = folder.iterdir()
-            assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", kept, 0o600)
+            assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", proof, 0o600)
+        sts.add_client_error("get_web_identity_token")
+        with pytest.raises(client.exceptions.ClientError):
+            identity.write(router, folder)
+        assert file.read_text() == "second-proof"
     err = capsys.readouterr().err
-    assert first not in err and second not in err
+    assert "-proof" not in err
 
 
 def _key(answer: object) -> Callable[[str], str]:
@@ -1048,7 +1040,7 @@ def test_the_report_asks_the_router_at_the_local_address_of_the_same_kind(
 
 #: Stands in for litellm: waits, listens, and answers the one request that the report makes.
 PROXY = """
-import http.server, os, sys, time
+import http.server, json, os, sys, time
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         right = self.headers["Authorization"] == "Bearer " + os.environ["KEY"] and self.path == "/v1/models"
@@ -1058,6 +1050,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(int(os.environ["STATUS"]) if right else 401)
         self.end_headers()
         self.wfile.write(answer.encode())
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        right = (self.headers["Authorization"], self.path, body["model"]) == (
+            "Bearer " + os.environ["KEY"], "/v1/messages/count_tokens", "federated")
+        self.send_response(int(os.environ["COUNT"]) if right else 401)
+        self.end_headers()
 time.sleep(float(sys.argv[1]))
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
 """
@@ -1076,9 +1074,9 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
     started: list[subprocess.Popen[bytes]] = []
 
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
-              status: int = 200, answer: str = MODELS, listens: bool = True,
+              status: int = 200, answer: str = MODELS, count: int = 200, listens: bool = True,
               upstream_key: str | None = None, upstream: dict[str, object] | None = None) -> tuple[int, Path]:
-        env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
+        env = {"KEY": key, "STATUS": str(status), "ANSWER": answer, "COUNT": str(count),
                **({host.upstream_key_name(PROVIDER): PROVIDER_KEY} if upstream_key == "held" else {}),
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
         proxy = subprocess.Popen([sys.executable, "-c", PROXY, str(delay), str(port)], env=env, stderr=subprocess.DEVNULL)
@@ -1132,19 +1130,20 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     assert "LEAKED" not in err and MASTER_KEY not in err
 
 
-@pytest.mark.parametrize("proof, code", [(None, 1), ("", 1), ("example", 1), (_proof(-10), 1), (_proof(3600), 0)],
-                         ids=["no-file", "empty", "no-proof", "expired", "valid"])
-def test_a_router_without_a_valid_proof_of_identity_is_not_healthy(
+@pytest.mark.parametrize("answer, code", [(200, 0), (401, 1), (403, 1), (529, 0)],
+                         ids=["signed-in", "refused", "forbidden", "provider-overloaded"])
+def test_a_router_whose_sign_in_the_provider_refuses_is_not_healthy(
     running: Callable[..., tuple[int, Path]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], proof: str | None, code: int,
+    capsys: pytest.CaptureFixture[str], answer: int, code: int,
 ) -> None:
     """Its calls to that provider all fail, while the model list still answers."""
-    _, config = running(upstream=FEDERATED)
-    monkeypatch.setattr(host, "IDENTITY", str(tmp_path / "identity"))
-    if proof is not None:
-        (tmp_path / "identity").write_text(proof)
+    _, config = running(upstream=FEDERATED, count=answer)
+    monkeypatch.setattr(host, "RUNTIME", str(tmp_path))
+    (tmp_path / "litellm_config.yaml").write_text(json.dumps({"model_list": [
+        {"model_name": "other", "litellm_params": {"api_key": "x"}},
+        {"model_name": "federated", "litellm_params": {"anthropic_identity_token_file": "x"}}]}))
     assert main(["report", "--config", str(config)]) == code
-    assert ("no valid proof of identity" in capsys.readouterr().err) == bool(code)
+    assert ("refused the router's sign-in" in capsys.readouterr().err) == bool(code)
 
 
 def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:

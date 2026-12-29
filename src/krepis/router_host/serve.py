@@ -72,6 +72,7 @@ READY_POLL_S = 1.0
 #: In litellm's environment: the release folder it was started from, which `report` reads back from the
 #: process. The environment does not say: releases with one lock share it.
 FOLDER = "KREPIS_ROUTER_FOLDER"
+CONFIG = "litellm_config.yaml"
 #: litellm imports it by name; it can't be imported here, because only litellm's environment has litellm.
 SCAN = "krepis.router_host.request_scan"
 REPORT_TIMEOUT_S = 30
@@ -385,7 +386,7 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
     secrets = resolve_secrets(router, fetch)
     keys, missing = resolve_upstream_keys(router, fetch)
     runtime = Path(os.environ["RUNTIME_DIRECTORY"])
-    config = runtime / "litellm_config.yaml"
+    config = runtime / CONFIG
     _ = config.write_text(proxy_config(router, folder, without=missing), encoding="utf-8")
     log("generate_config", str(config), "ok")
     env = {
@@ -418,16 +419,22 @@ def ready(router: Router, *, sleep: Callable[[float], None] = time.sleep) -> Non
     log("ready", PROXY_UNIT, "ok", pid=pid)
 
 
+def _federated_model() -> str:
+    """A model, in the config that the router was started with, that is reached with the host's identity."""
+    config = cast("dict[str, list[dict[str, object]]]", yaml_document((Path(RUNTIME) / CONFIG).read_text(encoding="utf-8")))
+    return next(str(row["model_name"]) for row in config["model_list"]
+                if "anthropic_identity_token_file" in cast("dict[str, object]", row["litellm_params"]))
+
+
 def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = None) -> dict[str, object]:
     """What ``nousergon_lib.host_deploy`` asks of ``health.report``: the process that serves the port and
     the config file *name* in the release folder that process was started from. The deployer compares the
     process with systemd's. Refused unless it lists its models for the stored master key. litellm answers
     this from its key store, if it has one, so a store that was never migrated, or cannot be reached,
-    fails too. So does a router that started without the key of an upstream, or whose proof of identity ran out."""
+    fails too. So does a router that started without the key of an upstream, or whose sign-in in
+    place of a key is refused: it counts a token through it, which costs nothing. Another error there is the provider's own."""
     import psutil
     import requests
-
-    from .identity import is_valid
 
     port, address = router.listen.port, router.listen.host
     pids = {c.pid for c in psutil.net_connections(kind="tcp")
@@ -447,13 +454,17 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         session.trust_env = False  # no proxy for a local address, and no netrc in place of the key
         answer = session.get(f"http://{host}:{port}/v1/models", allow_redirects=False,
                              headers={"Authorization": f"Bearer {key}"}, timeout=REPORT_TIMEOUT_S)
+        signed_in = session.post(f"http://{host}:{port}/v1/messages/count_tokens", allow_redirects=False,
+                                 headers={"Authorization": f"Bearer {key}"}, timeout=REPORT_TIMEOUT_S,
+                                 json={"model": _federated_model(), "messages": [{"role": "user", "content": "x"}]},
+                                 ) if router.federated else None
     if answer.status_code != requests.codes.ok:
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
     if not answer.json()["data"]:
         raise Refused("the router offers no model")
     if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
-    if router.federated and not is_valid(Path(IDENTITY)):
-        raise Refused(f"the router has no valid proof of identity for {router.federated}: see the unit {IDENTITY_UNIT}")
-    log("report", PROXY_UNIT, "ok", pid=pid)
+    if signed_in is not None and signed_in.status_code in (requests.codes.unauthorized, requests.codes.forbidden):
+        raise Refused(f"{router.federated} refused the router's sign-in: HTTP {signed_in.status_code}; see also the unit {IDENTITY_UNIT}")
+    log("report", PROXY_UNIT, "ok", pid=pid, **({"sign_in": signed_in.status_code} if signed_in is not None else {}))
     return {"pid": pid, "release": str(Path(folder) / name)}
