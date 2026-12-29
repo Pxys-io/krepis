@@ -382,6 +382,14 @@ def test_a_federation_for_models_that_do_not_speak_anthropics_api_is_refused(
     assert "does not speak Anthropic's API" in capfd.readouterr().err
 
 
+def test_a_federation_that_no_model_uses_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    """The router would sign in and call itself healthy, while the models that need it are not served."""
+    config = _federated(tmp_path)
+    _registry(lambda doc, _: doc["models"][0].update(status="unavailable"))(config.parent)
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert "no model is served from" in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("sign_in", [{}, {"key": "/x", "federation": FEDERATION}], ids=["none", "both"])
 def test_an_upstream_with_no_sign_in_or_two_is_refused(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], sign_in: dict[str, object],
@@ -471,6 +479,8 @@ def test_the_router_signs_itself_in_and_says_whether_it_can(
         assert aws_gives("revoked") == b"failed"
         now[0] += 60
         assert aws_gives("good-4") == b"ok" and a_call_uses() == "for-good-4"
+        now[0] += 60
+        assert aws_gives(" ") == b"failed" and (tmp_path / "proof").read_text() == "good-4", "found out only half an hour later"
         sts.add_client_error("get_web_identity_token")
         router.sign_in()
         assert router.header()[1] == b"failed"
@@ -1127,9 +1137,10 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
               status: int = 200, answer: str = MODELS, listens: bool = True,
               upstream_key: str | None = None, upstream: dict[str, object] | None = None,
-              signed_in: str = "failed") -> tuple[int, Path]:
+              signed_in: str = "failed", sign_in: str | None = None) -> tuple[int, Path]:
         env = {"KEY": key, "STATUS": str(status), "ANSWER": answer, "IDENTITY": signed_in,
                **({host.upstream_key_name(PROVIDER): PROVIDER_KEY} if upstream_key == "held" else {}),
+               **({SIGN_IN: sign_in} if sign_in else {}),
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
         proxy = subprocess.Popen([sys.executable, "-c", PROXY, str(delay), str(port)], env=env, stderr=subprocess.DEVNULL)
         started.append(proxy)
@@ -1182,13 +1193,19 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     assert "LEAKED" not in err and MASTER_KEY not in err
 
 
-@pytest.mark.parametrize("signed_in, code", [("ok", 0), ("failed", 1)])
-def test_a_router_that_can_not_sign_in_any_more_is_not_healthy(
-    running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str], signed_in: str, code: int,
+@pytest.mark.parametrize("signed_in, organization, problem", [
+    ("ok", "example-org", ""), ("failed", "example-org", "no lasting sign-in at https://example.com/v1"),
+    ("ok", "another-org", "another federation"),
+], ids=["signed-in", "not-signed-in", "for-another"])
+def test_a_router_that_is_not_signed_in_for_its_models_is_not_healthy(
+    running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str], signed_in: str, organization: str, problem: str,
 ) -> None:
-    _, config = running(upstream=FEDERATED, signed_in=signed_in)
-    assert main(["report", "--config", str(config)]) == code
-    assert ("no lasting sign-in at https://example.com/v1" in capsys.readouterr().err) == bool(code)
+    wanted = Deployment.model_validate(_federation()).router.sign_in
+    assert wanted
+    runs_with = wanted.model_dump_json().replace("example-org", organization)
+    _, config = running(upstream=FEDERATED, signed_in=signed_in, sign_in=runs_with)
+    assert main(["report", "--config", str(config)]) == (1 if problem else 0)
+    assert problem in capsys.readouterr().err
 
 
 def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:

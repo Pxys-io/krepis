@@ -74,9 +74,12 @@ class Identity:
     def _sign_in(self) -> None:
         from litellm.llms.anthropic.wif import get_anthropic_wif_token
 
-        proof = _sts().get_web_identity_token(Audience=[self._wanted.address], SigningAlgorithm="RS256", DurationSeconds=900)
+        proof = _sts().get_web_identity_token(Audience=[self._wanted.address], SigningAlgorithm="RS256",
+                                              DurationSeconds=900)["WebIdentityToken"].strip()
+        if not proof:  # litellm would notice only when it needs the next sign-in
+            raise ValueError("AWS gave an empty proof")
         new = Path(f"{PROOF}.new")
         with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
-            _ = file.write(proof["WebIdentityToken"])
+            _ = file.write(proof)
         _ = new.replace(PROOF)  # litellm can read it at any moment
         _ = get_anthropic_wif_token(self._wanted.params, self._wanted.address, "")

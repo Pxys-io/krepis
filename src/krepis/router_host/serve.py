@@ -282,12 +282,15 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     for host, upstream in router.upstreams.items():
         if not upstream.federation:
             continue
-        for params in (deployment["litellm_params"] for deployment in deployments):
-            if params["api_key"] == f"os.environ/{upstream_key_name(host)}":
-                if not str(params["model"]).startswith("anthropic/"):
-                    raise Refused("a model of the upstream with a federation does not speak Anthropic's API, so it can't use that")
-                del params["api_key"]  # litellm would take it first
-                params.update(upstream.federation.litellm_params())
+        signed_in = [params for deployment in deployments
+                     if (params := deployment["litellm_params"])["api_key"] == f"os.environ/{upstream_key_name(host)}"]
+        if not signed_in:
+            raise Refused(f"no model is served from {host}, so its federation has no use")
+        for params in signed_in:
+            if not str(params["model"]).startswith("anthropic/"):
+                raise Refused("a model of the upstream with a federation does not speak Anthropic's API, so it can't use that")
+            del params["api_key"]  # litellm would take it first
+            params.update(upstream.federation.litellm_params())
     served = cast("list[dict[str, object]]", config["model_list"])
     offered = _name_models(folder / inputs.registry, served, router.plan_callers)
     aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
@@ -454,6 +457,8 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused("the router offers no model")
     if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
+    if environment.get(SIGN_IN) != (router.sign_in and router.sign_in.model_dump_json()):
+        raise Refused("the router was started with another federation: restart it")
     if router.sign_in and answer.headers.get(IDENTITY_HEADER) != "ok":
         raise Refused(f"the router has no lasting sign-in at {router.sign_in.address}: its journal names the step at sign_in")
     log("report", PROXY_UNIT, "ok", pid=pid)
