@@ -9,10 +9,11 @@ import subprocess
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from itertools import islice
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
-if TYPE_CHECKING:
-    from .sync import Cursor
+from krepis.safe_errors import failure
+
+from .sync import Cursor, Unmeasured
 
 DAYS = 3
 BATCH = 1000
@@ -41,16 +42,21 @@ def row(cursor: object, line: dict[str, object]) -> dict[str, object] | None:
         read += cached + written  # As Anthropic counts them, input tokens are only those outside the cache. The other lines hold all.
     if not {"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"} <= line.keys():  # Half a count is none, which is 0 here.
         read = cached = out = 0
-    asked = line.get("agw.ai.original_model")
+    asked, status = line.get("agw.ai.original_model"), line.get("http.status")
+    # Such as "reviewer example#12": the part of the program, then its task. The costs page sums over the first alone.
+    part, _, task = cast(str, line.get("call_site", "unknown")).partition(" ")
+    failed = not isinstance(status, int) or status >= 400  # A caller that leaves before the answer gets no status.
     return {
         "request_id": cursor, "started_at": (ended - timedelta(
             milliseconds=float(cast(str, line["duration"]).removesuffix("ms")))).isoformat(), "ended_at": ended.isoformat(),
-        "status": "success" if cast(int, line["http.status"]) < 400 else "failure", "call_type": operation or "refused",
+        "status": "failure" if failed else "success", "call_type": operation or "refused",
         # LiteLLM's name for the plan of Codex, which the readers of this table know.
         "provider": "chatgpt" if provider == "chatgpt-plan" else provider,
-        "model": line.get("gen_ai.response.model") or line.get("gen_ai.request.model") or asked or "unknown-model", "group_asked": asked, "app": app, "fallbacks": 0,
+        "model": line.get("gen_ai.response.model") or line.get("gen_ai.request.model") or asked or "unknown-model",
+        "group_asked": asked, "app": app, "fallbacks": 0,
         "spend_usd": float(cast(str, line.get("agw.ai.usage.cost.total", "0"))), "input_tokens": read, "output_tokens": out,
-        "total_tokens": read + out, "cached_tokens": cached,
+        "total_tokens": read + out, "cached_tokens": cached, "callsite": None if part == "unknown" else part, "run_id": task or None,
+        "failure": " ".join(str(why) for why in (status, line.get("reason")) if why) if failed else None,
     }
 
 
@@ -60,20 +66,40 @@ def entries(unit: str) -> Iterator[dict[str, object]]:
         assert journal.stdout
         yield from map(json.loads, journal.stdout)
     if journal.returncode:
-        raise RuntimeError(f"journalctl ended with {journal.returncode}")
+        raise Unmeasured(f"journalctl ended with {journal.returncode}")
+
+
+def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str]:
+    """Why some of them can't be stored: a caller can write what no column takes, such as a model's name with a NUL in it."""
+    try:
+        cursor.execute(f"INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, %s) ON CONFLICT DO NOTHING",
+                       (json.dumps(rows),))
+        return []
+    except Exception as exc:  # noqa: BLE001 - every error but one about the data goes on
+        if not str(getattr(exc, "pgcode", None)).startswith("22"):
+            raise
+        half = len(rows) // 2
+        return store(cursor, table, rows[:half]) + store(cursor, table, rows[half:]) if half else [failure(exc)]
 
 
 def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
-    """How many calls the journal holds. All of them are in our table afterwards."""
-    calls, newest = 0, now - timedelta(days=DAYS)
+    """How many calls the journal holds. All of them are in our table afterwards, or it raises once the rest are."""
+    calls, newest, unkept = 0, now - timedelta(days=DAYS), list[str]()
     journal = entries(unit)
     while batch := [*islice(journal, BATCH)]:
-        requests = [(entry["__CURSOR"], line) for entry in batch if (line := request(entry))]
-        newest = max([newest, *(datetime.fromisoformat(cast(str, line["time"])) for _, line in requests)])
-        rows = [call for at, line in requests if (call := row(at, line))]
+        rows = list[dict[str, object]]()
+        for entry in batch:
+            try:
+                if not (line := request(entry)):
+                    continue
+                newest = max(newest, datetime.fromisoformat(cast(str, line["time"])))
+                rows += [call] if (call := row(entry["__CURSOR"], line)) else []
+            except Exception as exc:  # noqa: BLE001 - the others are kept, and the check tells of this one
+                unkept.append(failure(exc))
         calls += len(rows)
-        cursor.execute(f"INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, %s) ON CONFLICT DO NOTHING",
-                       (json.dumps(rows),))
+        unkept += store(cursor, table, rows)
+    if unkept:
+        raise Unmeasured(f"{len(unkept)} call(s) in the lines of {unit} could not be kept, the first with {unkept[0]}")
     if now - newest > SILENCE:
-        raise RuntimeError(f"the journal shows no request to {unit} since {newest:%Y-%m-%d %H:%M} UTC")
+        raise Unmeasured(f"the journal shows no request to {unit} since {newest:%Y-%m-%d %H:%M} UTC")
     return calls
