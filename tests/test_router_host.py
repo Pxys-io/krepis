@@ -472,10 +472,12 @@ def test_the_router_signs_itself_in_and_says_whether_it_can(
         aws_gives("good-1")
         assert after(0) == b"ok" and a_call_uses() == "for-good-1"
         assert after(60) == b"ok" and traded == ["good-1"]
-        now[0] += 180
-        assert router.header()[1] == b"failed", "the thread is gone"
+        now[0] += 1739
+        assert router.header()[1] == b"ok"
+        now[0] += 1
+        assert router.header()[1] == b"failed", "the thread hangs in a renewal, or is gone"
         aws_gives("good-2")
-        assert after(1800) == b"ok" and a_call_uses() == "for-good-2"
+        assert after(0) == b"ok" and a_call_uses() == "for-good-2"
         aws_gives("revoked", "revoked")
         assert after(1800) == b"failed"
         aws_gives("")
