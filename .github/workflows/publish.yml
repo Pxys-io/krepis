@@ -165,19 +165,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ matrix.version }}
-        # It is there if the lock's last line names the wheel that is there, with its hash. An upload that broke off leaves
-        # its name there, in another state.
+        # It is there if gateway-host.lock is what attach-router writes for the wheel that is there. An upload that broke off
+        # leaves its name there, in another state.
         run: |
           set -euo pipefail
           has() { gh api "repos/$GH_REPO/releases/tags/v$VERSION" --jq ".assets[] | select(.state == \"uploaded\") | $1"; }
           wheel="$(has 'select(.name | startswith("krepis_router-")) | "krepis-router @ \(.browser_download_url) --hash=\(.digest)"')"
           lock="$(has 'select(.name == "gateway-host.lock").name')"
-          if [ -n "$lock" ]; then
-            lock="$(gh release download "v$VERSION" --pattern gateway-host.lock --output - | tail -n 1)"
-          fi
-          if [ -z "$wheel" ] || [ "$lock" != "$wheel" ]; then
+          cd "$RUNNER_TEMP"
+          gh release download "v$VERSION" --pattern jobs-host.lock ${lock:+--pattern gateway-host.lock}
+          if [ -z "$wheel" ] || [ -z "$lock" ] || ! { cat jobs-host.lock; echo "$wheel"; } | cmp -s - gateway-host.lock; then
             echo "missing=yes" >> "$GITHUB_OUTPUT"
-            gh release download "v$VERSION" --pattern jobs-host.lock --dir "$RUNNER_TEMP"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: steps.router.outputs.missing
@@ -195,9 +193,7 @@ jobs:
         if: steps.package.outputs.folder
         with:
           name: router-${{ matrix.version }}
-          path: |
-            ${{ steps.package.outputs.folder }}/*.whl
-            ${{ steps.package.outputs.folder }}/gateway-host.lock
+          path: ${{ steps.package.outputs.folder }}/*.whl
           if-no-files-found: error
           retention-days: 1
 
@@ -219,7 +215,8 @@ jobs:
           pattern: router-${{ matrix.version }}  # none if the release has the program or can't have it
           path: router
           merge-multiple: true
-      # Only these two: the job before this one ran what others wrote.
+      # The job before this one ran what others wrote, so only the wheel comes from it. gateway-host.lock is the release's own
+      # jobs-host.lock and a line for that wheel.
       - if: hashFiles('router/**') != ''
         working-directory: router
         env:
@@ -231,7 +228,8 @@ jobs:
           wheel="$(ls krepis_router-"$VERSION"-*.whl)"
           url="https://github.com/$GH_REPO/releases/download/v$VERSION/$wheel"
           hash="$(sha256sum "$wheel" | cut -d ' ' -f 1)"
-          [ "$(tail -n 1 gateway-host.lock)" = "krepis-router @ $url --hash=sha256:$hash" ]
+          gh release download "v$VERSION" --pattern jobs-host.lock --output gateway-host.lock
+          echo "krepis-router @ $url --hash=sha256:$hash" >> gateway-host.lock
           gh release upload "v$VERSION" "$wheel" gateway-host.lock --clobber
 
   notify-main-failure:

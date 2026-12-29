@@ -1,17 +1,13 @@
 #!/bin/sh
-# package.sh VERSION FOLDER [LOCK]: gateway-host.lock, which adds the program's wheel in FOLDER to LOCK, the release's
-# jobs-host.lock. Then it installs that the way a server does. A pull request has no such lock yet and installs the wheel alone.
+# package.sh FOLDER [LOCK]: installs the program's wheel in FOLDER after LOCK, the release's jobs-host.lock, the way a server
+# does, and starts it. A pull request has no such lock yet and installs the wheel alone.
 set -eu
-version=$1
-out=$(cd "$2" && pwd)
-lock=${3:-/dev/null}
-wheel=$(basename "$out"/krepis_router-*.whl)
-locked() {
-    cat "$lock"
-    echo "krepis-router @ $1/$wheel --hash=sha256:$(sha256sum "$out/$wheel" | cut -d ' ' -f 1)"
-}
-locked "https://github.com/nousergon/krepis/releases/download/v$version" > "$out/gateway-host.lock"
-locked "file://$out" > "$out/here.lock"
+out=$(cd "$1" && pwd)
+wheel=$(ls "$out"/krepis_router-*.whl)
+{
+    cat "${2:-/dev/null}"
+    echo "krepis-router @ file://$wheel --hash=sha256:$(sha256sum "$wheel" | cut -d ' ' -f 1)"
+} > "$out/here.lock"
 python -m venv "$out/venv"
 for wait in 45 45 45 45 45 45 stop; do
     if "$out/venv/bin/pip" install --quiet --no-deps --require-hashes -r "$out/here.lock"; then break; fi

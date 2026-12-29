@@ -1,15 +1,15 @@
 name: Router package
-description: Packs the program in router/ as a wheel for Linux servers with glibc 2.34 or newer, and locks it for a host
+description: Packs the program in router/ as a wheel for Linux servers with glibc 2.34 or newer, and installs and starts it
 inputs:
   version:
     description: The version it gets, without the v
     required: true
   lock:
-    description: The jobs-host.lock of that release, which has the installer. Without it, as in a pull request, only the program is locked.
+    description: The jobs-host.lock of that release, which has the installer. Without it, as in a pull request, the wheel is installed alone.
     default: ""
 outputs:
   folder:
-    description: Holds the wheel and gateway-host.lock
+    description: Holds the wheel
     value: router/dist
 runs:
   using: composite
@@ -36,6 +36,5 @@ runs:
         args: --release --locked --out dist
     - shell: bash
       env:
-        VERSION: ${{ inputs.version }}
         LOCK: ${{ inputs.lock }}
-      run: router/package.sh "$VERSION" router/dist $LOCK
+      run: router/package.sh router/dist $LOCK
