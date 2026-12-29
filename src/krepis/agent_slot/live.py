@@ -288,8 +288,30 @@ class BoxRuntime:
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         self._back_up(image_dir, first)
 
+    def _job_service(self, name: str) -> str:
+        """The service template a job's timer starts: an instance `agent-job-<job>@<agent>.service`."""
+        current = Path(self.settings.deploy_root) / "current"
+        configs = sorted((current / "config").glob("*.yaml"))
+        config_file = configs[0] if len(configs) == 1 else current / "config" / "agent.yaml"
+        python = f"{current}/venv/bin/python -I"
+        failure = f"{python} -m krepis.agent_slot.failure_page"
+        return f"""[Unit]
+Description=Agent %i: scheduled job {name} in the live container
+After={self.deployment.unit}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.job --config {config_file} --agent %i --job {name}
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStopPost=-{failure} job --config {config_file} --agent %i --job {name}
+TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
+StandardOutput=journal
+StandardError=journal
+"""
+
     def _stage_timers(self, image_dir: Path, jobs: dict[str, context.LiveJob]) -> None:
-        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
+        """Recreate the `jobs` folder and write one timer and service template for each job, checking each calendar
+        before it writes."""
         timers = image_dir / "jobs"
         if timers.exists():
             shutil.rmtree(timers)
@@ -299,6 +321,8 @@ class BoxRuntime:
             if refusal := job.calendar_refusal(self.run, entry.calendar, daily=entry.rows is None):
                 raise swap.Refused(refusal)
             atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, entry))
+            template = f"agent-job-{name}@.service"
+            atomic_text(timers / template, self._job_service(name))
 
     def _limits(self, first: bool) -> tuple[int, int]:
         """The declared limits, or those read from the running unit; a first install with neither is refused."""
@@ -340,7 +364,43 @@ class BoxRuntime:
             raise swap.Refused("a first install needs the agent's state folder, owned by its account")
         return True
 
+    def _legacy_names(self) -> tuple[list[str], list[Path]]:
+        """Old per-agent unit names present now, plus any old job timers left under the job timer directory."""
+        installed = Path(self.deployment.job_timer_dir)
+        names = list(swap.legacy_units(self.agent))
+        # Old job timers were agent-job-<agent>@<job>.timer. A new timer is agent-job-<job>@<agent>.timer;
+        # the two names coincide only when job == agent, where keeping the new file is harmless.
+        for path in sorted(installed.glob(f"agent-job-{self.agent}@*.timer")):
+            if path.name.endswith(f"@{self.agent}.timer") and path.name.startswith("agent-job-"):
+                continue
+            if path.name not in names:
+                names.append(path.name)
+        wants: list[Path] = []
+        present: list[str] = []
+        for name in names:
+            path = installed / name
+            links = [link for folder in installed.glob("*.wants") if (link := folder / name).is_symlink()]
+            if path.exists() or path.is_symlink() or links:
+                present.append(name)
+                wants.extend(links)
+        return present, wants
+
+    def retire_legacy(self) -> None:
+        """Stop and remove the old per-agent unit names once, so no old and new copy runs together."""
+        installed = Path(self.deployment.job_timer_dir)
+        present, wants = self._legacy_names()
+        if not present and not wants:
+            return
+        if present:
+            _checked(self.run, ["systemctl", "disable", "--now", *sorted(present)])
+        for name in present:
+            (installed / name).unlink(missing_ok=True)
+        for link in wants:
+            link.unlink(missing_ok=True)
+        _checked(self.run, ["systemctl", "daemon-reload"])
+
     def activate(self, release: str | None) -> None:
+        self.retire_legacy()
         source = (self.root / "bundle-unit.service" if release is None else
                   swap.release_dir(self.root, release) / Path(self.deployment.quadlet_path).name)
         if release is None and not source.exists() and not Path(self.deployment.bundle_unit).exists():
@@ -353,11 +413,14 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
-        # The retained bundle has no jobs; a release's timers are those it staged.
-        timers = {} if release is None else {
-            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
+        # The retained bundle has no jobs; a release's timers and job service templates are those it staged.
+        staged_jobs = {} if release is None else {
+            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*")}
+        timers = {name: text for name, text in staged_jobs.items() if name.endswith(".timer")}
         installed = Path(self.deployment.job_timer_dir)
-        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
+        current_patterns = (job.timer_name(self.agent, "*"), job.service_name(self.agent, "*"))
+        stale = sorted(path for pattern in current_patterns for path in installed.glob(pattern)
+                       if path.name not in staged_jobs)
         if stale:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
         for path in stale:
@@ -369,7 +432,7 @@ class BoxRuntime:
         else:
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
-        for name, text in timers.items():
+        for name, text in staged_jobs.items():
             atomic_text(installed / name, text)
         _checked(self.run, ["systemctl", "daemon-reload"])
         self._start()
@@ -384,8 +447,10 @@ class BoxRuntime:
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 
     def _remove(self) -> None:
+        self.retire_legacy()
         installed = Path(self.deployment.job_timer_dir)
-        timers = sorted(installed.glob(job.timer_name(self.agent, "*")))
+        timers = sorted(path for pattern in (job.timer_name(self.agent, "*"), job.service_name(self.agent, "*"))
+                        for path in installed.glob(pattern))
         if timers:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in timers)])
         for path in timers:
@@ -426,6 +491,7 @@ class BoxRuntime:
     def ensure_running(self, pin: ImagePin) -> str | None:
         """The repair made to keep the live release running (a reason code), or None when its image
         is local and its unit active. Refused with a reason code when it cannot be repaired."""
+        self.retire_legacy()
         try:
             restored = signed.ensure(self.run, pin, podman=self.settings.podman, cosign=self.settings.cosign,
                                      cache=self.verified, runner_version=slot.runner_version())

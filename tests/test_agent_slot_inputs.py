@@ -71,9 +71,9 @@ def test_input_units_render_only_when_configured(tmp_path: Path, settings: Setti
         output = tmp_path / str(on)
         render(Deployment.model_validate(yaml.safe_load(yaml.safe_dump(document))), output)
         names.append({path.name for path in output.iterdir()})
-    assert names[1] - names[0] == {"assistant-inputs.service", "assistant-inputs.timer"}
-    timer = (tmp_path / "True" / "assistant-inputs.timer").read_text().splitlines()
-    assert {"OnCalendar=*:0/15", "X-DeadManStaleness=45m", "Unit=assistant-inputs.service"} <= set(timer)
+    assert names[1] - names[0] == {"agent-inputs@.service", "agent-inputs@.timer"}
+    timer = (tmp_path / "True" / "agent-inputs@.timer").read_text().splitlines()
+    assert {"OnCalendar=*:0/15", "X-DeadManStaleness=45m", "Unit=agent-inputs@%i.service"} <= set(timer)
     # A failed copy pages under the run's own check id and cadence.
     assert failure_page.identity(settings, {"assistant": deployment.model_copy(update={"inputs": INPUTS})},
                                  "assistant", "inputs") == ("sample_inputs", 15, "Sample agent records")

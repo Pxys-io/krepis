@@ -3,7 +3,7 @@
 An API lead (a track whose `runner` is `api` in the agent's Agens config) works one item with the agent's own model,
 inside the live container's sandbox, which holds no GitHub write credential. Its start leaves `start-<fire>.json`
 in the agent's state folder under RUNS; after each successful `lead check`, `dispatch` claims every start file once
-(an atomic rename) and starts `agent-lead-<agent>@run-<fire>`. That unit (`finish`) proves the live container
+(an atomic rename) and starts `agent-lead-run-<fire>@<agent>.service`. That unit (`finish`) proves the live container
 isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
 changes. It checks the plan against the agent's own listed tracks, so a run can name no other repository and no
 unknown action, then records each action or sends it through the operator's bot as one request, in order."""
@@ -78,7 +78,7 @@ class Refused(Exception):
 
 
 def unit(agent: str, fire: str) -> str:
-    return f"agent-lead-{agent}@run-{fire}.service"
+    return f"agent-lead-run-{fire}@{agent}.service"
 
 
 def opened(folder: Path) -> int | None:
