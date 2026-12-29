@@ -34,7 +34,7 @@ CLAUDE_CODE = {"Authorization": f"Bearer {PLAN}", "x-litellm-api-key": "sk-smoke
                "User-Agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "oauth-2025-04-20,smoke"}
 START = ("import os, sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
          " codex.CHATGPT_API_BASE = os.environ['ANTHROPIC_API_BASE'] = sys.argv.pop(1);"
-         " import krepis.router_host.request_scan as scan; scan.CALLERS = {None} if 'smoke' in scan.CALLERS else scan.CALLERS; from litellm.proxy.proxy_cli import run_server; run_server()")
+         " import krepis.router_host.request_scan as scan; scan.CALLERS = {plan: [None if name == 'smoke' else name for name in names] for plan, names in scan.CALLERS.items()}; from litellm.proxy.proxy_cli import run_server; run_server()")
 ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "created_at": 1, "status": "completed",
           "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
           "output": [], "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}], "tools": [],
@@ -150,7 +150,9 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     os.environ["RUNTIME_DIRECTORY"] = folder
     (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "old_ids": ["one", "three", "own-plan"], "keywords": {
-        "two": {"offers": "a/two", "versions": [{"model": "two", "offered_as": "a/two", "since": date(2026, 1, 1)}]}}, "models": [
+        name: {"offers": "a/" + name, "versions": [{"model": model, "offered_as": "a/" + name, "since": date(2026, 1, 1)}]}
+        for name, model in (("two", "two"), ("gpt", "responses/six"))}, "models": [
+        {"id": "gpt", "name": "GPT (API)", "provider": "openai", "model": "responses/six", "status": "active", "route": "egress_proxy"},
         *({"id": name, "name": name.title() + " (API)", "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "capabilities": {"prompt_caching": True}, "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
@@ -237,7 +239,7 @@ with tempfile.TemporaryDirectory() as folder:
     check(answer.status_code == 503 and not received, "nothing is sent while the scan does not work")
     router.terminate()
     router.wait()
-    router, address = start(root, {}, claude_plan_callers=["smoke"], plan_usage={
+    router, address = start(root, {}, claude_plan_callers=["smoke"], chatgpt_plan_callers=["another"], plan_usage={
         "limits": str(root / "missing.toml"), "records": {"claude-plan": "s3:" + "//example/plan.json"}})
     received.clear()
     arrived.clear()
@@ -258,7 +260,7 @@ with tempfile.TemporaryDirectory() as folder:
         check(answer.headers.get("krepis-plan-usage") == said, f"the list says how the plan stands to a caller with a key: {answer.status_code}")
     named = {row["id"]: (row["display_name"], row["description"]) for row in requests.get(
         f"{address}/v1/models", headers={**MASTER, "anthropic-version": "2023-06-01"}, timeout=60).json()["data"] if "description" in row}
-    check(named == {"two": ("Two (API)", "two"), "two-plan": ("Two (subscription)", "two")}, f"a person can choose only a name, with its version: {named}")
+    check(named == {"gpt": ("GPT (API)", "gpt"), "two": ("Two (API)", "two"), "two-plan": ("Two (subscription)", "two")}, f"a person can choose only a name, with its version: {named}")
     [(version, deployment)] = [(row["litellm_params"]["model"], row["model_info"]["id"]) for row in requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
                  if row["model_name"] == "two-plan"]
     check(version == "anthropic/claude-plan/two", f"it names its version: {version}")
@@ -278,11 +280,16 @@ with tempfile.TemporaryDirectory() as folder:
     check(answer.ok, f"a model that only sounds like the plan is served: {answer.status_code}")
     router.terminate()
     router.wait()
-    router, address = start(root, {}, claude_plan_callers=["another"])  # our key works, but isn't the one that is named
+    # Our key works, but isn't the one that is named for the Claude plan.
+    router, address = start(root, {}, claude_plan_callers=["another"], chatgpt_plan_callers=["smoke"])
     received.clear()
     for path in "/v1/models", "/v1/model/info":
         names = {row.get("id") or row["model_name"] for row in requests.get(address + path, headers=MASTER, timeout=60).json()["data"]}
-        check({"two", "own-plan"} <= names and "two-plan" not in names, f"{path} hides the plan from another caller: {names}")
+        check({"two", "own-plan"} <= names and "two-plan" not in names and "gpt-plan" in names, f"{path} hides a plan from another plan's caller: {names}")
+    listed = {row["id"]: row.get("mode") for row in requests.get(f"{address}/v1/models", headers=MASTER, timeout=60).json()["data"]}
+    check(listed["gpt-plan"] == "chatgpt-plan", f"a ChatGPT plan's model is there: {listed}")
+    status = requests.post(f"{address}/v1/chat/completions", json={**ask, "model": "gpt-plan"}, headers=MASTER, timeout=60).status_code
+    check(status == 400 and not received, f"and works only through krepis-agent: {status}")
     status = requests.get(f"{address}/v1/models/two-plan", headers=MASTER, timeout=60).status_code
     check(status == 404, f"nor can that caller ask for it by name: {status}")
     status = requests.post(f"{address}/anthropic/v1/messages", json=MESSAGES, headers=CLAUDE_CODE, timeout=60).status_code
