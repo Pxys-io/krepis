@@ -289,15 +289,44 @@ class BoxRuntime:
         self._back_up(image_dir, first)
 
     def _stage_timers(self, image_dir: Path, jobs: dict[str, context.LiveJob]) -> None:
-        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
+        """Recreate the `jobs` folder and write one timer for each job, plus a service when `run_when` needs one."""
         timers = image_dir / "jobs"
         if timers.exists():
             shutil.rmtree(timers)
         timers.mkdir()
+        template = Path(self.deployment.job_timer_dir) / f"agent-job-{self.agent}@.service"
+        try:
+            template_text = template.read_text()
+        except OSError:
+            template_text = ""
         for name, entry in jobs.items():
             # Checked here, before the live unit stops: activation's `enable` would refuse it after.
             if refusal := job.calendar_refusal(self.run, entry.calendar, daily=entry.rows is None):
                 raise swap.Refused(refusal)
+            if entry.run_when is not None:
+                try:
+                    condition = job.exec_condition(self.agent, name, entry,
+                                                   python=f"{self.deployment.python} -I",
+                                                   config=f"--config {self.deployment.config_target}")
+                    if template_text:
+                        for line in template_text.splitlines():
+                            if line.startswith("ExecStart=") and " -m krepis.agent_slot.job " in line:
+                                command = line[len("ExecStart="):]
+                                before, _, after = command.partition(" -m krepis.agent_slot.job ")
+                                config, _, _ = after.partition(" --agent ")
+                                condition = job.exec_condition(self.agent, name, entry, python=before, config=config)
+                                break
+                        service_text = template_text.replace("ExecStart=", condition + "ExecStart=", 1)
+                    else:
+                        service_text = job.service(
+                            self.agent, name, entry, python=f"{self.deployment.python} -I",
+                            config=f"--config {self.deployment.config_target}", path="PATH=/usr/bin:/bin",
+                            failure_page=f"{self.deployment.python} -I -m krepis.agent_slot.failure_page",
+                            registry="/", unit=self.deployment.unit)
+                    service_name = job.service_name(self.agent, name)
+                except ValueError as error:
+                    raise swap.Refused(str(error)) from None
+                atomic_text(timers / service_name, service_text)
             atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, entry))
 
     def _limits(self, first: bool) -> tuple[int, int]:
@@ -353,14 +382,23 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
-        # The retained bundle has no jobs; a release's timers are those it staged.
-        timers = {} if release is None else {
-            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
+        # The retained bundle has no jobs; a release's timers and per-job services are those it staged.
+        staged = [] if release is None else [
+            path for path in (swap.release_dir(self.root, release) / "jobs").iterdir()
+            if path.is_file() and path.suffix in (".timer", ".service")]
+        timers = {path.name: path.read_text() for path in staged if path.suffix == ".timer"}
+        services = {path.name: path.read_text() for path in staged if path.suffix == ".service"}
         installed = Path(self.deployment.job_timer_dir)
         stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
         if stale:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
         for path in stale:
+            path.unlink()
+        template_service = f"agent-job-{self.agent}@.service"
+        stale_services = sorted(
+            path for path in installed.glob(f"agent-job-{self.agent}@*.service")
+            if path.name != template_service and path.name not in services)
+        for path in stale_services:
             path.unlink()
         self._stop()
         if release is None:
@@ -369,7 +407,7 @@ class BoxRuntime:
         else:
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
-        for name, text in timers.items():
+        for name, text in {**services, **timers}.items():
             atomic_text(installed / name, text)
         _checked(self.run, ["systemctl", "daemon-reload"])
         self._start()
@@ -390,6 +428,10 @@ class BoxRuntime:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in timers)])
         for path in timers:
             path.unlink()
+        template_service = f"agent-job-{self.agent}@.service"
+        for path in installed.glob(f"agent-job-{self.agent}@*.service"):
+            if path.name != template_service:
+                path.unlink()
         self._stop()
         Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         _checked(self.run, ["systemctl", "daemon-reload"])

@@ -1419,6 +1419,102 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
 
 
+def test_render_adds_exec_condition_only_for_jobs_with_run_when(tmp_path, settings, deployment,
+                                                               capsys):
+    from krepis.agent_slot.__main__ import main
+
+    document = config_document(settings, deployment)
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["live"][AGENT]["root"] = "/var/lib/example-agent/assistant"
+    document["live"][AGENT]["jobs"] = {
+        "report": {"prompt": "images/assistant/report.md", "calendar": "Mon..Fri 13:00 UTC",
+                   "run_when": {"check": "review", "has_findings": True}},
+        "daily": {"prompt": "images/assistant/daily.md", "calendar": "*-*-* 06:00:00"},
+    }
+    config = tmp_path / "agent.yaml"
+    config.write_text(yaml.safe_dump(document))
+    output = tmp_path / "units"
+    assert main(["deploy", "--render", str(output), "--config", str(config)]) == 0
+    assert "ExecCondition=" in (output / "agent-job-assistant@report.service").read_text()
+    assert "--check review" in (output / "agent-job-assistant@report.service").read_text()
+    assert "ExecCondition=" not in (output / "agent-job-assistant@.service").read_text()
+    assert not (output / "agent-job-assistant@daily.service").exists()
+
+    document["live"][AGENT]["jobs"]["report"]["run_when"]["check"] = "review;true"
+    config.write_text(yaml.safe_dump(document))
+    with pytest.raises(SystemExit) as error:
+        main(["deploy", "--render", str(output), "--config", str(config)])
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    # The refusal names only fixed text, never the configured check id.
+    assert "job run_when check id refused" in err
+    assert "review;true" not in err
+
+
+def test_job_condition_skips_only_an_ok_check_with_no_findings(settings, deployment):
+    from krepis.agent_slot import job
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    published = []
+
+    class Store:
+        def __init__(self, body):
+            self.body = body
+
+        def get_object(self, **kwargs):
+            if self.body is None:
+                raise OSError("missing")
+            return {"Body": io.BytesIO(self.body)}
+
+        def put_object(self, **kwargs):
+            published.append(json.loads(kwargs["Body"]))
+
+    def build(**kwargs):
+        return {"cadence_minutes": kwargs["cadence_minutes"], "status": kwargs["status"]}
+
+    def condition(record):
+        body = None if record is None else json.dumps(record).encode()
+        return job.condition(settings=settings, check="review", s3=Store(body), agent=AGENT,
+                             job="report", deployment=deployment, build=build, now=now)
+
+    status, line = condition({"status": "ok", "findings": []})
+    assert (status, line) == (1, {"event": "agent_job", "outcome": "skipped", "reason": "no_findings"})
+    assert published == [{"cadence_minutes": 1440, "status": "ok", "skipped": True}]
+    assert condition({"status": "attention", "findings": [{"item": "x"}]}) == (0, {})
+    assert condition({"status": "ok"}) == (1, {"event": "agent_job", "outcome": "skipped", "reason": "no_findings"})
+    assert condition(None) == (0, {"event": "agent_job", "outcome": "ok", "reason": "condition_unreadable"})
+    assert condition({"status": "unknown", "findings": []}) == (0, {})
+
+
+def test_job_condition_command_prints_the_skip_or_unreadable_line(tmp_path, settings, deployment, capsys):
+    from krepis.agent_slot import job
+
+    document = config_document(settings, deployment)
+    config = tmp_path / "agent.yaml"
+    config.write_text(yaml.safe_dump(document))
+
+    class Store:
+        def __init__(self, body):
+            self.body = body
+
+        def get_object(self, **kwargs):
+            if self.body is None:
+                raise OSError("missing")
+            return {"Body": io.BytesIO(self.body)}
+
+    store = Store(json.dumps({"status": "ok", "findings": []}).encode())
+    status = job.main(["job-condition", "--check", "review", "--config", str(config),
+                       "--agent", AGENT, "--job", "report"], s3=store)
+    assert status == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "event": "agent_job", "outcome": "skipped", "reason": "no_findings"}
+
+    status = job.main(["job-condition", "--check", "review", "--config", str(config),
+                       "--agent", AGENT, "--job", "report"], s3=Store(None))
+    assert status == 0
+    assert json.loads(capsys.readouterr().out)["reason"] == "condition_unreadable"
+
+
 def test_a_link_that_the_container_leaves_in_its_folder_is_never_followed(tmp_path):
     from krepis.agent_slot import agent_folder
 

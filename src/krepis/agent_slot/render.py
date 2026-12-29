@@ -291,6 +291,17 @@ StandardError=journal
 """
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
              (f"agent-job-{name}@.service", job_service)]
+    for job_name, entry in sorted(agent.jobs.items()):
+        if entry.run_when is None:
+            continue
+        try:
+            per_job = job.service(name, job_name, entry, python=python, config=config, path=path,
+                                  failure_page=failure_page, registry=registry, unit=agent.unit,
+                                  memory=memory(limits))
+            service_name = job.service_name(name, job_name)
+        except ValueError as error:
+            raise RenderRefused(str(error)) from None
+        units.append((service_name, per_job))
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)

@@ -4,12 +4,13 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, model_validator
+from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints,
+                      field_validator, model_validator)
 
 from krepis.strict_config import yaml_document
 
 from .agent_folder import INPUT_NAME, JOB_ENDINGS
-from .context import Layout, mapping, with_defaults
+from .context import Layout, LiveJob, mapping, with_defaults
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
@@ -313,6 +314,28 @@ class LiveSettings(StrictModel):
     health_path: str | None = None
     #: Where activation installs the release's job timers (agent.yaml `live.jobs`).
     job_timer_dir: str = "/etc/systemd/system"
+    #: Optional job entries for rendering per-job services; live releases stage the agent.yaml `live.jobs`.
+    jobs: dict[str, LiveJob] = Field(default_factory=dict)
+
+    @field_validator("jobs", mode="before")
+    @classmethod
+    def _job_optional_fields(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        entries: dict[object, object] = {}
+        for name, raw in value.items():
+            if isinstance(raw, dict):
+                entry = dict(raw)
+                entry.setdefault("rows", None)
+                if isinstance(entry.get("run_when"), dict):
+                    condition = dict(entry["run_when"])
+                    condition.setdefault("has_findings", True)
+                    entry["run_when"] = condition
+                entry.setdefault("run_when", None)
+                entries[name] = entry
+            else:
+                entries[name] = raw
+        return entries
 
     limits: UnitLimits | None = None
 
