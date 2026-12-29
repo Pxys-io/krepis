@@ -6,6 +6,7 @@ use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use regex::{NoExpand, Regex};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fmt::Formatter,
     sync::{Arc, LazyLock},
@@ -16,15 +17,15 @@ use std::{
 pub const LARGEST_REQUEST: usize = 32 << 20;
 /// What is scanned of one request. A list repeats its name before each text, so that can be longer than the request.
 const LONGEST: usize = 64 << 20;
-/// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
-const GUESS: &str = "betterleaks.generic-api-key";
+/// The rule that takes any random-looking text for a key, in Kingfisher's form and in gitleaks' own.
+const GUESSES: [&str; 2] = ["betterleaks.generic-api-key", "custom.generic-api-key"];
 
 pub struct Scan(Scanner);
 
 impl Scan {
     pub fn new(rules: RulesDatabase) -> Self {
         // Now, and not at the first request.
-        LazyLock::force(&EXPRESSIONS);
+        LazyLock::force(&LONG_RUN);
         let config = ScannerConfig {
             enable_dedup: false,
             ..Default::default()
@@ -60,7 +61,11 @@ impl Scan {
             findings => findings.unwrap_or_else(|_| end("the scanner")),
         };
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
-        let real = visible.filter(|finding| !(finding.rule_id == GUESS && is_model_name(&finding.secret)));
+        let real = visible.filter(|finding| {
+            let guess = GUESSES.iter().position(|rule| *rule == finding.rule_id);
+            // Of a model's name gitleaks' own form still sees everything.
+            !(guess.is_some() && is_id(&finding.secret) || guess == Some(0) && is_model_name(&finding.secret))
+        });
         Ok(real.map(|finding| finding.rule_id).collect())
     }
 }
@@ -70,21 +75,13 @@ fn too_slow() -> Fault {
 }
 
 /// What isn't scanned, as in `krepis.session_dlp`: an image or a model's encrypted thoughts, which general rules take for a
-/// secret and which take most of a scan's time, and an id in the form of a UUID, such as a session's.
-const LEFT_OUT: [(&str, &str); 2] = [
-    (r"[A-Za-z0-9+/_-]{2000,}={0,2}", "[[large-blob-excluded-from-scan]]"),
-    (
-        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
-        "[[uuid-excluded-from-scan]]",
-    ),
-];
-static EXPRESSIONS: LazyLock<[Regex; 2]> =
-    LazyLock::new(|| LEFT_OUT.map(|(text, _)| Regex::new(text).unwrap_or_else(|_| end("what isn't scanned"))));
+/// secret and which take most of a scan's time.
+const LEFT_OUT: (&str, &str) = (r"[A-Za-z0-9+/_-]{2000,}={0,2}", "[[large-blob-excluded-from-scan]]");
+static LONG_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(LEFT_OUT.0).unwrap_or_else(|_| end("what isn't scanned")));
 
-fn scanned(text: &str) -> String {
-    let [run, id] = &*EXPRESSIONS;
-    let text = run.replace_all(text, NoExpand(LEFT_OUT[0].1));
-    id.replace_all(&text, NoExpand(LEFT_OUT[1].1)).into_owned()
+fn scanned(text: &str) -> Cow<'_, str> {
+    LONG_RUN.replace_all(text, NoExpand(LEFT_OUT.1))
 }
 
 /// What is scanned of a request.
@@ -193,6 +190,12 @@ fn is_model_name(text: &str) -> bool {
     matches!(parts.next(), Some("claude" | "gpt" | "gemini" | "deepseek")) && parts.all(word)
 }
 
+/// An id in the form of a UUID, such as a session's. Some makers' keys have it too, which the rules for these makers find.
+fn is_id(text: &str) -> bool {
+    let parts = text.split('-');
+    parts.clone().map(str::len).eq([8, 4, 4, 4, 12]) && parts.flat_map(str::bytes).all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -240,6 +243,9 @@ pub mod tests {
             json!({"input": format!("{begin}\n{}\n{}\n{end}", random(1), random(2))}).to_string(),
             // The name of the list tells that its last text is a key, also after an object with names of its own.
             json!({"api_keys": [{"note": "a"}, "old", guess]}).to_string(),
+            // A maker's key in the form of an id.
+            json!({"input": concat!("export SNYK_TOK", "EN=0f8fad5b-d9cb-469f-a165-70867728950e")}).to_string(),
+            json!({"heroku_key": "0f8fad5b-d9cb-469f-a165-70867728950e"}).to_string(),
             json!({"input": {"command": concat!("curl https", "://example.org -u alice", ":q7Zpa9")}}).to_string(),
             // The provider can take the first of two fields, or the second.
             format!(r#"{{"input": "{key}", "input": "x"}}"#),
@@ -254,7 +260,7 @@ pub mod tests {
             r#"{"input":"\\ud83d, \ud83d\ude00", "n": [1, -1, 0.5, null, true, 18446744073709551617]}"#,
             r#"{"input":"api key claude-credit-sonnet-4-6 (stream_broken), key claude-sonnet-5, api_key=gemini-3.5-flash"}"#,
             concat!(
-                r#"{"input": "hi", "prompt_cache_"#,
+                r#"{"input": "hi", "api_key_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "prompt_cache_"#,
                 r#"key": "01a2c2d2-7e8f"#,
                 "-7502-93c7-b8e8697981c8\"}"
             ),
@@ -286,9 +292,8 @@ pub mod tests {
     #[test]
     fn what_is_left_out_is_what_the_other_router_leaves_out() {
         let other = include_str!("../../src/krepis/session_dlp.py");
-        for (expression, instead) in LEFT_OUT {
-            assert!(other.contains(&format!("r\"{expression}\"")) && other.contains(&format!("\"{instead}\"")));
-        }
+        let (expression, instead) = LEFT_OUT;
+        assert!(other.contains(&format!("r\"{expression}\"")) && other.contains(&format!("\"{instead}\"")));
     }
 
     #[test]
@@ -300,13 +305,9 @@ pub mod tests {
     }
 
     #[test]
-    fn only_a_whole_id_or_a_long_run_is_left_out() {
-        let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
-        for left_out in [id, &run] {
-            assert!(scanned(left_out).starts_with("[["));
-        }
-        for kept in [&format!("{id}0"), &format!("0{id}"), &run[1..], "words"] {
-            assert_eq!(scanned(kept), *kept);
-        }
+    fn only_a_long_run_is_left_out() {
+        let run = "A".repeat(2000);
+        assert_eq!(scanned(&run), LEFT_OUT.1);
+        assert_eq!(scanned(&run[1..]), run[1..]);
     }
 }
