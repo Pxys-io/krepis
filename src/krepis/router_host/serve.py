@@ -360,15 +360,15 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for host, upstream in router.upstreams.items():
-        values: dict[str, str] = {}
         try:
-            value, reason = fetch(upstream.key or upstream.federation or "").strip(), "empty"
+            value, reason = fetch(upstream.key or upstream.federation or ""), "empty"
             ids = cast("dict[str, str]", json.loads(value)) if upstream.federation else {}
-            given = {FEDERATION[field]: ids[field] for field in FEDERATION} if ids else {"api_key": value}
-            values = {name: given[setting] for setting, name in _sign_in(host, upstream).items()}
+            given = {setting: ids[field] for field, setting in FEDERATION.items()} if upstream.federation else {"api_key": value}
+            # str.strip refuses what is no text: litellm's environment takes nothing else.
+            values = {name: str.strip(given[setting]) for setting, name in _sign_in(host, upstream).items()}
         except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
-            value, reason = "", failure(error)
-        if value:
+            values, reason = dict.fromkeys(_sign_in(host, upstream).values(), ""), failure(error)
+        if all(values.values()):
             resolved.update(values)
             log("resolve_upstream_key", host, "ok")
         else:

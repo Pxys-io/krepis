@@ -369,7 +369,8 @@ def test_a_provider_that_takes_the_hosts_identity_is_served_without_any_key(
 
 @pytest.mark.parametrize("answer, code", [
     (json.dumps(IDS), 0), ("", 1), ("LEAKED", 1), ('{"federation_rule_id": "LEAKED"}', 1),
-], ids=["ids", "empty", "not-json", "incomplete"])
+    (json.dumps({**IDS, "workspace_id": " "}), 1), (json.dumps({**IDS, "workspace_id": None}), 1),
+], ids=["ids", "empty", "not-json", "incomplete", "blank-id", "id-that-is-not-text"])
 def test_a_release_without_the_ids_of_a_federation_is_never_activated(
     tmp_path: Path, programs: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str], answer: str, code: int,
