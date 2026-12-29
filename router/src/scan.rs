@@ -297,7 +297,7 @@ pub mod tests {
 
     #[test]
     fn a_text_is_scanned_behind_the_name_of_its_field_and_a_name_last() {
-        let body = br#"{"a \"b\"": ["x", {"c": 1, "d": "y\nz"}, "w"], "a": {"a": "v"}}"#;
+        let body = br#"{"a \"b\"": ["x", {"c": 0.5, "d": "y\nz"}, "w"], "a": {"a": "v"}}"#;
         let lines = Lines::of(body, soon()).unwrap();
         let texts = [
             "\"a \\\"b\\\"\" = x",
