@@ -159,8 +159,9 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
         if tools_failing and tools is not None:
             reasons.append(f"{tools[0]} tool calls could not run in the last hour (last: {tools[1]})")
         if broken:
-            more = f" and {len(broken) - 5} more" if len(broken) > 5 else ""
-            reasons.append(f"model setup broken: {', '.join(broken[:5])}{more}")
+            shown = broken[:5]
+            hidden = len(broken) - len(shown)
+            reasons.append(f"model setup broken: {', '.join(shown)}" + (f" and {hidden} more" if hidden else ""))
         state = "degraded" if reasons else "healthy"
 
     details = {key: heartbeat[key] for key in ("connected", "inference_available")
