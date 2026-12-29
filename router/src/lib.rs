@@ -2,7 +2,6 @@
 
 pub mod config;
 pub mod fault;
-pub mod rules;
 pub mod scan;
 pub mod serve;
 pub mod settings;

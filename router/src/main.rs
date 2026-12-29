@@ -1,15 +1,13 @@
-//! The part of our router that agentgateway doesn't have: it writes agentgateway's settings, and scans each request
-//! for secrets.
+//! The part of our router that agentgateway doesn't have: it writes agentgateway's settings, and has each request
+//! scanned for secrets.
 
-use kingfisher_rules::{RuleCacheConfig, RulesDatabase};
 use krepis_router::{
     config,
     fault::{Fault, Result, Told, end, log},
-    rules, scan, serve, upkeep,
+    serve, upkeep,
 };
 use std::{
     path::PathBuf,
-    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -30,21 +28,14 @@ async fn main() -> Result<()> {
     // agentgateway starts in another folder, and its settings name files in this one.
     config.directory = std::fs::canonicalize(&config.directory).told("the directory for the settings")?;
     let start = Instant::now();
-    // The compiled rules are kept in KF_RULE_CACHE_DIR, because compiling them takes about 15 seconds.
-    let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
-        .map_err(|_| Fault::new("the rules don't compile"))?;
-    let count = rules.num_rules();
-    let app = serve::app(Arc::new(scan::Scan::new(rules)));
+    let app = serve::app(config.scan_server);
     let listener = TcpListener::bind(config.scan).await.told("the address")?;
     let address = listener.local_addr().told("the address")?;
     // After the address, so that a second program on it ends before it writes anything.
     let upkeep_ended = upkeep::Upkeep::start(config)?;
     thread::spawn(move || {
         serve::check(address);
-        log(
-            "ready",
-            serde_json::json!({"rules": count, "seconds": start.elapsed().as_secs_f64()}),
-        );
+        log("ready", serde_json::json!({"seconds": start.elapsed().as_secs_f64()}));
         loop {
             thread::sleep(Duration::from_secs(60));
             serve::check(address);
