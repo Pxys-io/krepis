@@ -118,7 +118,12 @@ fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
                 .iter()
                 .find(|(at, kind, _)| path == at && is(kind))
                 .map(|(.., field)| *field);
-            for (name, value) in fields.iter().filter(|(name, _)| Some(name.as_str()) != sealed) {
+            // Only if it looks like it, too: no key is that long without a space or a line break.
+            let hidden = |value: &Json| matches!(value, Json::Text(text) if text.len() >= 200 && !text.contains(char::is_whitespace));
+            let open = fields
+                .iter()
+                .filter(|(name, value)| Some(name.as_str()) != sealed || !hidden(value));
+            for (name, value) in open {
                 path.push(name);
                 lines(path, value, out);
                 path.pop();
@@ -268,8 +273,12 @@ mod tests {
         let name = json!({"input": [{"arguments": {github: 1}}]}).to_string();
         let twice = format!(r#"{{"input": "{github}", "input": "clean"}}"#);
         // Each session that thinks sends its thoughts back. The same names elsewhere are open text.
-        let thoughts = json!({"input": [{"type": "reasoning", "encrypted_content": github}],
-            "messages": [{"content": [{"type": "thinking", "thinking": "", "signature": github}]}]});
+        let thoughts = |text: &str| {
+            json!({"input": [{"type": "reasoning", "encrypted_content": text}],
+            "messages": [{"content": [{"type": "thinking", "thinking": "", "signature": text}]}]})
+            .to_string()
+        };
+        let sealed = format!("{}+{github}/{}", "gAAAAAB".repeat(20), "Zq9".repeat(40));
         let open = json!({"messages": [{"content": [{"type": "tool_use",
             "input": {"type": "thinking", "signature": github, "encrypted_content": github}}]}]});
         let long = json!({"x".repeat(1 << 20): vec![(); 10_000]}).to_string();
@@ -277,7 +286,8 @@ mod tests {
             (name, 400),
             (twice, 503),
             (long, 503),
-            (thoughts.to_string(), 200),
+            (thoughts(&sealed), 200),
+            (thoughts(github), 400),
             (open.to_string(), 400),
         ] {
             assert_eq!(status(&app, body.clone(), None).await, answer, "{body:.200}");
