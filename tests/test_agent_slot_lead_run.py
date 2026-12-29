@@ -6,15 +6,21 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
+from nousergon_lib.agent_pr import GITHUB
 
-from krepis.agent_slot import agent_folder, lead_run, network, swap
+from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
 from krepis.agent_slot.settings import LeadBot
 
 AGENT = "gen"
 FIRE = "0123456789abcdef"
+PROPOSAL = FIRE * 2
 BOT = LeadBot(function="example-bot:leads", role="example-invoke", owner="example")
 RUNS_TARGET = f"/var/lib/agent/{lead_run.RUNS}"
 TRACKS = [{"runner": "api", "repo": "example/tools", "number": 7},
@@ -414,6 +420,147 @@ def _file(folder: Path, name: str, body: dict[str, object], *, mtime: float | No
     path.write_text(json.dumps(body))
     if mtime is not None:
         os.utime(path, (mtime, mtime))
+
+
+def _write_plan(**fields):
+    return {"proposal": PROPOSAL, "repo": f"{BOT.owner}/unlisted", "target": "not checked",
+            "action": plan()[0], **fields}
+
+
+def _write_unit(folder, ask, *, apply="apply"):
+    def unexpected(*args, **kwargs):
+        pytest.fail("an approved write does not use a container or its credentials")
+
+    def build(**fields):
+        return {**fields, "now": fields["now"].isoformat()}
+
+    published = []
+    store = SimpleNamespace(put_object=lambda **fields: published.append(json.loads(fields["Body"])))
+    settings = SimpleNamespace(podman="podman", bucket="test", check_path=lambda path: path)
+    deployment = SimpleNamespace(state=str(folder.parent / "state.db"), config_target="/etc/agens.json",
+                                 container_name="agent-gen", leads=SimpleNamespace(bot=BOT, apply=apply, check_minutes=5))
+    op = f"run-{PROPOSAL}"
+    status, line = lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment,
+                            command=unexpected, resolve=unexpected, mount=unexpected, release=unexpected,
+                            s3=store, build=build, now=datetime.now(timezone.utc), ask=ask)
+    failure_page.publish_run_failure(status, line, settings=settings, agents={AGENT: deployment}, agent=AGENT,
+                                     unit="lead", op=op, s3=store, build=build)
+    assert [record["status"] for record in published] == ["error" if status else "ok"]
+    assert published[0]["check_id"] == lead.check_id(AGENT, f"run-{FIRE}")
+    return status, line
+
+
+def test_write_sent_once(folder, monkeypatch):
+    name = f"write-{PROPOSAL}.json"
+    _file(folder, name, _write_plan())
+    calls = []
+    ready = Barrier(2)
+    listdir = os.listdir
+
+    def same_snapshot(fd):
+        names = listdir(fd)
+        if name in names:
+            ready.wait(timeout=5)
+        return names
+
+    def command(argv, *, timeout):
+        calls.append(argv)
+        return done(argv)
+
+    monkeypatch.setattr(lead_run.os, "listdir", same_snapshot)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        dispatches = [pool.submit(lead_run._dispatch, folder, AGENT, command) for _ in range(2)]
+        assert sorted(run.result() for run in dispatches) == [([], []), ([PROPOSAL], [])]
+    assert (folder / f"claimed-{PROPOSAL}.json").exists()
+    assert not (folder / f"outcome-{PROPOSAL}.json").exists()  # the unit died before settling it
+    assert lead_run._dispatch(folder, AGENT, command) == ([], [])
+    assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{PROPOSAL}.service"]]
+
+
+@pytest.mark.parametrize("action", [
+    pytest.param(plan()[0], id="comment-with-attribution"),
+    pytest.param({**plan()[1], "body": None}, id="label-only-edit-with-null-body"),
+])
+def test_write_applied(folder, action):
+    repo = f"{BOT.owner}/unlisted"
+    attribution = "Approved by the operator."
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan(action=action, attribution=attribution))
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        return {"outcome": "ok", "number": 32, "run_id": "bot-run-1"}
+
+    status, line = _write_unit(folder, answer)
+    assert status == 0, line
+    assert {key: line[key] for key in ("agent", "proposal", "repo", "write_outcome", "bot_reason", "run_id")} == {
+        "agent": AGENT, "proposal": PROPOSAL, "repo": repo, "write_outcome": "done",
+        "bot_reason": None, "run_id": "bot-run-1"}
+    expected = ({**sent()[0], "body": f"{attribution}\n\nDone."} if action["kind"] == "comment"
+                else {**sent()[1], "body": None})
+    assert asked == [{**expected, "repo": "unlisted"}]
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "done", "url": f"{GITHUB}/{repo}/issues/32"}
+    assert lead_run.ledger(folder, AGENT, time.time()) == []
+
+
+@pytest.mark.parametrize(("fields", "apply", "requests"), [
+    pytest.param({}, "apply", 1, id="bot-refuses-repo"),
+    pytest.param({"repo": "other/tools"}, "apply", 0, id="another-owner"),
+    pytest.param({"action": {"kind": "merge"}}, "apply", 0, id="unknown-action"),
+    pytest.param({}, "record", 0, id="record-only"),
+    pytest.param({"proposal": FIRE}, "apply", 0, id="mismatched-proposal"),
+    pytest.param("not json", "apply", 0, id="malformed-json"),
+    pytest.param('{"repo":"other/tools",' + json.dumps(_write_plan())[1:], "apply", 0, id="duplicate-repo"),
+])
+def test_write_refused(folder, fields, apply, requests):
+    claimed = folder / f"claimed-{PROPOSAL}.json"
+    claimed.write_text(fields if isinstance(fields, str) else json.dumps(_write_plan(**fields)))
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        return {"outcome": "refused", "reason": "repo_refused", "run_id": "bot-run-2"}
+
+    status, line = _write_unit(folder, answer, apply=apply)
+    assert status == 1 and line["write_outcome"] == "failed" and line["reason"] == "write_refused"
+    assert len(asked) == requests
+    assert line["bot_reason"] == ("repo_refused" if requests else None)
+    assert line["run_id"] == ("bot-run-2" if requests else None)
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "failed", "reason": "write_refused"}
+
+
+@pytest.mark.parametrize("reply", [None, {"outcome": "failed", "reason": "raw_exception_text"}, {"outcome": "ok"}],
+                         ids=["lost-reply", "failed-reply", "no-issue-number"])
+def test_write_unanswered_leaves_no_outcome(folder, reply):
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan())
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        if reply is None:
+            raise TimeoutError("raw_exception_text")
+        return reply
+
+    status, line = _write_unit(folder, answer)
+    assert status == 1 and line["reason"] == "write_unconfirmed"
+    assert "raw_exception_text" not in json.dumps(line)
+    assert len(asked) == 1 and not (folder / f"outcome-{PROPOSAL}.json").exists()
+
+
+def test_write_outcome_publish_failure_does_not_redispatch(folder, monkeypatch):
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan())
+    asked = []
+
+    def out_of_space(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agent_folder, "write", out_of_space)
+    status, line = _write_unit(folder, lambda request: asked.append(request) or {"outcome": "ok", "number": 12})
+    assert status == 1 and line["reason"] == "lead_outcome_write_failed" and line["error_type"] == "OSError"
+    assert len(asked) == 1 and not (folder / f"outcome-{PROPOSAL}.json").exists()
+    assert lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("write started again")) == ([], [])
 
 
 def test_the_leads_record_shows_each_run_s_step_from_the_host_s_own_files(tmp_path: Path) -> None:
