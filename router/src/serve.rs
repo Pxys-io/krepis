@@ -2,7 +2,7 @@
 //! the caller's answer.
 
 use crate::{
-    fault::{end, log},
+    fault::log,
     scan::{Answer, LARGEST_REQUEST, ask},
 };
 use axum::{
@@ -39,9 +39,6 @@ const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// Requests of this many MB together are read and scanned at a time; the others wait.
 const ROOM: usize = 64;
 
-/// How a refusal for a secret begins.
-const FOUND: &str = "a secret, found by";
-
 /// Answers whoever connects. At most 64 connections are open, one for each request, and of a request that waits for its turn
 /// no more than 64 KB is read. agentgateway holds the rest.
 pub async fn serve(listener: TcpListener, app: Router) {
@@ -53,7 +50,7 @@ pub async fn serve(listener: TcpListener, app: Router) {
         .keep_alive(false);
     while let Ok(place) = Arc::clone(&room).acquire_owned().await {
         let Ok((stream, _)) = listener.accept().await else {
-            // Such as no more files to open. If that lasts, the check ends the program.
+            // Such as no more files to open. That passes when connections end.
             time::sleep(Duration::from_millis(100)).await;
             continue;
         };
@@ -105,34 +102,6 @@ async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response 
     refused.map_or_else(|| StatusCode::OK.into_response(), |(status, why)| refuse(status, &why))
 }
 
-/// Ends the program unless its own address finds a made-up secret and lets words without one go on, so that the address stops
-/// answering. It asks as agentgateway does and waits here, in a thread that no scan and no server can hold up.
-pub fn check(address: SocketAddr) {
-    if !works(address, Duration::from_secs(300)) {
-        end("the scan of a made-up secret");
-    }
-}
-
-fn works(address: SocketAddr, within: Duration) -> bool {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(within))
-        .http_status_as_error(false)
-        .proxy(None);
-    let agent = config.build().new_agent();
-    let answer = |words: &str| {
-        let asked = agent
-            .post(format!("http://{address}/"))
-            .send(json!({"model": "none", "input": words}).to_string());
-        let answer = asked.ok()?;
-        Some((answer.status(), answer.into_body().read_to_string().ok()?))
-    };
-    // In parts, so that the repository's own secret scan sees no key here.
-    let secret = concat!("sk-ant-", "api03-", "plantedplantedplanted");
-    // A request that can't be scanned is refused as well, but not for a secret.
-    answer(&format!("key {secret}")).is_some_and(|(_, text)| text.contains(FOUND))
-        && answer("no key").is_some_and(|(status, _)| status == StatusCode::OK)
-}
-
 /// Why a request may not go on, with the answer's status: 400 if it can never go on, 503 if it wasn't scanned, as in
 /// today's router.
 type Refusal = (StatusCode, String);
@@ -161,7 +130,7 @@ async fn refusal(scan: SocketAddr, body: &[u8], deadline: Instant) -> Option<Ref
     };
     match ask(scan, text, deadline).await {
         Ok(Answer::Rules(rules)) if rules.is_empty() => None,
-        Ok(Answer::Rules(rules)) => Some(bad(&format!("{FOUND} {}", Vec::from_iter(rules).join(", ")))),
+        Ok(Answer::Rules(rules)) => Some(bad(&format!("a secret, found by {}", Vec::from_iter(rules).join(", ")))),
         Ok(Answer::Error(why)) => Some((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(fault) => Some((StatusCode::SERVICE_UNAVAILABLE, fault.to_string())),
     }
@@ -295,28 +264,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_check_fails_when_the_scan_refuses_all_finds_nothing_or_hangs() {
-        let good = async |app: Router| {
-            let address = served(app).await;
-            block_in_place(|| works(address, Duration::from_secs(5)))
-        };
-        assert!(good(app(works_well().await)).await);
-        for answer in ["a request that takes too long to scan", FOUND] {
-            assert!(!good(Router::new().fallback(async || refuse(StatusCode::BAD_REQUEST, answer))).await);
-        }
-        assert!(!good(Router::new().fallback(async || "")).await);
-        let hangs = Router::new().fallback(async || block_in_place(|| std::thread::sleep(Duration::from_secs(7))));
-        assert!(!good(hangs).await);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn connections_that_send_nothing_do_not_keep_the_others_out() {
         let address = served(app(works_well().await)).await;
         let silent: Vec<_> = (0..70)
             .map(|_| std::net::TcpStream::connect(address).unwrap())
             .collect();
-        assert!(!block_in_place(|| works(address, Duration::from_secs(1))));
-        assert!(block_in_place(|| works(address, READING * 3)));
+        let ask = async || {
+            let mut stream = tokio::net::TcpStream::connect(address).await?;
+            stream
+                .write_all(b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{}")
+                .await?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await?;
+            Ok::<_, std::io::Error>(answer.starts_with("HTTP/1.1 200"))
+        };
+        assert!(time::timeout(Duration::from_secs(1), ask()).await.is_err());
+        assert!(time::timeout(READING * 3, ask()).await.unwrap().unwrap());
         drop(silent);
     }
 }

@@ -14,11 +14,11 @@ A request in which no rule finds a secret goes on as it came. Any other is refus
 
 Start `python -m krepis.scan_server 8984`, then `krepis-router config.toml`; `src/config.rs` explains each line. It needs the AWS command. Then start agentgateway with `settings.json` from the config's `directory`. That file has the keys, so only its owner may read it. No key is in the log. Without AWS at its start the program ends, and what an earlier run wrote stays. A changed key needs a new start.
 
-Whoever runs it starts it again when it ends, and watches two things: that the address of the scan answers, because agentgateway refuses every request without it, and that the file `kept` in the directory is younger than ten minutes. It is as old as the last minute in which nothing failed, and the log names what did. A model list that breaks one of the rules of `krepis.model_registry` on which the gateway depends counts as a failure: the settings of before stay.
+Whoever runs it starts it again when it ends, and watches two things: that words sent to its address get 200, as said below, because agentgateway refuses every request without it, and that the file `kept` in the directory is younger than ten minutes. It is as old as the last minute in which nothing failed, and the log names what did. A model list that breaks one of the rules of `krepis.model_registry` on which the gateway depends counts as a failure: the settings of before stay.
 
 agentgateway takes in a whole request, asks with its body, and waits: 200 lets the request go on, any other answer goes to the caller. It refuses a request of more than 32 MB itself, with 413, and every request with 503 while the program doesn't answer.
 
-The program asks its own address about a made-up secret, and about words without one, before it says `ready`, and again a minute after each answer. When either gets the wrong answer, or none within five minutes, it logs `failed` and ends. So a check that something answers at the address is enough to alert on, for the scan as well, and something has to start the program again.
+The scan's server proves about a made-up secret, every minute, that it finds one, and ends if it doesn't. A request that can't be scanned gets 503. So a check of the whole chain sends words to this program's address, as in `curl -d '{"model": "none", "input": "words"}'`, and alerts on anything but 200.
 
 It reads plain JSON and zstd, which Codex sends on a ChatGPT plan. Requests of 64 MB together are read and scanned at a time. Up to 64 connections may be open, and of a request that waits for room no more than 64 KB is taken in; the rest stays in agentgateway. A connection has ten seconds to say what it wants, and a body ten seconds to come once it is its turn.
 
