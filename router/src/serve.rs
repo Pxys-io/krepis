@@ -3,7 +3,7 @@
 
 use crate::{
     fault::{Fault, Result, Told, end, log},
-    scan::Scan,
+    scan::{LARGEST_REQUEST, Scan},
 };
 use axum::{
     Router,
@@ -22,7 +22,6 @@ use std::{
 use tokio::{task::block_in_place, time};
 use tower::{ServiceExt, limit::GlobalConcurrencyLimitLayer};
 
-const LARGEST_REQUEST: usize = 32 << 20;
 /// agentgateway asks once it has the whole request, so this only ends when agentgateway itself is stuck.
 const READING: Duration = Duration::from_secs(10);
 /// Codex compresses what it sends on a ChatGPT plan. No JSON begins like this.

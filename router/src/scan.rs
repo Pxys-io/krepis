@@ -4,17 +4,19 @@ use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use regex::Regex;
-use serde::de::IgnoredAny;
+use serde::{Deserialize, de::IgnoredAny};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     rc::Rc,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
-/// For the scans of one request. Hundreds of thousands of passwords in one take longer.
+/// So is what is read of one that is compressed.
+pub const LARGEST_REQUEST: usize = 32 << 20;
+/// For one request, from its first sign to its last scan. Hundreds of thousands of passwords in one take longer.
 const LONGEST_TIME: Duration = Duration::from_secs(120);
-/// For the text with a name before each value, which can be longer than the request.
+/// For the text with a name before each value. Only that can be longer than the request.
 const LONGEST: usize = 64 << 20;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
@@ -44,10 +46,14 @@ impl Scan {
 
     /// Rules that find a secret in the request, none if there is none. An error says why it can't be scanned, and never holds a secret.
     pub fn rules(&self, body: &[u8]) -> Result<BTreeSet<String>> {
+        let deadline = Instant::now() + LONGEST_TIME;
+        if body.len() > LARGEST_REQUEST {
+            return Err(Fault::new("a request that is too long to scan"));
+        }
         let body = std::str::from_utf8(body).told("the body")?;
         let _: IgnoredAny = serde_json::from_str(body).told("the body")?;
-        let texts = Texts::of(body)?;
-        let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
+        let texts = Texts::of(body, deadline)?;
+        let limit = ScanControl::default().with_deadline(deadline);
         for text in [&texts.request, &texts.fields, &texts.lines] {
             let rules = self.found(text, &limit)?;
             if !rules.is_empty() {
@@ -61,7 +67,7 @@ impl Scan {
     fn found(&self, text: &str, limit: &ScanControl) -> Result<BTreeSet<String>> {
         let findings = match self.0.scan_bytes_with_control(text.as_bytes(), limit) {
             Err(error) if error.is::<ScanAborted>() => {
-                return Err(Fault::new("a request that takes too long to scan"));
+                return Err(too_slow());
             }
             findings => findings.unwrap_or_else(|_| end("the scanner")),
         };
@@ -71,13 +77,29 @@ impl Scan {
     }
 }
 
+fn too_slow() -> Fault {
+    Fault::new("a request that takes too long to scan")
+}
+
 /// What isn't scanned. `krepis.session_dlp` reads the same file.
 static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let kinds = toml::from_str::<BTreeMap<String, String>>(include_str!("../../src/krepis/dlp_config/left-out.toml"));
-    let kinds = kinds.map(|kinds| Vec::from_iter(kinds.into_values()).join("|"));
-    let all = kinds.ok().and_then(|kinds| Regex::new(&kinds).ok());
+    let all = left_out(include_str!("../../src/krepis/dlp_config/left-out.toml"));
     all.unwrap_or_else(|| end("left-out.toml"))
 });
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeftOut {
+    blob: String,
+    uuid: String,
+}
+
+/// None if one of them is missing or wrong. One that fits an empty text would tear each secret apart.
+fn left_out(file: &str) -> Option<Regex> {
+    let LeftOut { blob, uuid } = toml::from_str(file).ok()?;
+    let all = Regex::new(&format!("{blob}|{uuid}")).ok()?;
+    (!all.is_match("")).then_some(all)
+}
 
 /// What is scanned of a request.
 #[derive(Default)]
@@ -92,13 +114,16 @@ struct Texts {
 }
 
 impl Texts {
-    fn of(body: &str) -> Result<Self> {
+    fn of(body: &str, deadline: Instant) -> Result<Self> {
         let (mut texts, mut rest) = (Self::default(), body);
         let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("".into(), Vec::new());
         while let Some((between, after)) = rest.split_once('"') {
-            let text;
-            (text, rest) = unescaped(after).told("the body")?;
-            let text = NO_SECRET.replace_all(&text, "[left out]");
+            if Instant::now() >= deadline {
+                return Err(too_slow());
+            }
+            let whole;
+            (whole, rest) = unescaped(after).told("the body")?;
+            let text = NO_SECRET.replace_all(&whole, "[left out]");
             texts.request.extend([between, "\"", &text, "\""]);
             for sign in between.chars() {
                 match sign {
@@ -111,7 +136,7 @@ impl Texts {
                 name = (*text).into();
                 continue;
             }
-            if texts.fields.len() + name.len() + text.len() > LONGEST {
+            if texts.fields.len() + name.len() + whole.len() > LONGEST {
                 return Err(Fault::new("a request that is too long to scan"));
             }
             texts.fields.extend(["\"", &name, "\" = ", &text, "\n"]);
@@ -264,10 +289,25 @@ pub mod tests {
     #[test]
     fn what_cannot_be_scanned_whole_is_refused() {
         let long = json!({"n ".repeat(1 << 19): vec!["a"; 64]}).to_string();
-        for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#, &long] {
+        // Although an image is left out.
+        let image = json!({"data": "A".repeat(LARGEST_REQUEST)}).to_string();
+        for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#, &long, &image] {
             assert!(SCAN.rules(body.as_bytes()).is_err());
         }
-        let over = ScanControl::default().with_deadline(Instant::now());
-        assert!(SCAN.found("text", &over).is_err());
+        let now = Instant::now();
+        assert!(Texts::of(r#"{"input": "a"}"#, now).is_err());
+        assert!(SCAN.found("text", &ScanControl::default().with_deadline(now)).is_err());
+    }
+
+    #[test]
+    fn a_file_of_exceptions_that_would_hide_secrets_or_misses_one_is_refused() {
+        for file in [
+            "",
+            "blob = 'a'",
+            "blob = 'a'\nuuid = ''",
+            "blob = 'a'\nuuid = 'b'\nmore = 'c'",
+        ] {
+            assert!(left_out(file).is_none(), "{file}");
+        }
     }
 }
