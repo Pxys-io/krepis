@@ -18,9 +18,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Generic, Protocol, TypeVar, cast
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 
 from krepis.safe_errors import failure
+from krepis.strict_config import yaml_document
 
 from .serve import log
 from .settings import PlanUsage
@@ -40,6 +41,10 @@ Number = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 class Line(BaseModel):
     percent: Annotated[float, Field(gt=0, le=100)]
     hours: Annotated[float, Field(gt=0, le=168)]
+
+
+class Meter(BaseModel):
+    record: Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]
 
 
 class Week(BaseModel):
@@ -93,15 +98,15 @@ def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
 
 
 class PlanLine:
-    """Reads the limits file and each record again after some minutes, and logs what is wrong with it once for each read."""
+    """Reads the limits file and each record, where its meter now writes it, again after some minutes, and logs what is wrong with it once for each read."""
 
     def __init__(self, usage: PlanUsage, store: Callable[[], _Store] = _store,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         self._usage, self._store, self._clock = usage, store, clock
-        self._line, self._records = _Kept[Line](), {mode: _Kept[Record]() for mode in usage.records}
+        self._line, self._records = _Kept[Line](), {mode: _Kept[Record]() for mode in usage.meters}
 
     def header(self) -> tuple[bytes, bytes]:
-        return HEADER, json.dumps({mode: self._plan(mode) for mode in self._usage.records}).encode()
+        return HEADER, json.dumps({mode: self._plan(mode) for mode in self._usage.meters}).encode()
 
     def _plan(self, mode: str) -> dict[str, object]:
         line = self._line.get("limits", self._read_line)
@@ -113,7 +118,8 @@ class PlanLine:
         return Line.model_validate(limits[TABLE])
 
     def _read_record(self, mode: str) -> Record:
-        bucket, _, key = self._usage.records[mode].removeprefix("s3://").partition("/")
+        meter = Meter.model_validate(yaml_document(Path(self._usage.meters[mode]).read_text(encoding="utf-8")))
+        bucket, _, key = meter.record.removeprefix("s3://").partition("/")
         record = Record.model_validate_json(self._store().get_object(Bucket=bucket, Key=key)["Body"].read())
         if why := unusable(record, self._clock()):
             log("plan_usage", mode, why, recorded=record.utc.isoformat())

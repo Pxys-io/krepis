@@ -35,11 +35,17 @@ class Store:
         return {"Body": io.BytesIO(body)}
 
 
-def _line(folder: Path, store: Store, now: datetime, limits: str | None = LIMITS) -> PlanLine:
+METER = "check_id: plan\nrecord: s3:" + "//example/plan/current.json\n"
+
+
+def _line(folder: Path, store: Store, now: datetime, limits: str | None = LIMITS, meter: str | None = METER) -> PlanLine:
     file = folder / "models.conf"
     if limits is not None:
         file.write_text(limits, encoding="utf-8")
-    usage = PlanUsage(limits=str(file), records={"claude-plan": "s3:" + "//example/plan/current.json"})
+    settings = folder / "plan.yaml"
+    if meter is not None:
+        settings.write_text(meter, encoding="utf-8")
+    usage = PlanUsage(limits=str(file), meters={"claude-plan": str(settings)})
     return PlanLine(usage, lambda: store, lambda: now)
 
 
@@ -73,6 +79,25 @@ def test_new_work_waits_until_the_line_reaches_the_use(tmp_path: Path, used: flo
 ], ids=["no record", "half a record", "a meter that failed", "an old record", "no limits file", "no line in it", "a wrong line"])
 def test_no_work_starts_when_the_use_or_the_line_is_unknown(tmp_path: Path, body: bytes | None, limits: str | None) -> None:
     assert _said(_line(tmp_path, Store(body), START + timedelta(hours=2), limits)) == {"open": None}
+
+
+@pytest.mark.parametrize("meter", [None, "check_id: plan", "record: plan/current.json"], ids=["no settings", "no record", "no object"])
+def test_no_work_starts_when_the_meter_does_not_say_where_it_writes(tmp_path: Path, meter: str | None) -> None:
+    now = START + timedelta(hours=2)
+    store = Store(_record(0, written=now))
+    assert (_said(_line(tmp_path, store, now, meter=meter)), store.asked) == ({"open": None}, 0)
+
+
+def test_a_record_that_its_meter_moves_is_read_at_its_new_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock, now = [1000.0], START + timedelta(hours=2)
+    monkeypatch.setattr("krepis.router_host.plan_line.time.monotonic", lambda: clock[0])
+    store = Store(_record(0, written=now))
+    line = _line(tmp_path, store, now, meter=METER.replace("plan/current", "old/current"))
+    monkeypatch.setattr(store, "get_object", lambda **at: Store.get_object(store, **at) if at["Key"].startswith("plan") else {})
+    assert _said(line) == {"open": None}
+    (tmp_path / "plan.yaml").write_text(METER, encoding="utf-8")
+    clock[0] += 31
+    assert _said(line) == {"open": True}
 
 
 def test_a_record_is_kept_for_minutes_and_a_failure_for_seconds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

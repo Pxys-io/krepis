@@ -240,7 +240,7 @@ with tempfile.TemporaryDirectory() as folder:
     router.terminate()
     router.wait()
     router, address = start(root, {}, claude_plan_callers=["smoke"], chatgpt_plan_callers=["another"], plan_usage={
-        "limits": str(root / "missing.toml"), "records": {"claude-plan": "s3:" + "//example/plan.json"}})
+        "limits": str(root / "missing.toml"), "meters": {"claude-plan": str(root / "missing.yaml")}})
     received.clear()
     arrived.clear()
     route = f"{address}/anthropic/v1/messages"
