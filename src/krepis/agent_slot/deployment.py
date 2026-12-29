@@ -141,15 +141,16 @@ def release_defaults(config: Path, deployment: Deployment) -> Defaults | None:
                            directory=directory, source=source)
 
 
+def agent_path(config: Path, deployment: Deployment, path: str) -> Path:
+    """A product-relative path, beside the deployment file that names it."""
+    folder = deployment.deploy.source.config.parent
+    return config.parent / PurePosixPath(relative(path)).relative_to(folder)
+
+
 def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     """Where an agent's own config, beside `config` in the same release, names a state or heartbeat file other than
     the one its `live` block backs up and watches. Two homes for one path drift apart silently: a backup or a
     health check then reads a file nobody writes, and still reports a sound result."""
-    folder = deployment.deploy.source.config.parent
-
-    def local(path: str) -> Path:
-        return config.parent / PurePosixPath(relative(path)).relative_to(folder)
-
     try:
         config = config.resolve()
         defaults = release_defaults(config, deployment)
@@ -160,9 +161,10 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     refusals: list[str] = []
     for name, agent in sorted(deployment.live.items()):
         try:
-            manifest = read_manifest(local(deployment.layout.manifest(name)).read_bytes(), name,
+            manifest = read_manifest(agent_path(config, deployment, deployment.layout.manifest(name)).read_bytes(), name,
                                      deployment.layout, defaults)
-            own = config_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot")).read_bytes())
+            own = config_document(agent_path(
+                config, deployment, text(mapping(manifest.get("slot"), "slot"), "config", "slot")).read_bytes())
             if defaults is not None:
                 own = with_defaults(defaults.config, own, name)
         except (OSError, ValueError, yaml.YAMLError) as error:
