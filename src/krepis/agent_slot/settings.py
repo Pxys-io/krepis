@@ -405,9 +405,9 @@ class AgentSlot(StrictModel):
     @field_validator("secrets", mode="before")
     @classmethod
     def _slot_secrets(cls, value: object) -> object:
-        from .slot import _secrets
+        from .slot import manifest_secrets
 
-        _secrets(value, "slot.secrets", {})
+        manifest_secrets(value, "slot.secrets", {})
         return value
 
     @field_validator("env", mode="before")
@@ -418,7 +418,7 @@ class AgentSlot(StrictModel):
         if not isinstance(value, dict) or not all(isinstance(key, str) and isinstance(item, str)
                                                    for key, item in cast(dict[object, object], value).items()):
             raise ValueError("slot.env must map names to strings")
-        return value
+        return cast(dict[str, str], value)
 
 
 class AgentImage(StrictModel):
@@ -480,9 +480,9 @@ class AgentLive(StrictModel):
     @field_validator("secrets", mode="before")
     @classmethod
     def _live_secrets(cls, value: object) -> object:
-        from .slot import _secrets
+        from .slot import manifest_secrets
 
-        _secrets(value, "live.secrets", {})
+        manifest_secrets(value, "live.secrets", {})
         return value
 
 
