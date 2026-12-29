@@ -36,7 +36,7 @@ from krepis.session_dlp import DLPVerdict, redact_request
 from .plan_line import PlanLine
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import CLAUDE_PLAN, PLAN_CALLERS, PLAN_USAGE, PLANS, PlanUsage
+from .settings import CLAUDE_PLAN, PLAN_CALLERS, PLAN_USAGE, PLANS, WEB_SEARCH_CALLERS as WEB_SEARCH_ENV, PlanUsage
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
@@ -51,10 +51,30 @@ SCANNED = ORDINARY | {"/backend-api/codex/responses"}
 CLAUDE_CODES = "/anthropic/v1/messages"
 #: By plan, the names of the keys that may use it.
 CALLERS: dict[str, list[str]] = json.loads(os.environ.get(PLAN_CALLERS, "{}"))
+#: The keys that may call the web search tool, in service only while the config names them.
+_INITIAL_SEARCH_CALLERS: list[str] = json.loads(os.environ.get(WEB_SEARCH_ENV, "[]"))
+SEARCH_CALLERS: list[str] = _INITIAL_SEARCH_CALLERS
+WEB_SEARCH_CALLERS: list[str] = _INITIAL_SEARCH_CALLERS
+WEB_SEARCH: list[str] = _INITIAL_SEARCH_CALLERS
+
+
+def _search_callers() -> Sequence[str]:
+    for callers in (SEARCH_CALLERS, WEB_SEARCH_CALLERS, WEB_SEARCH):
+        if callers is not _INITIAL_SEARCH_CALLERS:
+            return callers
+    return SEARCH_CALLERS
 #: Anthropic lets a plan pay for its own Claude Code program alone. An API key would be billed, past the registry.
 PLAN_SIGN_IN = re.compile(rb"Bearer sk-ant-oat[\w-]+")
 CLAUDE_CODE = b"claude-cli/"
 NOT_THE_PLAN = "this route takes only Claude Code with a Claude plan's sign-in, for the callers in the router's config"
+NOT_THE_SEARCH = "this route takes only the web search tool, for the callers in the router's config"
+SEARCH = "/v1/search"
+SEARCH_TOOL = "web"
+SEARCH_FIELDS = frozenset({"search_tool_name", "query", "max_results", "search_domain_filter", "topic"})
+#: What litellm puts in the body before the hook runs, beside what the caller sent.
+SEARCH_ADDED = frozenset({"model", "custom_llm_provider", "metadata", "litellm_metadata", "proxy_server_request",
+                          "secret_fields", "litellm_call_id", "litellm_logging_obj", "user", "headers", "organization",
+                          "timeout", "stream_timeout", "ttl", "api_version", "litellm_params"})
 PLAN_BY_AGENT = "a model of a plan works only through krepis-agent"
 MODELS = "/v1/models"
 LINE = PlanLine(PlanUsage.model_validate_json(os.environ[PLAN_USAGE])) if PLAN_USAGE in os.environ else None
@@ -115,6 +135,9 @@ def _plan_of(name: str) -> str | None:
 
 #: Where the failure hook leaves the request's error, for the gate.
 FINAL: ContextVar[list[Exception]] = ContextVar("final")
+#: The caller's search body before litellm adds its own fields.
+_NO_BODY = object()
+RAW_BODY: ContextVar[object] = ContextVar("raw_body", default=_NO_BODY)
 
 
 def _with_error_kind(send: Send) -> Send:
@@ -125,7 +148,9 @@ def _with_error_kind(send: Send) -> Send:
 
     async def sent(message: MutableMapping[str, object]) -> None:
         if message["type"] == "http.response.start" and (status := cast(int, message["status"])) >= 400:
-            if status == 408 or status >= 500:
+            if status in {432, 433}:
+                message["status"] = 402
+            elif status == 408 or status >= 500:
                 message["status"] = 503
             elif final and _no_credit(status, final[-1]):
                 message["status"] = 402
@@ -149,6 +174,29 @@ async def _with_plan_usage(send: Send, line: PlanLine) -> Send:
     return sent
 
 
+async def _read_body(receive: Receive) -> tuple[object, Receive]:
+    """Read the request's JSON body and give it back to the app. Only used for the search route."""
+    messages: list[Scope] = []
+    while True:
+        message = await receive()
+        messages.append(message)
+        if message.get("type") != "http.request" or not message.get("more_body"):
+            break
+    body = b"".join(cast(bytes, message.get("body") or b"")
+                     for message in messages if message.get("type") == "http.request")
+    try:
+        parsed = json.loads(body) if body else _NO_BODY
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = _NO_BODY
+
+    async def replay() -> Scope:
+        if messages:
+            return messages.pop(0)
+        return await receive()
+
+    return parsed, replay
+
+
 class _Gate:
     """Serve reads, administration and the scanned routes only. A read that litellm would pass on to a
     provider still meets the hook, which refuses its route."""
@@ -164,7 +212,11 @@ class _Gate:
             return await self.app(scope, receive, send)
         headers = cast("list[tuple[bytes, bytes]]", scope["headers"])
         kinds = [value for name, value in headers if name.lower() == b"content-type"]
-        if path == CLAUDE_CODES and CLAUDE_PLAN in CALLERS:
+        search_path = path == SEARCH or path.startswith(SEARCH + "/") or path == "/search" or path.startswith("/search/")
+        if search_path:
+            served = bool(_search_callers()) and path == SEARCH and scope["method"] == "POST"
+            message = NOT_THE_SEARCH
+        elif path == CLAUDE_CODES and CLAUDE_PLAN in CALLERS:
             served, message = scope["method"] == "POST" and _from_claude_code(headers), NOT_THE_PLAN
         else:
             served, message = (scope["method"] in {"GET", "HEAD", "OPTIONS"} or path in SCANNED
@@ -176,6 +228,15 @@ class _Gate:
         else:
             if path == MODELS and LINE:
                 send = await _with_plan_usage(send, LINE)
+            if path == SEARCH:
+                raw = _NO_BODY
+                if callable(receive):
+                    raw, receive = await _read_body(receive)
+                token = RAW_BODY.set(raw)
+                try:
+                    return await self.app(scope, receive, _with_error_kind(send))
+                finally:
+                    RAW_BODY.reset(token)
             return await self.app(scope, receive, _with_error_kind(send) if path in ORDINARY else send)
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
         await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
@@ -243,9 +304,26 @@ def _no_credit(status: int, error: Exception) -> bool:
     only in the code of its answer. litellm writes a fallback's error behind the first one's, which has the status."""
     if isinstance(error, BudgetExceededError) or isinstance(error, ProxyException) and error.type == "budget_exceeded":
         return True
+    if any(getattr(place, "status_code", None) in {432, 433} for place in (error, getattr(error, "response", None))):
+        return True
     body = getattr(error, "body", None)
     code = cast("Mapping[str, object]", body).get("code") if isinstance(body, Mapping) else None
     return out_of_credit(status, f"{code} {split_fallback_noise(str(error))[0]}")
+
+
+def _check_search(data: dict[str, object]) -> None:
+    raw = RAW_BODY.get()
+    if raw is _NO_BODY:
+        body: Mapping[str, object] = {name: value for name, value in data.items()
+                                      if name not in SEARCH_ADDED or name == "model" and value != SEARCH_TOOL}
+    elif isinstance(raw, Mapping):
+        body = cast("Mapping[str, object]", raw)
+    else:
+        raise Refusal(400, "a search body must be a JSON object")
+    if not set(body) <= SEARCH_FIELDS:
+        raise Refusal(400, "a search takes only search_tool_name, query, max_results, search_domain_filter and topic")
+    if body.get("search_tool_name") != SEARCH_TOOL:
+        raise Refusal(400, "a search uses only the web tool")
 
 
 class Scan(CustomLogger):
@@ -265,7 +343,11 @@ class Scan(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache,
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
         route = user_api_key_dict.request_route
-        if route == CLAUDE_CODES and CLAUDE_PLAN in CALLERS:
+        if route == SEARCH:
+            if user_api_key_dict.key_alias not in _search_callers():
+                raise Refusal(403, NOT_THE_SEARCH)
+            _check_search(data)
+        elif route == CLAUDE_CODES and CLAUDE_PLAN in CALLERS:
             if user_api_key_dict.key_alias not in CALLERS[CLAUDE_PLAN]:
                 raise Refusal(403, NOT_THE_PLAN)
         elif route not in SCANNED and route != CODEX_MODELS:
@@ -276,7 +358,7 @@ class Scan(CustomLogger):
         # A caller can put user_api_key_hash in the provider's metadata too.
         block = None
         if call_type != "pass_through_endpoint":
-            block = "litellm_metadata" if route in SEPARATE_METADATA else "metadata"
+            block = "litellm_metadata" if route in SEPARATE_METADATA or route == SEARCH and "litellm_metadata" in data else "metadata"
         started = time.monotonic()
         try:
             verdict = await asyncio.wait_for(

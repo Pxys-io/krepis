@@ -33,8 +33,10 @@ PLAN = "sk-ant-oat01-" + "smoke-login"
 CLAUDE_CODE = {"Authorization": f"Bearer {PLAN}", "x-litellm-api-key": "sk-smoke-master",
                "User-Agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "oauth-2025-04-20,smoke"}
 START = ("import os, sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
-         " codex.CHATGPT_API_BASE = os.environ['ANTHROPIC_API_BASE'] = sys.argv.pop(1);"
-         " import krepis.router_host.request_scan as scan; scan.CALLERS = {plan: [None if name == 'smoke' else name for name in names] for plan, names in scan.CALLERS.items()}; from litellm.proxy.proxy_cli import run_server; run_server()")
+         " codex.CHATGPT_API_BASE = os.environ['ANTHROPIC_API_BASE'] = os.environ['TAVILY_API_BASE'] = sys.argv.pop(1);"
+         " import krepis.router_host.request_scan as scan; scan.CALLERS = {plan: [None if name == 'smoke' else name for name in names] for plan, names in scan.CALLERS.items()};"
+         " scan.SEARCH_CALLERS = [None if name == 'smoke' else name for name in scan.SEARCH_CALLERS];"
+         " from litellm.proxy.proxy_cli import run_server; run_server()")
 ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "created_at": 1, "status": "completed",
           "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
           "output": [], "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}], "tools": [],
@@ -55,6 +57,7 @@ MESSAGES = {"model": "one", "max_tokens": 9, "system": SAID, "messages": [
     {"role": "user", "content": [{"type": "text", "text": SAID}]}]}
 RESPONSES = {"model": "one", "instructions": SAID, "input": [
     {"role": "user", "content": [{"type": "input_text", "text": SAID}]}]}
+SEARCH = {"search_tool_name": "web", "query": SAID, "max_results": 3}
 SENT = [("/v1/chat/completions", CHAT, MASTER, 4), ("/v1/messages", MESSAGES, MASTER, 2),
         ("/v1/responses", RESPONSES, MASTER, 2), ("/v1/embeddings", {"model": "one", "input": [SAID]}, MASTER, 1),
         ("/backend-api/codex/responses", RESPONSES | {"model": "m"}, CHATGPT, 2),
@@ -62,7 +65,8 @@ SENT = [("/v1/chat/completions", CHAT, MASTER, 4), ("/v1/messages", MESSAGES, MA
 #: A field that can't change, routes that never call the hook, and routes that send a body litellm does not decode.
 REFUSED = [("/v1/chat/completions", {"model": "one", "messages": [{"role": "tool", "tool_call_id": SECRET, "content": ""}]}, 400),
            ("/v1/messages/count_tokens", MESSAGES, 403), ("/v1/responses/input_tokens", RESPONSES, 403),
-           ("/openai/v1/chat/completions", CHAT, 403), ("/anthropic/v1/messages", MESSAGES, 403)]
+           ("/openai/v1/chat/completions", CHAT, 403), ("/anthropic/v1/messages", MESSAGES, 403),
+           ("/v1/search", SEARCH, 403), ("/search", SEARCH, 403), ("/v1/search/web", SEARCH, 403)]
 #: Bodies that litellm sends on without showing them to the hook, by what the caller calls them.
 FORM = b'--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n' + SECRET.encode() + b"\r\n--b--\r\n"
 FORMS = [(b"multipart/form-data; boundary=b", b"a"), (b"multipart/form-data; boundary=b", b'a"; filename="a.txt'),
@@ -78,9 +82,10 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         arrived.append({name.lower(): value for name, value in self.headers.items()})
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
-        if failing and json.loads(received[-1])["model"] == failing:
+        body = json.loads(received[-1])
+        if failing and body.get("model") == failing:
             return self.send_error(500)
-        empty = json.loads(received[-1]).get("model") == "empty" if provider_status != 200 else False
+        empty = body.get("model") == "empty" if provider_status != 200 else False
         if provider_status != 200:
             code = "insufficient_quota" if empty else "fixture"  # OpenAI's message does not hold the code
             text = json.dumps({"error": {"message": "fixture failure", "type": code, "code": code}}).encode()
@@ -89,6 +94,14 @@ class Provider(BaseHTTPRequestHandler):
             self.send_header("content-length", str(len(text)))
             if provider_status == 429 and not empty:
                 self.send_header("retry-after", "30")
+            self.end_headers()
+            self.wfile.write(text)
+            return
+        if self.path.rstrip("/").endswith("/search"):
+            text = json.dumps({"results": [{"title": "t", "url": "http://example.com", "content": "ok"}]}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(text)))
             self.end_headers()
             self.wfile.write(text)
             return
@@ -162,6 +175,7 @@ with tempfile.TemporaryDirectory() as folder:
     for name in ("rpm.json", "settings.json"):
         (root / name).write_text("{}")
     router, address = start(root, {})
+    check("search_tools" not in yaml.safe_load((root / "litellm_config.yaml").read_text()), "no search tool without the setting")
     for path, body, headers, secrets in SENT:
         data = json.dumps(body).encode()
         received.clear()
@@ -231,6 +245,39 @@ with tempfile.TemporaryDirectory() as folder:
         requests.post(f"{address}/v1/chat/completions", json={"model": name, **ask}, headers=MASTER, timeout=60)
     check(received and not any(f'"{name}"' in body for body in received for name in ("two", "three")),
           "a deployment's id is no way past the budget")
+    router.terminate()
+    router.wait()
+    router, address = start(root, {}, web_search={"provider": "tavily", "key": "/x/tavily", "callers": ["another"]})
+    received.clear()
+    status = requests.post(f"{address}/v1/search", headers=MASTER, json=SEARCH, timeout=60).status_code
+    check(status == 403 and not received, f"a caller not named for web search: {status}")
+    router.terminate()
+    router.wait()
+    router, address = start(root, {}, web_search={"provider": "tavily", "key": "/x/tavily", "callers": ["smoke"]})
+    config_text = (root / "litellm_config.yaml").read_text()
+    tools = yaml.safe_load(config_text).get("search_tools")
+    check(tools == [{"search_tool_name": "web",
+                     "litellm_params": {"search_provider": "tavily", "api_key": "os.environ/KREPIS_UPSTREAM_KEY_TAVILY"}}],
+          f"one web search tool, with no key in the file: {tools}")
+    check("sk-smoke-master" not in config_text, "the search key is not in the config")
+    received.clear()
+    answer = requests.post(f"{address}/v1/search", headers=MASTER, json=SEARCH, timeout=60)
+    check(answer.ok and len(received) == 1 and SECRET not in received[0] and "[proxy-redacted:" in received[0],
+          "a web search is redacted and sent")
+    for path in "/search", "/v1/search/web", "/search/web":
+        received.clear()
+        status = requests.post(address + path, headers=MASTER, json=SEARCH, timeout=60).status_code
+        check(status == 403 and not received, f"{path} is not served: {status}")
+    for bad in ({**SEARCH, "include_domains": ["example.com"]}, {**SEARCH, "search_tool_name": "other"}):
+        received.clear()
+        status = requests.post(f"{address}/v1/search", headers=MASTER, json=bad, timeout=60).status_code
+        check(status == 400 and not received, f"a search body outside the tool: {status}")
+    for provider_status, expected in ((432, 402), (433, 402)):
+        received.clear()
+        answer = requests.post(f"{address}/v1/search", headers=MASTER, json=SEARCH, timeout=60)
+        check(answer.status_code == expected and len(received) == 1,
+              f"a search provider {provider_status} becomes {expected}: {answer.status_code}")
+    provider_status = 200
     router.terminate()
     router.wait()
     router, address = start(root, {"KREPIS_DLP_DISABLED": "1"})

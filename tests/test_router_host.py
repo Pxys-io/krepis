@@ -1166,3 +1166,176 @@ def test_an_error_has_the_status_of_its_kind_on_every_ordinary_route(
     scope: Any = {"type": "http", "method": "POST", "path": route, "headers": []}
     asyncio.run(request_scan._Gate(app)(scope, cast("Any", None), send))
     assert (seen[0]["status"], dict(seen[0]["headers"]).get(b"retry-after")) == (sent[0], sent[1] and sent[1].encode())
+
+
+SEARCH = {"provider": "tavily", "key": "/example/search", "callers": ["builder", "other"]}
+
+
+def test_a_web_search_is_one_tool_for_the_named_callers(tmp_path: Path) -> None:
+    from krepis.router_host.settings import WEB_SEARCH_CALLERS
+
+    off_config = release(tmp_path / "off")
+    on_config = release(tmp_path / "on", _set("router", web_search=SEARCH))
+    off, off_folder = loaded(off_config)
+    on, on_folder = loaded(on_config)
+    assert "search_tools" not in yaml.safe_load(host.proxy_config(off, off_folder))
+    generated = yaml.safe_load(host.proxy_config(on, on_folder))
+    assert generated["search_tools"] == [{
+        "search_tool_name": "web",
+        "litellm_params": {"search_provider": "tavily", "api_key": "os.environ/KREPIS_UPSTREAM_KEY_TAVILY"},
+    }]
+    assert json.loads(host._litellm_environment(on)[WEB_SEARCH_CALLERS]) == ["builder", "other"]
+    assert WEB_SEARCH_CALLERS not in host._litellm_environment(off)
+    assert "search_tools" not in yaml.safe_load(host.proxy_config(on, on_folder, without=["tavily"]))
+
+
+@pytest.mark.parametrize(("web_search", "scan", "problem"), [
+    ({**SEARCH, "provider": "other"}, True, "provider"),
+    ({**SEARCH, "callers": []}, True, "callers"),
+    (SEARCH, False, "web_search_needs_scan_requests"),
+])
+def test_a_web_search_is_validated_before_it_is_served(
+    tmp_path: Path, web_search: dict[str, object], scan: bool, problem: str,
+) -> None:
+    config = release(tmp_path, _set("router", scan_requests=scan, web_search=web_search))
+    with pytest.raises(ValueError, match=problem):
+        Deployment.load(config)
+
+
+def test_a_search_without_its_key_keeps_the_router_and_omits_the_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    calls: Calls = []
+
+    def fetch(name: str) -> str:
+        if name == "/example/search":
+            raise KeyError("LEAKED")
+        return MASTER_KEY
+
+    with pytest.raises(Exec):
+        host.serve(*loaded(release(tmp_path, _set("router", web_search=SEARCH))), fetch=fetch, execve=capture_exec(calls))
+    text, err = (tmp_path / "litellm_config.yaml").read_text(), capsys.readouterr().err
+    assert "search_tools" not in yaml.safe_load(text)
+    assert calls[0][2].get(host.upstream_key_name("tavily")) is None
+    assert "LEAKED" not in err
+    [line] = [json.loads(line) for line in err.splitlines() if "resolve_search_key" in line]
+    assert (line["target"], line["outcome"]) == ("tavily", "not_served")
+
+
+def test_a_release_whose_search_key_is_missing_is_never_activated(
+    tmp_path: Path, programs: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    programs(litellm=0, python=0)
+
+    def fetch(name: str, region: str) -> str:
+        if name == "/example/search":
+            raise KeyError("LEAKED")
+        return PROVIDER_KEY
+
+    monkeypatch.setattr(host, "ssm_secret", fetch)
+    assert main(["qualify", "--config", str(release(tmp_path, _set("router", web_search=SEARCH)))]) == 1
+    err = capfd.readouterr().err
+    assert "no key for tavily" in err and "LEAKED" not in err
+
+
+@pytest.mark.parametrize(("callers", "method", "path", "served"), [
+    (["builder"], "POST", "/v1/search", True),
+    (["builder"], "GET", "/v1/search", False),
+    (["builder"], "POST", "/search", False),
+    (["builder"], "POST", "/v1/search/web", False),
+    (["builder"], "POST", "/search/web", False),
+    ([], "POST", "/v1/search", False),
+], ids=["named caller", "wrong method", "no version", "named tool", "named tool without version", "no callers"])
+def test_only_post_v1_search_for_a_named_caller_is_served(
+    monkeypatch: pytest.MonkeyPatch, callers: list[str], method: str, path: str, served: bool,
+) -> None:
+    from krepis.router_host import request_scan
+
+    monkeypatch.setattr(request_scan, "SEARCH_CALLERS", callers)
+    passed: list[object] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(scope: object, *_: object) -> None:
+        passed.append(scope)
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": method, "path": path, "headers": [(b"content-type", b"application/json")]}
+    asyncio.run(request_scan._Gate(app)(scope, cast("Any", None), send))
+    assert (bool(passed), [message["status"] for message in sent[:1]]) == ((True, []) if served else (False, [403]))
+
+
+@pytest.mark.parametrize(("body", "problem"), [
+    ({"search_tool_name": "web", "query": "hello", "max_results": 3, "search_domain_filter": ["example.com"],
+      "topic": "general"}, None),
+    ({"search_tool_name": "web", "query": "hello", "include_domains": ["example.com"]}, 400),
+    ({"search_tool_name": "other", "query": "hello"}, 400),
+    ({"query": "hello"}, 400),
+], ids=["allowed", "unknown field", "other tool", "no tool"])
+def test_a_search_body_names_only_the_web_tool_and_its_fields(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], problem: int | None,
+) -> None:
+    pytest.importorskip("litellm")
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_OK, DLPVerdict
+
+    monkeypatch.setattr(request_scan, "SEARCH_CALLERS", ["builder"])
+    monkeypatch.setattr(request_scan, "_redact", lambda data, _: DLPVerdict(DLP_OK, "", 0.0, 1.0))
+    key = SimpleNamespace(request_route="/v1/search", key_alias="builder")
+    ask = request_scan.scan.async_pre_call_hook(cast("Any", key), cast("Any", None), dict(body), "asearch")
+    if problem is None:
+        assert asyncio.run(ask) == body
+    else:
+        with pytest.raises(request_scan.Refusal) as refused:
+            asyncio.run(ask)
+        assert refused.value.status_code == problem
+
+
+def test_only_a_named_caller_uses_the_web_search_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("litellm")
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_OK, DLPVerdict
+
+    monkeypatch.setattr(request_scan, "SEARCH_CALLERS", ["builder"])
+    scanned: list[object] = []
+    monkeypatch.setattr(request_scan, "_redact",
+                        lambda data, _: scanned.append(data) or DLPVerdict(DLP_OK, "", 0.0, 1.0))
+    for alias, allowed in (("builder", True), ("other", False), (None, False)):
+        scanned.clear()
+        key = SimpleNamespace(request_route="/v1/search", key_alias=alias)
+        data: dict[str, object] = {"search_tool_name": "web", "query": "hello"}
+        ask = request_scan.scan.async_pre_call_hook(cast("Any", key), cast("Any", None), data, "asearch")
+        if allowed:
+            assert asyncio.run(ask) is data
+        else:
+            with pytest.raises(request_scan.Refusal) as refused:
+                asyncio.run(ask)
+            assert refused.value.status_code == 403 and not scanned
+
+
+@pytest.mark.parametrize(("error_status", "begun", "expected"), [
+    (432, 432, 402), (433, 433, 402), (432, 400, 402), (500, 500, 503), (408, 408, 503), (429, 429, 429),
+])
+def test_a_search_error_gets_the_status_of_its_kind(
+    monkeypatch: pytest.MonkeyPatch, error_status: int, begun: int, expected: int,
+) -> None:
+    pytest.importorskip("litellm")
+    from krepis.router_host import request_scan
+
+    monkeypatch.setattr(request_scan, "SEARCH_CALLERS", ["builder"])
+    seen: list[Any] = []
+
+    async def app(_scope: object, _receive: object, send: Any) -> None:
+        raised = Exception("provider says no")
+        vars(raised)["status_code"] = error_status
+        await request_scan.scan.async_post_call_failure_hook({}, raised, cast("Any", None))
+        await send({"type": "http.response.start", "status": begun, "headers": []})
+
+    async def send(message: Any) -> None:
+        seen.append(message)
+
+    scope: Any = {"type": "http", "method": "POST", "path": "/v1/search", "headers": []}
+    asyncio.run(request_scan._Gate(app)(scope, cast("Any", None), send))
+    assert seen[0]["status"] == expected

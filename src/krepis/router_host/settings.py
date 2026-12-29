@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, TypeVar
+from typing import Annotated, Literal, TypeVar
 
 from pydantic import (
     BeforeValidator,
@@ -36,10 +36,13 @@ PLAN_MODEL = "-plan"
 PLAN_CALLERS = "KREPIS_PLAN_CALLERS"
 #: The variable that gives request_scan the setting `plan_usage`.
 PLAN_USAGE = "KREPIS_PLAN_USAGE"
+#: The variable that tells request_scan which router keys may call the web search tool.
+WEB_SEARCH_CALLERS = "KREPIS_WEB_SEARCH_CALLERS"
+SEARCH_CALLERS = WEB_SEARCH_CALLERS
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
-                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", PLAN_CALLERS, PLAN_USAGE,
+                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", PLAN_CALLERS, PLAN_USAGE, WEB_SEARCH_CALLERS,
                           "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
 #: Starts the name of every variable that holds a provider's key. Not the provider's usual name: with
 #: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
@@ -113,6 +116,15 @@ class Listen(StrictModel):
     port: Annotated[int, Field(strict=True, ge=1, le=65535)]
 
 
+class WebSearch(StrictModel):
+    """One web search tool that litellm offers to the router keys named here."""
+
+    provider: Literal["tavily"] = Field(description="The search provider whose API litellm calls.")
+    key: ParameterName = Field(description="SSM name of the search provider's key.")
+    callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
+        min_length=1, description="Names of the router keys that may call the web search tool.")
+
+
 class PlanUsage(StrictModel):
     """Where to read how much of each subscription is used, and how much may be. See plan_line."""
 
@@ -145,6 +157,8 @@ class Router(StrictModel):
         " Codex's own route is open to each key that brings a ChatGPT sign-in, with or without this.")
     plan_usage: Annotated[PlanUsage | None, Filled] = Field(
         default=None, description="Without it the model list says nothing about the use of a plan, and no plan has a line.")
+    web_search: Annotated[WebSearch | None, Filled] = Field(
+        default=None, description="One web search tool for the router keys that it names.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
 
     @field_validator("environment")
@@ -183,6 +197,8 @@ class Router(StrictModel):
             raise PydanticCustomError("plan_needs_scan_requests", "a plan's callers need scan_requests: true")
         if self.plan_usage and not self.scan_requests:
             raise PydanticCustomError("plan_usage_needs_scan_requests", "plan_usage needs scan_requests: true")
+        if self.web_search and not self.scan_requests:
+            raise PydanticCustomError("web_search_needs_scan_requests", "a web search's callers need scan_requests: true")
         if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
             raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.

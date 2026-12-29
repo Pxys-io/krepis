@@ -53,7 +53,7 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, PLAN_MODEL, PLAN_USAGE, PLANS, UPSTREAM_KEY, Router
+from .settings import PLAN_CALLERS, PLAN_MODEL, PLAN_USAGE, PLANS, UPSTREAM_KEY, WEB_SEARCH_CALLERS, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -65,6 +65,7 @@ READY_POLL_S = 1.0
 FOLDER = "KREPIS_ROUTER_FOLDER"
 #: litellm imports it by name; it can't be imported here, because only litellm's environment has litellm.
 SCAN = "krepis.router_host.request_scan"
+SEARCH_TOOL = "web"
 REPORT_TIMEOUT_S = 30
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
@@ -264,10 +265,19 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
         folder / inputs.registry, git_sha="", registry_source="release",
         upstreams={host: (upstream.address, None if host in without else upstream_key_name(host))
                    for host, upstream in router.upstreams.items()})
-    keys = {f"os.environ/{name}" for name in (*_litellm_environment(router), *map(upstream_key_name, router.upstreams))}
+    search_key = upstream_key_name(router.web_search.provider) if router.web_search else None
+    keys = {f"os.environ/{name}" for name in (
+        *_litellm_environment(router), *map(upstream_key_name, router.upstreams), *([search_key] if search_key else []))}
     deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
+    if router.web_search and "web_search" not in without and router.web_search.provider not in without:
+        search_api_key = f"os.environ/{search_key}"
+        if search_api_key not in keys:
+            raise Refused("the search tool takes its key from a variable that the router does not set")
+        config["search_tools"] = [{"search_tool_name": SEARCH_TOOL,
+                                   "litellm_params": {"search_provider": router.web_search.provider,
+                                                      "api_key": search_api_key}}]
     _limit_spend(router, config)
     served = cast("list[dict[str, object]]", config["model_list"])
     offered = _name_models(folder / inputs.registry, served, router.plan_callers)
@@ -289,6 +299,7 @@ def _litellm_environment(router: Router) -> dict[str, str]:
         "AWS_DEFAULT_REGION": router.region,
         **({PLAN_CALLERS: json.dumps(router.plan_callers)} if router.plan_callers else {}),
         **({PLAN_USAGE: router.plan_usage.model_dump_json()} if router.plan_usage else {}),
+        **({WEB_SEARCH_CALLERS: json.dumps(router.web_search.callers)} if router.web_search else {}),
     }
 
 
@@ -326,8 +337,8 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
 
 
 def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[dict[str, str], list[str]]:
-    """The providers' keys by variable, and the hosts that have none. One provider's key must not decide
-    whether the others are served, so nothing is raised here."""
+    """The providers' and web search's keys by variable, and the hosts that have none. One provider's key must not
+    decide whether the others are served, so nothing is raised here."""
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for host, upstream in router.upstreams.items():
@@ -341,6 +352,18 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
         else:
             missing.append(host)
             log("resolve_upstream_key", host, "not_served", reason=reason)
+    if router.web_search:
+        provider = router.web_search.provider
+        try:
+            value, reason = fetch(router.web_search.key).strip(), "empty"
+        except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
+            value, reason = "", failure(error)
+        if value:
+            resolved[upstream_key_name(provider)] = value
+            log("resolve_search_key", provider, "ok")
+        else:
+            missing.append(provider)
+            log("resolve_search_key", provider, "not_served", reason=reason)
     return resolved, missing
 
 
