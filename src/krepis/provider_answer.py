@@ -12,6 +12,8 @@ import json
 import urllib.error
 import urllib.request
 
+from krepis.llm_errors import split_fallback_noise
+
 __all__ = ["OUT_OF_CREDIT", "MAYBE_OUT_OF_CREDIT", "out_of_credit", "classify", "ask"]
 
 #: Phrases that only mean an empty account.
@@ -61,8 +63,11 @@ def classify(status: int, body: str) -> str:
     A whole HTML page, or the opening of one, means the URL reached something
     that is not the model's API; a ``404`` whose body is a page is that, not a
     model that is not served.
+
+    What LiteLLM adds about its fallbacks is left out: it says how another model failed.
     """
-    text = (body or "").casefold()
+    body = split_fallback_noise(body or "")[0]
+    text = body.casefold()
     if status == 200:
         return "servable"
     if status == 0:
@@ -79,7 +84,7 @@ def classify(status: int, body: str) -> str:
         return "route_unconfigured"
     if status == 429:
         return "cooled_down"
-    head = (body or "").lstrip()[:200].casefold()
+    head = body.lstrip()[:200].casefold()
     if any(phrase in head for phrase in ("<!doctype", "<html", "<?xml", "<head", "<body")):
         return "wrong_path"
     if status == 404:

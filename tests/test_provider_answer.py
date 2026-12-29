@@ -53,6 +53,7 @@ def test_a_rate_limit_is_not_an_empty_account(status, message, reason):
     (401, "<!DOCTYPE html><html><body>login</body></html>", "unauthorized"),
     (400, "unknown upstream host: example.net", "route_unconfigured"),
     (429, '{"error": {"message": "rate limit reached"}}', "cooled_down"),
+    (429, '{"error": {"message": "rate limit reached. Received Model Group=a\\nError doing the fallback: insufficient_quota"}}', "cooled_down"),
     (500, "\n\n  <html><body>proxy error</body></html>", "wrong_path"),
     (404, "<!DOCTYPE html><html><body>not found</body></html>", "wrong_path"),
     (404, '{"error": {"message": "model not found"}}', "not_served"),
