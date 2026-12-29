@@ -454,7 +454,9 @@ def test_swap_restarts_stopped_live_unit_when_release_unchanged(tmp_path, settin
     assert systemd.active and ["podman", "pull"] not in systemd.calls
 
 
-def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_folder(tmp_path, settings, deployment):
+def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_folder(tmp_path, settings, deployment,
+                                                                                       monkeypatch):
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
     systemd, release = Systemd(local=True), "rel:" + "b" * 64
     deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
     runtime = box(tmp_path, settings, deployment, systemd)
@@ -472,6 +474,104 @@ def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_f
     systemd.active = False
     with pytest.raises(swap.Refused, match=f"^{swap.LIVE_UNIT_NOT_RUNNING}$"):
         runtime.ensure_running(PIN)
+
+
+def test_going_back_to_a_release_from_a_host_with_another_account_number(tmp_path, settings, deployment,
+                                                                          monkeypatch):
+    key = "rel:" + "a" * 64
+    root = tmp_path / "root"
+    release_dir = swap.release_dir(root, key)
+    (release_dir / "jobs").mkdir(parents=True)
+    unit_name = Path(deployment.quadlet_path).name
+    unit = live.quadlet(PIN.reference, uid=40, gid=42, memory_max=1, tasks_max=1,
+                        config=release_dir / "config.json", role=release_dir / "role",
+                        deployment=deployment, umount=settings.umount, image_spec=release_dir / "image.json")
+    (release_dir / unit_name).write_text(unit)
+    swap.atomic_json(release_dir / "secrets.json", {
+        "dir": deployment.credential_dir, "uid": 40, "gid": 42, "region": settings.region,
+        "mount": settings.mount, "parameters": {"TOKEN": "/example/token"}})
+    swap.atomic_json(release_dir / "image.json", {
+        "pin": PIN.model_dump(), "podman": settings.podman, "cosign": settings.cosign,
+        "cache": str(tmp_path / "verified"),
+        "account": {"name": deployment.account, "uid": 40, "gid": 42}})
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=41, pw_gid=43))
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    systemd = Systemd(local=True)
+    runtime = live.BoxRuntime(root, tmp_path, agent=AGENT, settings=settings,
+                              deployment=deployment, run=systemd)
+    runtime.activate(key)
+    expected = "UserNS=auto:uidmapping=1000:41:1,gidmapping=1000:43:1"
+    assert expected in Path(deployment.quadlet_path).read_text()
+    assert expected in (release_dir / unit_name).read_text()
+    assert json.loads((release_dir / "secrets.json").read_text()) == {
+        "dir": deployment.credential_dir, "uid": 41, "gid": 43, "region": settings.region,
+        "mount": settings.mount, "parameters": {"TOKEN": "/example/token"}}
+    spec = json.loads((release_dir / "image.json").read_text())
+    assert spec["account"] == {"name": deployment.account, "uid": 41, "gid": 43}
+    assert spec["pin"] == PIN.model_dump()
+    assert [call[1] for call in systemd.calls] == ["stop", "daemon-reload", "is-failed", "start"]
+
+
+def test_a_moved_agent_is_repaired_with_the_numbers_of_its_new_host(tmp_path, settings, deployment, monkeypatch):
+    key = "rel:" + "b" * 64
+    root = tmp_path / "root"
+    release_dir = swap.release_dir(root, key)
+    (release_dir / "jobs").mkdir(parents=True)
+    unit_name = Path(deployment.quadlet_path).name
+    unit = live.quadlet(PIN.reference, uid=40, gid=42, memory_max=1, tasks_max=1,
+                        config=release_dir / "config.json", role=release_dir / "role",
+                        deployment=deployment, umount=settings.umount, image_spec=release_dir / "image.json")
+    (release_dir / unit_name).write_text(unit)
+    swap.atomic_json(release_dir / "secrets.json", {"dir": deployment.credential_dir, "uid": 40, "gid": 42})
+    swap.atomic_json(release_dir / "image.json", {
+        "pin": PIN.model_dump(), "account": {"name": deployment.account, "uid": 40, "gid": 42}})
+    Path(deployment.quadlet_path).write_text(unit)
+    swap.atomic_json(root / "pointer.json", {"current": key, "previous": None, "pending": False, "rejected": []})
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=41, pw_gid=43))
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    systemd = Systemd(local=True)
+    runtime = live.BoxRuntime(root, tmp_path, agent=AGENT, settings=settings,
+                              deployment=deployment, run=systemd)
+    assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTORED
+    expected = "UserNS=auto:uidmapping=1000:41:1,gidmapping=1000:43:1"
+    assert expected in Path(deployment.quadlet_path).read_text()
+    assert json.loads((release_dir / "secrets.json").read_text())["uid"] == 41
+    assert json.loads((release_dir / "image.json").read_text())["account"]["gid"] == 43
+
+
+def test_activate_with_unchanged_account_numbers_leaves_the_release_files_alone(tmp_path, settings, deployment,
+                                                                                 monkeypatch):
+    key = "rel:" + "c" * 64
+    root = tmp_path / "root"
+    release_dir = swap.release_dir(root, key)
+    (release_dir / "jobs").mkdir(parents=True)
+    unit_name = Path(deployment.quadlet_path).name
+    unit = live.quadlet(PIN.reference, uid=40, gid=42, memory_max=1, tasks_max=1,
+                        config=release_dir / "config.json", role=release_dir / "role",
+                        deployment=deployment, umount=settings.umount, image_spec=release_dir / "image.json")
+    (release_dir / unit_name).write_text(unit)
+    swap.atomic_json(release_dir / "secrets.json", {"uid": 40, "gid": 42, "dir": deployment.credential_dir})
+    swap.atomic_json(release_dir / "image.json", {
+        "pin": PIN.model_dump(), "account": {"name": deployment.account, "uid": 40, "gid": 42}})
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=40, pw_gid=42))
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    writes: list[Path] = []
+    atomic_text, atomic_json = live.atomic_text, swap.atomic_json
+
+    def record_text(path: Path, text: str) -> None:
+        writes.append(path)
+        atomic_text(path, text)
+
+    def record_json(path: Path, row: dict[str, object]) -> None:
+        writes.append(path)
+        atomic_json(path, row)
+
+    monkeypatch.setattr(live, "atomic_text", record_text)
+    monkeypatch.setattr(swap, "atomic_json", record_json)
+    runtime = live.BoxRuntime(root, tmp_path, agent=AGENT, settings=settings,
+                              deployment=deployment, run=Systemd(local=True))
+    runtime.activate(key)
+    assert not [path for path in writes if release_dir in path.parents]
 
 
 def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, settings, deployment):
