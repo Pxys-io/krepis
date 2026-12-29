@@ -51,18 +51,18 @@ def _known_plans(settings: RouterProbeSettings, key: str) -> set[str]:
 def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool) -> int:
     run_id = f"{settings.exec_context}/{run_stamp(datetime.now(timezone.utc))}"
     account = Account(logger, run_id, PLANS)
-    for attempt in range(2):
+
+    def read() -> tuple[set[str], str]:
         try:
-            known = _known_plans(settings, io.get_secret(settings.router_credential_secret))
+            return _known_plans(settings, io.get_secret(settings.router_credential_secret)), ""
         except Exception as exc:  # noqa: BLE001 - a failed read gives no verdict for any plan
-            known, reason = set(), cause(exc)
-        else:
-            reason = ""
-            if len(known) == len(PLANS):
-                break
-        if attempt == 0:
-            log_step(logger, "confirm", run_id=run_id, outcome="waiting", seconds=CONFIRM_AFTER_S)
-            time.sleep(CONFIRM_AFTER_S)
+            return set(), cause(exc)
+
+    known, reason = read()
+    if reason or len(known) != len(PLANS):
+        log_step(logger, "confirm", run_id=run_id, outcome="waiting", seconds=CONFIRM_AFTER_S)
+        time.sleep(CONFIRM_AFTER_S)
+        known, reason = read()
     for plan in PLANS:
         if reason:
             account.unmeasured(plan, reason)

@@ -121,8 +121,9 @@ def test_a_plan_that_recovers_on_confirmation_does_not_alert(probe: Probe) -> No
     probe.alert.assert_not_called()
 
 
-def test_confirmation_replaces_even_the_previously_known_plan(probe: Probe) -> None:
-    assert probe.run(answer(header(claude=None)), answer(header(chatgpt=None))) == 3
+@pytest.mark.parametrize("first", [answer(header(claude=None)), answer(status=503)], ids=["different-plan-unknown", "unreadable"])
+def test_only_plans_unknown_on_confirmation_alert(probe: Probe, first: requests.Response) -> None:
+    assert probe.run(first, answer(header(chatgpt=None))) == 3
     probe.check("error", {CHATGPT_PLAN})
     probe.told({CHATGPT_PLAN})
 
