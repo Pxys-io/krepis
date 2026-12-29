@@ -597,6 +597,52 @@ def test_activating_a_release_with_unchanged_account_numbers_writes_no_release_f
     assert unit_path.read_text() == unit
 
 
+def test_account_number_repair_keeps_the_release_container_ids(tmp_path, settings, deployment, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=42))
+    systemd, release = Systemd(local=True), "rel:" + "b" * 64
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units"), "image_uid": 2000})
+    runtime = box(tmp_path, settings, deployment, systemd)
+    staged = swap.release_dir(tmp_path, release)
+    staged.mkdir(parents=True)
+    unit = live.quadlet(PIN.reference, uid=40, gid=40, memory_max=1, tasks_max=1,
+                        config=tmp_path / "config.json", role=tmp_path / "role",
+                        deployment=deployment.model_copy(update={"image_uid": 1000}),
+                        umount=settings.umount, image_spec=tmp_path / "image.json")
+    (staged / Path(deployment.quadlet_path).name).write_text(unit)
+    runtime.activate(release)
+    expected = "UserNS=auto:uidmapping=1000:41:1,gidmapping=1000:42:1"
+    assert expected in Path(deployment.quadlet_path).read_text()
+    assert expected in (staged / Path(deployment.quadlet_path).name).read_text()
+
+
+def test_a_container_id_change_alone_does_not_rewrite_the_release(tmp_path, settings, deployment, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    systemd, release = Systemd(local=True), "rel:" + "b" * 64
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units"), "image_uid": 2000})
+    runtime = box(tmp_path, settings, deployment, systemd)
+    staged = swap.release_dir(tmp_path, release)
+    staged.mkdir(parents=True)
+    unit = live.quadlet(PIN.reference, uid=40, gid=41, memory_max=1, tasks_max=1,
+                        config=tmp_path / "config.json", role=tmp_path / "role",
+                        deployment=deployment.model_copy(update={"image_uid": 1000}),
+                        umount=settings.umount, image_spec=tmp_path / "image.json")
+    unit_path = staged / Path(deployment.quadlet_path).name
+    unit_path.write_text(unit)
+    swap.atomic_json(staged / "secrets.json", {"uid": 40, "gid": 41})
+    swap.atomic_json(staged / "image.json", {"account": {"name": AGENT, "uid": 40, "gid": 41}})
+    written: list[Path] = []
+    text, data = live.atomic_text, swap.atomic_json
+    monkeypatch.setattr(live, "atomic_text", lambda path, body: (written.append(path), text(path, body))[1])
+    monkeypatch.setattr(swap, "atomic_json", lambda path, row: (written.append(path), data(path, row))[1])
+    runtime.activate(release)
+    assert not any(path.parent == staged for path in written)
+    assert unit_path.read_text() == unit
+
+
 def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, settings, deployment):
     systemd = Systemd()
     assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED

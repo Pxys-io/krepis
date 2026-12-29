@@ -99,8 +99,26 @@ STOP_TIMEOUT_S = 30
 UNIT_STOP_TIMEOUT_S = STOP_TIMEOUT_S + 15
 
 
-def userns_line(deployment: LiveSettings, *, uid: int, gid: int) -> str:
-    return f"UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1"
+USERNS_MAPPING = re.compile(
+    r"^UserNS=auto:uidmapping=(\d+):(\d+):1,gidmapping=(\d+):(\d+):1$"
+)
+
+
+def userns_line(deployment: LiveSettings, *, uid: int, gid: int,
+                container_uid: int | None = None, container_gid: int | None = None) -> str:
+    image_uid = deployment.image_uid if container_uid is None else container_uid
+    image_gid = deployment.image_uid if container_gid is None else container_gid
+    return (f"UserNS=auto:uidmapping={image_uid}:{uid}:1,"
+            f"gidmapping={image_gid}:{gid}:1")
+
+
+def userns_ids(line: str) -> tuple[int, int, int, int] | None:
+    """The container uid, host uid, container gid and host gid in a `UserNS=` line."""
+    match = USERNS_MAPPING.fullmatch(line)
+    if match is None:
+        return None
+    container_uid, host_uid, container_gid, host_gid = (int(part) for part in match.groups())
+    return container_uid, host_uid, container_gid, host_gid
 
 
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
@@ -385,11 +403,16 @@ class BoxRuntime:
                 identity = pwd.getpwnam(self.deployment.account)
             except KeyError:
                 raise swap.Refused("the agent's account does not exist on this host") from None
-            expected = userns_line(self.deployment, uid=identity.pw_uid, gid=identity.pw_gid)
             current = next((line for line in unit.splitlines() if line.startswith("UserNS=")), None)
-            if current is not None and current != expected:
-                unit = re.sub(r"^UserNS=.*$", expected, unit, count=1, flags=re.M)
-                repair_unit = True
+            if current is not None:
+                mapping = userns_ids(current)
+                if mapping is None or mapping[1] != identity.pw_uid or mapping[3] != identity.pw_gid:
+                    container_uid = mapping[0] if mapping is not None else self.deployment.image_uid
+                    container_gid = mapping[2] if mapping is not None else self.deployment.image_uid
+                    expected = userns_line(self.deployment, uid=identity.pw_uid, gid=identity.pw_gid,
+                                           container_uid=container_uid, container_gid=container_gid)
+                    unit = re.sub(r"^UserNS=.*$", expected, unit, count=1, flags=re.M)
+                    repair_unit = True
             # Read both files before any repair is committed, so an unreadable one is never overwritten.
             secrets = _existing_object(folder / "secrets.json")
             if secrets is not None and (secrets.get("uid") != identity.pw_uid or secrets.get("gid") != identity.pw_gid):
@@ -504,7 +527,9 @@ class BoxRuntime:
                         identity = pwd.getpwnam(self.deployment.account)
                     except KeyError:
                         raise swap.Refused("the agent's account does not exist on this host") from None
-                    lost = current != userns_line(self.deployment, uid=identity.pw_uid, gid=identity.pw_gid)
+                    mapping = userns_ids(current)
+                    lost = (mapping is None or mapping[1] != identity.pw_uid
+                            or mapping[3] != identity.pw_gid)
             if lost:
                 self.activate(release)
             else:
