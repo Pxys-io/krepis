@@ -38,23 +38,6 @@ def object_file(path: Path) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
-def _existing_object(path: Path) -> dict[str, object] | None:
-    """An existing JSON object, None when absent; unreadable or invalid is refused, never replaced."""
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        raise swap.Refused(f"unreadable {path.name}: {type(error).__name__}") from None
-    try:
-        value: object = json_document(text)
-    except ValueError as error:
-        raise swap.Refused(f"unreadable {path.name}: {type(error).__name__}") from None
-    if not isinstance(value, dict):
-        raise swap.Refused(f"unreadable {path.name}: not an object")
-    return cast(dict[str, object], value)
-
-
 def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Settings, ref: str) -> None:
     """Verify that the benched image is present locally at the recorded digest (`Pull=never`)."""
     if not present(run, podman=settings.podman, reference=ref):
@@ -99,28 +82,6 @@ STOP_TIMEOUT_S = 30
 UNIT_STOP_TIMEOUT_S = STOP_TIMEOUT_S + 15
 
 
-USERNS_MAPPING = re.compile(
-    r"^UserNS=auto:uidmapping=(\d+):(\d+):1,gidmapping=(\d+):(\d+):1$"
-)
-
-
-def userns_line(deployment: LiveSettings, *, uid: int, gid: int,
-                container_uid: int | None = None, container_gid: int | None = None) -> str:
-    image_uid = deployment.image_uid if container_uid is None else container_uid
-    image_gid = deployment.image_uid if container_gid is None else container_gid
-    return (f"UserNS=auto:uidmapping={image_uid}:{uid}:1,"
-            f"gidmapping={image_gid}:{gid}:1")
-
-
-def userns_ids(line: str) -> tuple[int, int, int, int] | None:
-    """The container uid, host uid, container gid and host gid in a `UserNS=` line."""
-    match = USERNS_MAPPING.fullmatch(line)
-    if match is None:
-        return None
-    container_uid, host_uid, container_gid, host_gid = (int(part) for part in match.groups())
-    return container_uid, host_uid, container_gid, host_gid
-
-
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
             tasks_max: int, config: Path, role: Path, deployment: LiveSettings, umount: str,
             image_spec: Path, refs: Path | None = None, targets: list[str] | None = None,
@@ -162,7 +123,7 @@ StartLimitBurst=20
 Image={image}
 Pull=never
 ContainerName={deployment.container_name}
-{userns_line(deployment, uid=uid, gid=gid)}
+UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
@@ -392,39 +353,6 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
-        folder = None if release is None else swap.release_dir(self.root, release)
-        identity = None
-        repair_unit = repair_secrets = repair_image = False
-        secrets: dict[str, object] | None = None
-        spec: dict[str, object] | None = None
-        if release is not None:
-            assert folder is not None
-            try:
-                identity = pwd.getpwnam(self.deployment.account)
-            except KeyError:
-                raise swap.Refused("the agent's account does not exist on this host") from None
-            current = next((line for line in unit.splitlines() if line.startswith("UserNS=")), None)
-            if current is not None:
-                mapping = userns_ids(current)
-                if mapping is None or mapping[1] != identity.pw_uid or mapping[3] != identity.pw_gid:
-                    container_uid = mapping[0] if mapping is not None else self.deployment.image_uid
-                    container_gid = mapping[2] if mapping is not None else self.deployment.image_uid
-                    expected = userns_line(self.deployment, uid=identity.pw_uid, gid=identity.pw_gid,
-                                           container_uid=container_uid, container_gid=container_gid)
-                    unit = re.sub(r"^UserNS=.*$", expected, unit, count=1, flags=re.M)
-                    repair_unit = True
-            # Read both files before any repair is committed, so an unreadable one is never overwritten.
-            secrets = _existing_object(folder / "secrets.json")
-            if secrets is not None and (secrets.get("uid") != identity.pw_uid or secrets.get("gid") != identity.pw_gid):
-                secrets["uid"], secrets["gid"] = identity.pw_uid, identity.pw_gid
-                repair_secrets = True
-            spec = _existing_object(folder / "image.json")
-            account = spec.get("account") if spec is not None else None
-            if isinstance(account, dict):
-                account_row = cast(dict[str, object], account)
-                if account_row.get("uid") != identity.pw_uid or account_row.get("gid") != identity.pw_gid:
-                    account_row["uid"], account_row["gid"] = identity.pw_uid, identity.pw_gid
-                    repair_image = True
         # The retained bundle has no jobs; a release's timers are those it staged.
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
@@ -439,15 +367,6 @@ class BoxRuntime:
             atomic_text(Path(self.deployment.bundle_unit), unit)
             Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         else:
-            assert folder is not None and identity is not None
-            if repair_unit:
-                atomic_text(source, unit)
-            if repair_secrets:
-                assert secrets is not None
-                swap.atomic_json(folder / "secrets.json", secrets)
-            if repair_image:
-                assert spec is not None
-                swap.atomic_json(folder / "image.json", spec)
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
         for name, text in timers.items():
@@ -516,20 +435,8 @@ class BoxRuntime:
             return swap.LIVE_IMAGE_RESTORED if restored else None
         # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
         release = cast("str | None", swap.read_pointer(self.root).get("current"))
-        installed = Path(self.deployment.quadlet_path)
-        lost = release is not None and not installed.is_file()
+        lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
         try:
-            if release is not None and not lost:
-                current = next((line for line in installed.read_text().splitlines()
-                                if line.startswith("UserNS=")), None)
-                if current is not None:
-                    try:
-                        identity = pwd.getpwnam(self.deployment.account)
-                    except KeyError:
-                        raise swap.Refused("the agent's account does not exist on this host") from None
-                    mapping = userns_ids(current)
-                    lost = (mapping is None or mapping[1] != identity.pw_uid
-                            or mapping[3] != identity.pw_gid)
             if lost:
                 self.activate(release)
             else:
