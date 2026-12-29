@@ -23,11 +23,13 @@ OVERLOADED_STATUSES = frozenset({529})
 #: any three digits, so that a model id or token count is never read as a status.
 _STATUS_IN_TEXT_RE = re.compile(r"[Ee]rror code:\s*(\d{3})\b")
 
+#: Starts what :class:`PermanentContractError` says of the fallback.
+_ASIDE = "NOT THE CAUSE"
 #: LiteLLM appends the fallback's failure to the message of the original error. Its line end is a backslash and an n in a
 #: message that is still JSON, or was printed as part of a dict.
 _FALLBACK_NOISE_RE = re.compile(
     r"\n?(?:(?:\n|\\n)+LiteLLM: |Received Model Group=|Error doing the fallback:|"
-    r"Available Model Group Fallbacks=).*",
+    rf"Available Model Group Fallbacks=|{_ASIDE}).*",
     re.DOTALL,
 )
 
@@ -68,7 +70,7 @@ class PermanentContractError(RuntimeError):
         )
         if suppressed_fallback_error:
             message += (
-                "\n\nNOT THE CAUSE — a fallback was attempted before this "
+                f"\n\n{_ASIDE} — a fallback was attempted before this "
                 "classification could stop it, and reported: "
                 f"{suppressed_fallback_error}"
             )
@@ -115,7 +117,7 @@ def is_permanent_contract_error(exc: BaseException) -> bool:
 
 
 def split_fallback_noise(message: str) -> tuple[str, str]:
-    """Split a message from LiteLLM into ``(cause, fallback_text)``."""
+    """Split a message from LiteLLM, or of a :class:`PermanentContractError`, into ``(cause, fallback_text)``."""
     match = _FALLBACK_NOISE_RE.search(message)
     if not match:
         return message.strip(), ""

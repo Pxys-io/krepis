@@ -2,8 +2,7 @@
 
 One ``max_tokens=1`` completion per entry through the router's authenticated
 edge, with the probe's own consumer credential so its calls are attributable.
-The verdict is the HTTP answer, read by the same
-:func:`krepis.provider_answer.classify` the daily model probe uses
+The verdict is the HTTP answer, read by :func:`krepis.provider_answer.classify`
 (``servable``, ``unfunded``, ``maybe_unfunded``, ``unauthorized``, ``route_unconfigured``,
 ``wrong_path``, ``cooled_down``, ``not_served``, ``timeout``, ``unreachable``,
 ``dlp_blocked``, ``error``). A balance read cannot answer this: it is per
@@ -300,7 +299,8 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
     empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
     unknown = [str(g["group"]) for g in groups if not account.measured(f"group:{g['group']}")]
-    alone = {str(r["model"]): str(r["verdict"]) for r in results if r["model"] in pop.alone and r["verdict"] not in ("servable", "unfunded")}
+    alone = {str(r["model"]): str(r["verdict"]) for r in results if r["model"] in pop.alone
+             and (r["model"] in account.failing() or not account.measured(str(r["model"])))}
     record: dict[str, object] = {}
 
     def store() -> None:

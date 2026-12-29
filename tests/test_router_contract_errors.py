@@ -25,6 +25,7 @@ from krepis.llm_errors import (
     raise_if_permanent_contract_error,
     split_fallback_noise,
 )
+from krepis.model_probe import error_reason
 
 #: A message as litellm surfaces it, verbatim. Kept as a literal: the LAST
 #: clause is the one a reader takes away, and it is misleading.
@@ -87,6 +88,11 @@ class TestTheSurfacedCauseIsTheChampionsOwn:
             f"litellm.RateLimitError: OpenAIException - slow down{line_end * 2}LiteLLM: model group 'a' failed with the error above. "
             "Fallback to b also failed: litellm.RateLimitError: insufficient_quota"
         )[0] == "litellm.RateLimitError: OpenAIException - slow down"
+
+    def test_the_errors_own_note_of_the_fallback_is_split_off_too(self):
+        exc = as_permanent_contract_error(_StatusError(401, "invalid key\n\nLiteLLM: Fallback to b also failed: insufficient_quota"))
+        assert "insufficient_quota" in str(exc) and "insufficient_quota" not in split_fallback_noise(str(exc))[0]
+        assert error_reason(exc)[0] == "authentication_required"
 
     def test_the_error_leads_with_the_cause_and_labels_the_rest_not_the_cause(self):
         exc = as_permanent_contract_error(
