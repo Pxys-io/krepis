@@ -1675,6 +1675,14 @@ def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_
     ("88 PRs merged Dec 21–27.¹", "88 PRs merged 21–27 Dec.¹", True),
     ("88 PRs merged from December 21st to January 3rd.¹", "88 PRs merged 21-27 December.¹", True),
     ("88 PRs merged Dec 21–27.¹", "201 PRs merged 21–27 Dec.¹", False),
+    # sources_list_read_as_a_fact: "1." before a source's link once disagreed with a reply that had no list.
+    ("6 files changed.¹\n\nSources:\n1. https://example.com/pull/694",
+     "6 files changed, 60 lines added.¹\n\nSources: ¹ https://example.com/pull/694", True),
+    ("6 files changed.¹\nSources: 1. https://example.com/pull/694", "6 files changed.¹", True),
+    # Only a line that is nothing but a numbered link is left out: an answer or a date before a number is not.
+    ("88. All were merged this week.¹", "201 PRs merged this week.¹", False),
+    ("Dec 24 88. Dec 25 12.¹", "Dec 24 201. Dec 25 12.¹", False),
+    ("6 files changed.¹\nSources:\n1. https://example.com/pull/694", "7 files changed.¹", False),
 ])
 def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, mention, agrees, capsys):
     """Asked the same count by DM and by mention, Gen once answered 88 and 201: one was a wrong fact
