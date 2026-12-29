@@ -34,7 +34,16 @@ fn lines(name: &str, value: &Value, out: &mut String) {
     match value {
         Value::String(text) => out.extend(["\n", name, " = ", text]),
         Value::Array(list) => list.iter().for_each(|value| lines(name, value, out)),
-        Value::Object(fields) => fields.iter().for_each(|(name, value)| lines(name, value, out)),
+        Value::Object(fields) => {
+            // What only the model's maker can read, such as earlier thoughts: random text now and then looks like a key.
+            let sealed = match fields.get("type").and_then(Value::as_str) {
+                Some("thinking") => "signature",
+                Some("redacted_thinking") => "data",
+                _ => "encrypted_content",
+            };
+            let open = fields.iter().filter(|(name, _)| *name != sealed);
+            open.for_each(|(name, value)| lines(name, value, out));
+        }
         _ => {}
     }
 }
@@ -172,7 +181,10 @@ mod tests {
                 "{secret}"
             );
         }
-        // Codex names its session under a word such as key, and compresses.
+        // Each session that thinks sends its thoughts back, and Codex names its session under a word such as key.
+        let thoughts = json!({"input": [{"type": "reasoning", "encrypted_content": github}],
+            "messages": [{"content": [{"type": "thinking", "thinking": "", "signature": github}]}]});
+        assert_eq!(status(&app, thoughts.to_string(), None).await, 200);
         let session = concat!("019b6c1e-7d4a-", "7f31-9c52-3a8e6d0b1f47");
         let codex = json!({"prompt_cache_key": session, "input": "sort the list"});
         assert_eq!(status(&app, codex.to_string(), None).await, 200);
