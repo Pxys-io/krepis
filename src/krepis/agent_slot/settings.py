@@ -114,8 +114,8 @@ class OwnPageSettings(StrictModel):
     """The agent keeps a page of its own in the shared wiki: a scheduled job of its (`live.jobs`) writes it, and the
     hourly wiki job publishes it (`krepis.agent_slot.wiki`)."""
 
-    #: A page last published longer ago than this turns the record to attention.
-    stale_after_s: Annotated[int, Field(strict=True, ge=24 * 3600)]
+    #: A page whose "Last checked" date is more days ago than this turns the record to attention.
+    stale_after_days: Annotated[int, Field(strict=True, ge=1)]
 
 
 class WikiSettings(StrictModel):

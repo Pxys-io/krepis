@@ -34,7 +34,7 @@ written before and removed after each step whatever the outcome. The unit's stop
 run. SSH trusts only the host keys in `wiki.known_hosts`.
 
 A run publishes its record: `ok`, or `attention` when Agens reports notes waiting longer than `wiki.stale_after_s`
-or the agent's own page was last published longer than `wiki.own_page.stale_after_s` ago, or never. An `attention` run
+or the agent's own page in the wiki was last checked more than `wiki.own_page.stale_after_days` ago, or is missing. An `attention` run
 also exits non-zero (`wiki_notes_stale`, `wiki_page_stale`), so it pages like any failure. A failure prints one
 structured line with a fixed reason and exits non-zero, and the unit's `failure_page` stop hook pages.
 Standards considered: a GitHub App token over HTTPS (the wiki's main takes direct pushes only from a deploy key)
@@ -45,7 +45,7 @@ import json
 import os
 import subprocess
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, cast
@@ -125,23 +125,31 @@ if ! git -C "$work" rev-parse -q --verify HEAD >/dev/null 2>&1; then
 fi
 exec "$@"
 """
-PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3
+PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3 page=$4
 git --git-dir="$repo" fetch --quiet "$mirror" +refs/heads/main:refs/remotes/mirror/main
 follow "$repo" refs/remotes/mirror/main
 for try in 1 2 3; do
-  if git --git-dir="$repo" push --quiet "$remote" main:main; then exit 0; fi
+  if git --git-dir="$repo" push --quiet "$remote" main:main; then
+    git --git-dir="$repo" show "main:$page" 2>/dev/null | sed -n '2,4s/^Last checked: //p'
+    exit 0
+  fi
   git --git-dir="$repo" fetch --quiet "$remote" +refs/heads/main:refs/remotes/origin/main
   follow "$repo" refs/remotes/origin/main
 done
 exit 1"""
-#: Publishes the page when it differs from the last published text, which Agens keeps in its state: publishing the same
-#: file every hour would undo a person's edit. The agent's file is read once, into this container, and never touched.
+#: Publishes the page when its "Last checked" date, which Agens's page rules require, is later than the wiki's. The wiki
+#: itself is the record: a page lost before the push goes out again, and an old file never undoes a person's edit. A page
+#: without such a date goes to Agens, which refuses it. The agent's file is read once, into this container.
 SEND = """set -e
 [ -f "$1" ] || exit 0
 page=$(mktemp)
 cat "$1" > "$page"
-[ "$(git hash-object --no-filters "$page")" != "$(git hash-object --no-filters "$2" 2>/dev/null)" ] || exit 0
-shift 2
+if [ -n "$(git --git-dir="$2" ls-tree main -- "$3")" ]; then git --git-dir="$2" show "main:$3" > "$page.wiki"
+else : > "$page.wiki"; fi
+checked() { sed -n '2,4s/^Last checked: \\([0-9]\\{4\\}\\)-\\([0-9][0-9]\\)-\\([0-9][0-9]\\)$/\\1\\2\\3/p' "$1" | head -n 1; }
+new=$(checked "$page") old=$(checked "$page.wiki")
+[ "${new:-99999999}" -gt "${old:-0}" ] || exit 0
+shift 3
 exec "$@" --file "$page\""""
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
@@ -252,7 +260,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         return failed("wiki_not_configured")
     consolidating, publishing = now.hour == wiki.hour_utc, publish_reports(config)
     uid, gid = (identity or lead.account)(deployment.account)
-    mirror = f"{state_dir}/{MIRROR}"
+    mirror, own_page = f"{state_dir}/{MIRROR}", f"experts/{agent}/index.md"
     try:
         Path(wiki.key_repo).mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chown(wiki.key_repo, uid, gid)
@@ -320,26 +328,14 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         rules = str(cast(dict[str, object], config["wiki"]).get("secret_scan_config"))
         paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--scan-config", rules,
                       "--out", f"{state_dir}/expert", "--run-id", run_id,
-                      within=("/bin/sh", "-c", SEND, "page", f"{workdir}/{PAGE}", f"{state_dir}/expert/{agent}.md")
+                      within=("/bin/sh", "-c", SEND, "page", f"{workdir}/{PAGE}", mirror, own_page)
                       ) if wiki.own_page else None
         merged = agens("consolidate", "consolidate", *configured, "--run-id", run_id, secrets=wiki.secrets,
                        timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
-        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
+        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote, own_page], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
-    # When the wiki last took the agent's page, in the key repository's folder: only the host's own steps write there. A
-    # page that a failed push held back counts from the push that sends it.
-    waiting, sent = (key_repo / f"{agent}-page-{state}" for state in ("waiting", "sent"))
-    try:
-        if paged is not None and paged.returncode == 0 and agens_line(paged.stdout) is not None:
-            waiting.touch()
-        if pushed.returncode == 0 and waiting.exists():
-            _ = sent.write_text(run_id, encoding="utf-8")
-            waiting.unlink()
-        sent_at = datetime.fromisoformat(sent.read_text(encoding="utf-8")) if sent.exists() else None
-    except (OSError, ValueError) as error:
-        return failed("wiki_page_time_unknown", error_type=type(error).__name__)
     if refreshed.returncode != 0:
         return failed("wiki_refresh_failed", exit_code=refreshed.returncode, agens=agens_line(refreshed.stdout))
     # A failed publish leaves its reports in the outbox for the next hour; consolidation and the push still ran.
@@ -372,9 +368,13 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     late = ["wiki_notes_stale"] if age > wiki.stale_after_s else []
     findings = [{"key": "oldest_pending_seconds", "detail": str(age)}]
     if wiki.own_page is not None:
-        page_age = int((now - sent_at).total_seconds()) if sent_at is not None else None
-        findings.append({"key": "page_age_seconds", "detail": "never published" if page_age is None else str(page_age)})
-        if page_age is None or page_age > wiki.own_page.stale_after_s:
+        # What a reader of the wiki sees: the date of the page that the push just sent. A date to come is no date.
+        try:
+            page_days = (now.date() - date.fromisoformat(pushed.stdout.strip())).days
+        except ValueError:
+            page_days = None
+        findings.append({"key": "page_age_days", "detail": "no page" if page_days is None else str(page_days)})
+        if page_days is None or not -1 <= page_days <= wiki.own_page.stale_after_days:
             late.append("wiki_page_stale")
     status = "attention" if late else "ok"
     from .publish_agens_health import publish_envelope
