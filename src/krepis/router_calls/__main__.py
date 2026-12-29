@@ -1,4 +1,4 @@
-"""Copy the router's calls into our table. Install the agent-slot-host extra.
+"""Copy the calls of the router, and of the new one, into our table. Install the agent-slot-host extra.
 
 With clear_after_days it then deletes older calls from the router's table, if ours holds them.
 Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
@@ -21,6 +21,8 @@ from krepis.check_record import report
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
 
+from .gateway import DAYS as GATEWAY_DAYS
+from .gateway import copy
 from .settings import Settings
 from .sync import Connection, Result, Unmeasured, clear, logger, sync
 
@@ -69,7 +71,10 @@ def run(settings: Settings, now: datetime, run_id: str) -> tuple[str | None, str
     with connected(router_database(settings)) as router:
         with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)) as ours:
             result = sync(router, ours, settings.table, run_id, clear_before=limit)
+            gateway = copy(ours.cursor(), settings.table, settings.gateway_unit, now) if settings.gateway_unit else None
         error, summary = verdict(result, now)
+        if gateway is not None:
+            summary += f"; {gateway} call(s) of the new router in the last {GATEWAY_DAYS} days"
         try:
             clear(router, result.clearable, run_id)
         except Exception as exc:  # noqa: BLE001 - reported beside what the copy found

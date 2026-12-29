@@ -6,7 +6,8 @@ in the agent's state folder under RUNS; after each successful `lead check`, `dis
 (an atomic rename) and starts `agent-lead-<agent>@run-<fire>`. That unit (`finish`) proves the live container
 isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
 changes. It checks the plan against the agent's own listed tracks, so a run can name no other repository and no
-unknown action, then records each action or sends it through the operator's bot as one request, in order."""
+unknown action, then records each action or sends it through the operator's bot as one request, in order.
+An approved `write-<proposal>.json` is claimed by the same dispatcher, but already contains its one-action plan."""
 from __future__ import annotations
 
 import contextlib
@@ -18,6 +19,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+
+from krepis.strict_config import json_document
 
 from . import agent_folder, network, swap
 from .job import agens_line, agens_warnings
@@ -32,6 +35,8 @@ RUNS = "lead-runs"
 WORK = "lead-work"
 #: A fire id, as Agens writes it.
 FIRE = re.compile(r"[0-9a-f]{16}")
+#: An approved write's proposal id, disjoint from fire ids.
+PROPOSAL = re.compile(r"[0-9a-f]{32}")
 #: The most issue actions one lead run may plan.
 MAX_ACTIONS = 20
 MAX_RESULT = 128 << 10
@@ -93,7 +98,7 @@ def opened(folder: Path) -> int | None:
 
 
 def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path) -> tuple[list[str], list[str]]:
-    """Claim each start file once and start its run unit: the fires started, and why any was not. Nothing is claimed
+    """Claim each start or approved write once and start its run unit: the ids started, and why any was not. Nothing is claimed
     while a swap of the agent's live container holds `swap.leads_lock` under `swap_root`, or its transaction is pending:
     its start files wait for the next check, so no run starts in a container about to restart."""
     with swap.leads_lock(swap_root, shared=True) as held:
@@ -120,11 +125,12 @@ def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], lis
     if fd is None:
         return started, failed
     try:
-        names = sorted(name for name in os.listdir(fd) if name.startswith("start-") and name.endswith(".json"))
+        names = sorted(name for name in os.listdir(fd) if name.startswith(("start-", "write-"))
+                       and name.endswith(".json"))
         for name in names:
-            fire = name.removeprefix("start-").removesuffix(".json")
-            if FIRE.fullmatch(fire) is None:
-                failed.append("start_name_refused")
+            kind, _, fire = name.removesuffix(".json").partition("-")
+            if (FIRE if kind == "start" else PROPOSAL).fullmatch(fire) is None:
+                failed.append(f"{kind}_name_refused")
                 continue
             try:
                 # A second dispatcher finds the file gone: the rename is the claim.
@@ -134,7 +140,7 @@ def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], lis
             except OSError:
                 # Anything else (a directory planted at the claim's name, a read-only folder) would skip the
                 # start on every check without a word: it fails the check instead.
-                failed.append(f"start_claim_failed: {fire}")
+                failed.append(f"{kind}_claim_failed: {fire}")
                 continue
             _start(command, agent, fire, started, failed)
     finally:
@@ -157,7 +163,7 @@ LEDGER_FILE = 4 << 10
 #: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
 MAX_REASON = 256
 MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
-STEP = re.compile(r"(start|claimed|done|outcome)-([0-9a-f]{16})\.json")
+STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
 
 def _stamp(seconds: float) -> str:
@@ -253,8 +259,8 @@ def _read(folder: int, name: str, limit: int) -> bytes:
 def _object(folder: int, name: str, code: str) -> dict[str, object]:
     """A JSON object file in the run folder, or the fixed refusal `code`."""
     try:
-        row = cast(object, json.loads(_read(folder, name, MAX_RESULT)))
-    except ValueError:
+        row = json_document(_read(folder, name, MAX_RESULT).decode())
+    except (ValueError, RecursionError):
         raise Refused(code, file=name) from None
     if not isinstance(row, dict):
         raise Refused(code, file=name)
@@ -301,44 +307,47 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
         raise Refused("lead_repo_refused")
     if result.get("repo") not in (None, full, repo):
         raise Refused("lead_repo_refused")
-    requests: list[dict[str, object]] = []
-    for raw in plan:
-        if not isinstance(raw, dict):
-            raise Refused("lead_result_refused")
-        action = cast(dict[str, object], raw)
-        name = action.get("kind", action.get("action"))
-        command = ACTIONS.get(name) if isinstance(name, str) else None
-        if command is None:
-            raise Refused("lead_result_refused")
-        if action.get("repo") not in (None, full, repo):
-            raise Refused("lead_repo_refused")
-        requests.append({"action": command, "repo": repo,
-                         **{field: action[field] for field in FIELDS[command] if field in action}})
+    requests = [_request(raw, full, repo) for raw in plan]
     named = _ITEM.search(stopped)
     numbers = [r["number"] for r in requests if type(r.get("number")) is int]
     item = int(named.group(1)) if named else (cast(int, numbers[-1]) if numbers else None)
     return repo, item, requests
 
 
+def _request(raw: object, full: str, repo: str) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise Refused("lead_result_refused")
+    action = cast(dict[str, object], raw)
+    name = action.get("kind", action.get("action"))
+    command = ACTIONS.get(name) if isinstance(name, str) else None
+    if command is None:
+        raise Refused("lead_result_refused")
+    if action.get("repo") not in (None, full, repo):
+        raise Refused("lead_repo_refused")
+    return {"action": command, "repo": repo, **{field: action[field] for field in FIELDS[command] if field in action}}
+
+
 def finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
            config_target: str, config_source: Path, folder: Path, runs_target: str, bot: LeadBot | None,
            ask: Ask, apply: str = "record") -> dict[str, object]:
-    """One API lead run, from its claimed start to its recorded or applied plan of issue changes: the outcome's
-    fields. Raises Refused. `folder` is the run folder on the host and `runs_target` the same folder in the
-    container; `apply` is `record` or `apply`."""
-    if bot is None:
+    """Finish a claimed lead run or approved write. Return the unit's result fields or raise Refused.
+    `folder` is the run folder on the host and `runs_target` the same folder in the container."""
+    write = PROPOSAL.fullmatch(fire) is not None
+    if bot is None and not write:
         raise Refused("lead_bot_not_configured")
     fd = opened(folder)
     if fd is None:
         raise Refused("run_not_started")
     try:
-        if apply not in ("record", "apply"):
+        if not write and apply not in ("record", "apply"):
             raise Refused("lead_apply_refused")
         try:
             done = _finish(agent=agent, fire=fire, command=command, podman=podman, container=container,
                            entrypoint=entrypoint, config_target=config_target, config_source=config_source, folder=fd,
                            runs_target=runs_target, bot=bot, ask=ask, apply=apply)
         except Refused as refused:
+            if write:
+                raise
             outcome: dict[str, object] = {"outcome": "failed", "reason": refused.code}
             if "actions" not in refused.detail:
                 refused.detail.update(fire=fire, planned=0, applied=0, refused=0, run_id=fire)
@@ -347,26 +356,32 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
                                track=refused.detail["track"])
             _outcome(fd, fire, outcome)
             raise
-        # Only the run's file holds the actions: their texts would split the caller's one line in the journal.
-        _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
-                            "actions": done.pop("actions"), "item": done["item"], "track": done["track"]})
+        if not write:
+            # Only the run's file holds the actions; the caller logs the other fields.
+            _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
+                                "actions": done.pop("actions"), "item": done["item"], "track": done["track"]})
         return done
     finally:
         os.close(fd)
 
 
 def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
-    """Hands the run's end back to Agens: `outcome-<fire>.json`, which its `lead check` reads to settle the fire (its
-    actions recorded or applied, or the host step that refused) and `agens act` posts on the track's card. Written
-    whole through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
-    if FIRE.fullmatch(fire) is None:
+    """Hand the end back to Agens, whole through a rename and readable by the container's user."""
+    if FIRE.fullmatch(fire) is not None:
+        key = "fire"
+    elif PROPOSAL.fullmatch(fire) is not None:
+        key = "proposal"
+    else:
         return
-    agent_folder.write(folder, f"outcome-{fire}.json", (json.dumps({"fire": fire, **outcome}) + "\n").encode())
+    agent_folder.write(folder, f"outcome-{fire}.json", (json.dumps({key: fire, **outcome}) + "\n").encode())
 
 
 def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
-            config_target: str, config_source: Path, folder: int, runs_target: str, bot: LeadBot,
+            config_target: str, config_source: Path, folder: int, runs_target: str, bot: LeadBot | None,
             ask: Ask, apply: str) -> dict[str, object]:
+    if PROPOSAL.fullmatch(fire) is not None:
+        return _finish_write(folder, agent, fire, bot, ask, apply)
+    assert bot is not None
     try:
         claimed = _object(folder, f"claimed-{fire}.json", "run_not_started")
         agens = cast(dict[str, object], json.loads(config_source.read_text(encoding="utf-8")))
@@ -390,33 +405,10 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
                       agens_warnings=agens_warnings(ran.stdout), **proof)
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
-    records = [{**action, "outcome": "planned"} for action in actions]
-    applied = refused = 0
-    failure: Refused | None = None
-    if apply == "apply":
-        for action, record in zip(actions, records, strict=True):
-            name = str(action["action"]).replace("-", "_")
-            try:
-                answer = ask(action)
-            except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
-                # The bot may have acted before the connection broke. Leave the rest of the plan unsent.
-                record["outcome"] = "unanswered"
-                failure = Refused(f"bot_{name}_unanswered", error=type(error).__name__)
-                break
-            if answer.get("outcome") == "ok":
-                applied += 1
-                record["outcome"] = "applied"
-            else:
-                refused += 1
-                record["outcome"] = "refused"
-                reason = answer.get("reason")
-                if isinstance(reason, str):
-                    record["reason"] = reason[:MAX_REASON]
-                if failure is None:
-                    failure = Refused(f"bot_{name}_refused")
+    records, failure, _ = _apply(actions, ask, apply)
     done = {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
-            "planned": len(actions), "applied": applied, "refused": refused,
-            "run_id": fire, **proof}
+            "planned": len(actions), "applied": sum(r["outcome"] == "applied" for r in records),
+            "refused": sum(r["outcome"] == "refused" for r in records), "run_id": fire, **proof}
     if failure is not None:
         failure.detail.update(done)
         raise failure
@@ -424,6 +416,97 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
         os.unlink(f"{fire}.json", dir_fd=folder)
     os.rename(f"claimed-{fire}.json", f"done-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
     return done
+
+
+def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
+           ) -> tuple[list[dict[str, object]], Refused | None, dict[str, object]]:
+    """Apply the plan in order; return its records, first failure, and last reply (for single-action writes)."""
+    records = [{**action, "outcome": "planned"} for action in actions]
+    failure: Refused | None = None
+    answer: dict[str, object] = {}
+    if apply == "apply":
+        for action, record in zip(actions, records, strict=True):
+            name = str(action["action"]).replace("-", "_")
+            try:
+                reply = cast(object, ask(action))
+                answer = cast(dict[str, object], reply) if isinstance(reply, dict) else {}
+            except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
+                # The bot may have acted before the connection broke. Leave the rest of the plan unsent.
+                record["outcome"] = "unanswered"
+                failure = Refused(f"bot_{name}_unanswered", error=type(error).__name__)
+                answer = {}
+                break
+            if answer.get("outcome") == "ok":
+                record["outcome"] = "applied"
+            else:
+                record["outcome"] = "refused"
+                reason = answer.get("reason")
+                if isinstance(reason, str):
+                    record["reason"] = reason[:MAX_REASON]
+                if failure is None:
+                    failure = Refused(f"bot_{name}_refused")
+    return records, failure, answer
+
+
+def _finish_write(folder: int, agent: str, proposal: str, bot: LeadBot | None, ask: Ask,
+                  apply: str) -> dict[str, object]:
+    from nousergon_lib.agent_pr import GITHUB
+
+    line: dict[str, object] = {"agent": agent, "proposal": proposal, "repo": None, "bot_reason": None, "run_id": None}
+    refused: dict[str, object] = {"outcome": "failed", "reason": "write_refused"}
+    try:
+        claimed = _object(folder, f"claimed-{proposal}.json", "write_refused")
+        full = claimed.get("repo")
+        if not isinstance(full, str) or claimed.get("proposal") != proposal:
+            raise Refused("write_refused")
+        owner, _, repo = full.partition("/")
+        # Check the owner and the URL component's syntax; the bot alone decides which repos it serves.
+        if bot is None or owner != bot.owner or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
+            raise Refused("write_refused")
+        line["repo"] = full
+        if apply != "apply":
+            raise Refused("write_refused")
+        request = _request(claimed.get("action"), full, repo)
+        body, attribution = request.get("body"), claimed.get("attribution")
+        if body is not None and not isinstance(body, str):
+            raise Refused("write_refused")
+        if "attribution" in claimed and not isinstance(attribution, str):
+            raise Refused("write_refused")
+        if isinstance(body, str) and isinstance(attribution, str):
+            request["body"] = f"{attribution}\n\n{body}"
+    except Refused:
+        outcome: dict[str, object] = refused
+    else:
+        _, failure, answer = _apply([request], ask, apply)
+        status, number = answer.get("outcome"), answer.get("number")
+        line["run_id"] = _bot_token(answer.get("run_id"))
+        # Lambda FunctionError replies have no run id and may carry raw exception text instead of a reason code.
+        if status in ("ok", "refused") or line["run_id"] is not None:
+            line["bot_reason"] = _bot_token(answer.get("reason"))
+        if status == "ok" and type(number) is int and number > 0:
+            outcome = {"outcome": "done", "url": f"{GITHUB}/{full}/issues/{number}"}
+        elif status == "refused":
+            outcome = refused
+        else:
+            # The bot may have written. Leave the claim alone and let Agens report the missing outcome.
+            line["write_outcome"] = "unknown"
+            if failure is not None and "error" in failure.detail:
+                line["error_type"] = failure.detail["error"]
+            raise Refused("write_unconfirmed", **line)
+    line["write_outcome"] = outcome["outcome"]
+    try:
+        _outcome(folder, proposal, outcome)
+    except OSError as error:
+        raise Refused("lead_outcome_write_failed", **line, error_type=type(error).__name__) from None
+    if outcome is refused:
+        raise Refused("write_refused", **line)
+    return line
+
+
+def _bot_token(value: object) -> str | None:
+    if isinstance(value, str) and len(value) <= MAX_REASON and re.fullmatch(r"[A-Za-z0-9_.:-]+", value):
+        return value
+    return None
 
 
 def bot_ask(bot: LeadBot, region: str, agent: str) -> Ask:
