@@ -16,6 +16,9 @@ pub struct Config {
     pub models: PathBuf,
     /// For settings.json, which holds the keys, and the tokens that it names. Nobody but agentgateway may read it.
     pub directory: PathBuf,
+    /// The command that publishes an alert when a request is refused for a secret. Without it only the log says so.
+    #[serde(default)]
+    pub alert: Vec<String>,
     /// Settings of agentgateway that are passed on as they are.
     pub agentgateway: toml::Table,
     /// The parameter with the token of each program that may use the router. It is presented as `sk-` and the token. Every one
@@ -142,6 +145,49 @@ pub struct Plan {
     pub programs: Vec<String>,
     /// How the sign-in begins, which tells it from a key.
     pub sign_in: String,
+    /// When new work may start on it. Without this the plan has no line, and the router doesn't say how it stands.
+    pub usage: Option<Usage>,
+}
+
+/// A plan's use for the week may grow evenly to `percent` at `hours` after the week began, from its beginning or, with a
+/// `free` part, from the hour in which that was used up. New work starts below that line, and is refused on it.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    /// The settings of the plan's meter, which name the record that it writes.
+    pub meter: PathBuf,
+    pub percent: f64,
+    pub hours: f64,
+    pub free: Option<Free>,
+    /// The header in which the plan's program names its session. One that began in time goes on over the line, for so many
+    /// hours.
+    pub session: String,
+    pub session_hours: f64,
+}
+
+/// The part of the week that may be used at any speed.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Free {
+    pub percent: f64,
+    /// The s3 address of the cost table, which has the use at each hour of the week.
+    pub history: String,
+    /// The plan's name in that table.
+    pub model: String,
+}
+
+impl Usage {
+    pub fn makes_sense(&self) -> bool {
+        self.free
+            .as_ref()
+            .is_none_or(|free| 0.0 < free.percent && free.percent < self.percent)
+            && 0.0 < self.percent
+            && self.percent <= 100.0
+            && 0.0 < self.hours
+            && self.hours <= 168.0
+            && 0.0 < self.session_hours
+            && self.session_hours <= 168.0
+    }
 }
 
 #[cfg(test)]

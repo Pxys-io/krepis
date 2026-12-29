@@ -15,7 +15,12 @@ use std::{
 };
 
 /// A caller whose Authorization holds a plan's sign-in presents its key here. Anyone else presents it in Authorization.
-const KEY_HEADER: &str = "x-litellm-api-key";
+pub const KEY_HEADER: &str = "x-litellm-api-key";
+/// The scan puts how the plans stand into each request, and the model list gives it back.
+pub const USAGE_HEADER: &str = "krepis-plan-usage";
+/// Only between agentgateway and the helper: the caller's name, and whether it brought a plan's sign-in beside its key.
+pub const CALLER_HEADER: &str = "krepis-caller";
+pub const PLAN_HEADER: &str = "krepis-plan";
 
 /// What a keyword's name ends with when a plan serves it.
 const PLAN_MODEL: &str = "-plan";
@@ -252,11 +257,19 @@ pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) 
     general["modelCatalog"] = json!([{"inline": {"providers": prices}}]);
     general["storage"] = json!({"mode": "readOnly"}); // else agentgateway writes to this file too
     general["standardAttributes"] = json!({"user": "apiKey.name"});
+    // What a plan's program says of itself and its session.
+    let sessions = config.plans.values().filter_map(|plan| plan.usage.as_ref());
+    let told: Vec<_> = sessions
+        .map(|usage| usage.session.as_str())
+        .chain(["user-agent"])
+        .collect();
     let policies = json!({
         "apiKey": {"mode": "strict", "keys": keys(config, secrets)?, "location": {"expression":
             format!(r#""{KEY_HEADER}" in request.headers ? request.headers["{KEY_HEADER}"] : request.headers["authorization"].substring(7)"#)}},
-        // With no header named, the helper would get the caller's key.
-        "extAuthz": {"host": config.scan.to_string(), "protocol": {"http": {}}, "includeRequestHeaders": ["content-type"],
+        // With no header named, the helper would get the caller's key. It asks only whether there are two credentials.
+        "extAuthz": {"host": config.scan.to_string(), "protocol": {"http": {"includeResponseHeaders": [USAGE_HEADER],
+                "addRequestHeaders": {CALLER_HEADER: "apiKey.name", PLAN_HEADER: format!(r#""{KEY_HEADER}" in request.headers && "authorization" in request.headers ? "yes" : "no""#)}}},
+            "includeRequestHeaders": told,
             "includeRequestBody": {"maxRequestBytes": LARGEST_REQUEST}, "policies": {"http": {"requestTimeout": "5m"}},
             "failureMode": {"denyWithStatus": 503}},
     });
@@ -275,7 +288,8 @@ fn own_list(path: &str, rows: Vec<Value>, policies: &Value) -> Value {
     json!({"gateways": ["default"], "matches": [{"path": {"exact": path}, "method": "GET"}],
         "policies": {"apiKey": policies["apiKey"], "extAuthz": policies["extAuthz"],
             "directResponse": {"status": 200, "body": json!({"object": "list", "data": rows}).to_string()},
-            "responseHeaderModifier": {"set": {"content-type": "application/json"}}}})
+            "transformations": {"response": {"set": {"content-type": r#""application/json""#,
+                USAGE_HEADER: format!(r#"request.headers["{USAGE_HEADER}"]"#)}}}}})
 }
 
 /// The models of the plans, what the list says of each, and its version. `krepis-agent` asks for that apart and in LiteLLM's
@@ -329,7 +343,7 @@ fn codex_list(plan: &Plan, policies: &Value) -> Result<Value> {
     Ok(
         json!({"gateways": ["default"], "matches": [{"path": {"exact": "/backend-api/codex/models"}, "method": "GET"}],
         "policies": {"apiKey": policies["apiKey"], "extAuthz": policies["extAuthz"], "authorization": plan_rules(plan),
-            "requestHeaderModifier": {"remove": [KEY_HEADER]}, "urlRewrite": {"authority": {"full": host}}},
+            "requestHeaderModifier": {"remove": [KEY_HEADER, USAGE_HEADER]}, "urlRewrite": {"authority": {"full": host}}},
         "backends": [{"host": format!("{host}:443"), "policies": {"backendTLS": {}}}]}),
     )
 }
@@ -340,7 +354,7 @@ fn plan_model(plan: &Plan) -> Value {
         "matches": [{"headers": [{"name": "authorization", "value": {"regex": ".*"}}, {"name": KEY_HEADER, "value": {"regex": ".*"}}]}],
         "params": {"baseUrl": plan.address}, "authorization": plan_rules(plan),
         "auth": {"key": {"expression": r#"request.headers["authorization"].substring(7)"#, "location": {"header": {"name": "authorization", "prefix": "Bearer "}}}},
-        "requestTransformation": {"remove": [KEY_HEADER]}});
+        "requestTransformation": {"remove": [KEY_HEADER, USAGE_HEADER]}});
     if plan.kind == Kind::Anthropic {
         out["provider"] = kind(plan.kind);
         out["passthrough"] = "detect".into();
@@ -368,7 +382,7 @@ fn model_by_key(row: &Row, kind_of: Kind, address: &Address, auth: Auth) -> Valu
     let no_plan =
         json!({"deny": format!(r#""{KEY_HEADER}" in request.headers && "authorization" in request.headers"#)});
     let mut out = json!({"name": row.id, "provider": kind(kind_of), "authorization": {"rules": [no_plan, no_other_key()]},
-        "requestTransformation": {"remove": [KEY_HEADER]},
+        "requestTransformation": {"remove": [KEY_HEADER, USAGE_HEADER]},
         "params": {"model": maker_name(&row.model), "baseUrl": address}, "defaults": defaults(row, kind_of)});
     match auth {
         Auth::Key(key) => out["params"]["apiKey"] = key.into(),
@@ -538,7 +552,10 @@ sign_in = "ey"
         let (list, plan) = (&settings["routes"][0], named(&settings, "*")[0]);
         assert_eq!(list["policies"]["authorization"], plan["authorization"]);
         assert_eq!(list["policies"]["apiKey"], settings["llm"]["policies"]["apiKey"]);
-        assert_eq!(list["policies"]["requestHeaderModifier"]["remove"], json!([KEY_HEADER]));
+        assert_eq!(
+            list["policies"]["requestHeaderModifier"]["remove"],
+            json!([KEY_HEADER, USAGE_HEADER])
+        );
         assert_eq!(list["backends"][0]["host"], "plan.example:443");
     }
 
