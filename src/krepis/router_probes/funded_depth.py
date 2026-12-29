@@ -331,8 +331,8 @@ class _Said(BaseModel):
 def plan_verdict(header: str | None, plan: str) -> str:
     """Whether the router says yes or no to new work on *plan*. After every other answer no program starts there."""
     try:
-        _ = _Said.model_validate(TypeAdapter(dict[str, object]).validate_json(header or "{}").get(plan))
-    except ValidationError:
+        _ = _Said.model_validate(TypeAdapter(dict[str, object]).validate_python(json_document(header or "{}")).get(plan))
+    except ValueError:
         return "usage_unknown"
     return "servable"
 
@@ -356,6 +356,7 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
     def serve(model: str) -> tuple[str, int]:
         if model in PLANS:
             resp = model_list()
+            _ = offered_ids(json_document(resp.content.decode()))  # A program needs the list too before it starts.
             return plan_verdict(resp.headers.get(PLAN_USAGE_HEADER), model), resp.status_code
         status, body = ask(settings.router_url, model=model, key=key, timeout=settings.request_timeout_s)
         return classify(status, body), status

@@ -778,7 +778,9 @@ YES, NO = {"open": True}, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}
         {"claude-plan": YES, "chatgpt-plan": {"open": None}}, {"claude-plan": YES, "chatgpt-plan": {}}, {"claude-plan": YES, "chatgpt-plan": {"open": "yes"}},
         {"claude-plan": YES, "chatgpt-plan": None}, {"claude-plan": YES})),
     ({"claude-plan": YES, "chatgpt-plan": {"open": None}}, {}, "chatgpt-plan"),
-    *((said, said, "chatgpt-plan,claude-plan") for said in ({}, [], None, "cut off")),
+    *((said, said, "chatgpt-plan,claude-plan") for said in (
+        {}, [], None, "cut off", '{"claude-plan": {"open": true}, "chatgpt-plan": {"open": true}, "other": NaN}')),
+    *((said, said, "chatgpt-plan,claude-plan") for said in (b"{", b'{"data": []}')),  # a list that no program can start from
     (OSError("no answer"), OSError("no answer"), "chatgpt-plan,claude-plan"),
 ])
 def test_a_plan_lies_idle_because_the_router_cannot_tell_its_use_and_nobody_is_told(tmp_path, monkeypatch, first, second, told):
@@ -793,13 +795,15 @@ def test_a_plan_lies_idle_because_the_router_cannot_tell_its_use_and_nobody_is_t
         said = second if waited else first
         if isinstance(said, OSError):
             raise said
+        body = said if isinstance(said, bytes) else json.dumps(_offer("alpha")).encode()
+        said = {"claude-plan": YES, "chatgpt-plan": YES} if isinstance(said, bytes) else said
         headers = {} if said is None else {"krepis-plan-usage": said if isinstance(said, str) else json.dumps(said)}
-        return SimpleNamespace(headers=headers, status_code=200, raise_for_status=lambda: None)
+        return SimpleNamespace(headers=headers, status_code=200, content=body, raise_for_status=lambda: None)
     monkeypatch.setattr(krepis.http_retry, "request_with_retry", answer)
     settings, rec = RouterProbeSettings.load(_settings(tmp_path, plan_usage=True, group_providers=1)), Recorder()
     router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta", "chaos"))
     record, _ = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
-    severity = "WARNING" if isinstance(first, OSError) else "CRITICAL"
+    severity = "WARNING" if isinstance(first, (OSError, bytes)) else "CRITICAL"
     assert [kw["condition"] for _, kw in rec.alerts] == ([f"router-funded-depth:{severity}:{told}"] if told else [])
     assert record["status"] == ("error" if told else "ok")
     assert {"claude-plan", "chatgpt-plan"} <= {e["model"] for e in record["entries"]}
