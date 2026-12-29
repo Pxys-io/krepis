@@ -116,7 +116,7 @@ def manifest_proc_unmask(raw: object, where: str) -> tuple[str, ...]:
     return tuple(cast(list[str], raw))
 
 
-def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, str]:
+def manifest_secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, str]:
     secrets = ctx.mapping(raw, where)
     if any(not secret_files.TARGET.fullmatch(target) or target in taken
            or not isinstance(parameter, str) or not re.fullmatch(r"/(?:[\w.-]+/)*[\w.-]+", parameter, re.ASCII)
@@ -133,9 +133,9 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout,
     env = ctx.mapping(row.get("env") or {}, f"{where}: slot.env")
     if not all(isinstance(v, str) for v in env.values()):
         raise ValueError(f"{where}: slot.env values must be strings")
-    secrets = _secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
+    secrets = manifest_secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
     live = ctx.mapping(doc.get("live") or {}, f"{where}: live")
-    live_secrets = _secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
+    live_secrets = manifest_secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
     return Slot(env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
