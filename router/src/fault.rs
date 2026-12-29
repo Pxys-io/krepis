@@ -1,6 +1,7 @@
 //! What may be said about a failure: our own words, and the kind and place of an error. Never its text, which can quote a
 //! secret or a request. No other error turns into a `Fault` by itself, so `?` can't let one through.
 
+use serde_json::{Value, json};
 use std::{any::type_name, error::Error, fmt};
 
 pub struct Fault(String);
@@ -54,6 +55,19 @@ fn kind<E: Error + 'static>(error: &E) -> String {
     } else {
         type_name::<E>().into()
     }
+}
+
+/// One line of JSON. It never holds a part of a request.
+pub fn log(step: &str, mut facts: Value) {
+    facts["step"] = step.into();
+    println!("{facts}");
+}
+
+/// Ends the program after a failure that isn't the request's, because it can happen each time. So the address stops
+/// answering, which the health check sees, and systemd starts it anew.
+pub fn end(at: &str) -> ! {
+    log("failed", json!({"at": at}));
+    std::process::exit(1)
 }
 
 #[cfg(test)]

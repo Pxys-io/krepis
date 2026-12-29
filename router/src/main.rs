@@ -1,15 +1,16 @@
 //! The secret scan of our router: agentgateway asks it about each request before a provider gets it.
 
-mod fault;
-mod rules;
-mod scan;
-mod serve;
-
-use envoy_types::pb::envoy::service::ext_proc::v3::external_processor_server::ExternalProcessorServer;
-use fault::{Fault, Result, Told};
 use kingfisher_rules::{RuleCacheConfig, RulesDatabase};
-use std::{net::SocketAddr, sync::Arc, time::Instant};
-use tonic::transport::server::TcpIncoming;
+use krepis_router::{
+    fault::{Fault, Result, Told, end, log},
+    rules, scan, serve,
+};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, time};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -17,23 +18,27 @@ async fn main() -> Result<()> {
     let address: SocketAddr = address.parse().told("the address")?;
     // The words of a panic can quote a request, so only its place is told.
     std::panic::set_hook(Box::new(|panic| {
-        serve::end(&panic.location().map(ToString::to_string).unwrap_or_default());
+        end(&panic.location().map(ToString::to_string).unwrap_or_default());
     }));
     let start = Instant::now();
     // The compiled rules are kept in KF_RULE_CACHE_DIR, because compiling them takes about 15 seconds.
     let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
         .map_err(|_| Fault::new("the rules don't compile"))?;
     let count = rules.num_rules();
-    let service = serve::Service::start(Arc::new(scan::Scan::new(rules))).await;
+    let app = serve::app(Arc::new(scan::Scan::new(rules)));
+    serve::check(&app).await;
     // Only now, so that an open port means that it scans.
-    let incoming = TcpIncoming::bind(address).told("the address")?.with_nodelay(Some(true));
-    serve::log(
+    let listener = TcpListener::bind(address).await.told("the address")?;
+    log(
         "ready",
         serde_json::json!({"rules": count, "seconds": start.elapsed().as_secs_f64()}),
     );
-    tonic::transport::Server::builder()
-        .add_service(ExternalProcessorServer::new(service).max_decoding_message_size(serve::LARGEST_MESSAGE))
-        .serve_with_incoming(incoming)
-        .await
-        .told("the server")
+    let checked = app.clone();
+    tokio::spawn(async move {
+        loop {
+            time::sleep(Duration::from_secs(60)).await;
+            serve::check(&checked).await;
+        }
+    });
+    axum::serve(listener, app).await.told("the server")
 }

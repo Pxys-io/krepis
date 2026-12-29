@@ -1,6 +1,6 @@
 //! Finds the secrets in a request. It is scanned as it came, and never taken apart or changed: it goes on, or it is refused.
 
-use crate::fault::{Fault, Result, Told};
+use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use regex::Regex;
@@ -63,7 +63,7 @@ impl Scan {
             Err(error) if error.is::<ScanAborted>() => {
                 return Err(Fault::new("a request that takes too long to scan"));
             }
-            findings => findings.unwrap_or_else(|_| crate::serve::end("the scanner")),
+            findings => findings.unwrap_or_else(|_| end("the scanner")),
         };
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
         let real = visible.filter(|finding| !(finding.rule_id == GUESS && is_model_name(&finding.secret)));
@@ -76,7 +76,7 @@ static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     let kinds = toml::from_str::<BTreeMap<String, String>>(include_str!("../../src/krepis/dlp_config/left-out.toml"));
     let kinds = kinds.map(|kinds| Vec::from_iter(kinds.into_values()).join("|"));
     let all = kinds.ok().and_then(|kinds| Regex::new(&kinds).ok());
-    all.unwrap_or_else(|| crate::serve::end("left-out.toml"))
+    all.unwrap_or_else(|| end("left-out.toml"))
 });
 
 /// What is scanned of a request.
