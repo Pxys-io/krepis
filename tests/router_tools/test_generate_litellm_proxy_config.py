@@ -788,16 +788,10 @@ def test_router_uses_caller_timeouts_and_cooldown(tmp_path, proxy_settings):
 
 def test_router_keeps_a_refused_key_from_cooling_the_deployment(tmp_path):
     cfg = g.generate(_write(tmp_path, [_model()], {}))
-    policy = cfg["router_settings"]["allowed_fails_policy"]
-    assert policy["AuthenticationErrorAllowedFails"] >= 1_000
-    assert policy["RateLimitErrorAllowedFails"] == 0
-    for key in (
-        "TimeoutErrorAllowedFails",
-        "InternalServerErrorAllowedFails",
-        "ServiceUnavailableErrorAllowedFails",
-        "BadGatewayErrorAllowedFails",
-    ):
-        assert policy[key] == 4
+    settings = cfg["router_settings"]
+    assert settings["allowed_fails_policy"]["AuthenticationErrorAllowedFails"] >= 1_000
+    assert settings["allowed_fails_policy"]["NotFoundErrorAllowedFails"] == 0
+    assert settings["allowed_fails"] == 0
 
 
 def _router_outcomes(monkeypatch, cfg, status, calls=3, good_deployment=None):
@@ -923,10 +917,10 @@ def test_the_real_router_still_sets_aside_a_server_error(tmp_path, monkeypatch):
     import litellm
 
     cfg = _two_model_group(tmp_path, monkeypatch)
-    outcomes, _ = _router_outcomes(monkeypatch, cfg, 500, calls=6)
-    assert all(isinstance(outcome, litellm.InternalServerError) for outcome in outcomes[:5])
-    assert isinstance(outcomes[-1], litellm.RouterRateLimitError)
-    assert "No deployments available" in str(outcomes[-1])
+    outcomes, _ = _router_outcomes(monkeypatch, cfg, 500, calls=2)
+    assert isinstance(outcomes[0], litellm.InternalServerError)
+    assert isinstance(outcomes[1], litellm.RouterRateLimitError)
+    assert "No deployments available" in str(outcomes[1])
 
 
 @pytest.mark.parametrize(
