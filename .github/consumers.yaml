@@ -37,6 +37,10 @@ runtime_prerequisites:
     # nothing undeclared, not because it needs installing.
     preinstalled: true
     used_by: [krepis.rss_budget]
+  journalctl:
+    # Only the hourly copy of the new router's calls, a job of its own on a host with systemd. No consumer below runs it.
+    preinstalled: true
+    used_by: [krepis.router_calls.gateway]
 
 # Each consumer's suite runs exactly the way its own CI runs it, with the
 # krepis candidate installed OVER its pinned krepis. `provides` lists the
@@ -61,7 +65,7 @@ consumers:
     requirements: requirements.txt
     test_deps: [pytest, moto]
     test: pytest tests/ -q
-    provides: [gitleaks, bash, git]
+    provides: [gitleaks, bash, git, journalctl]
   - repo: nousergon/crucible-backtester
     # Floor-pins krepis (`krepis[openai]>=0.59.53`, measured 2026-10-04), so it
     # is the consumer most exposed to a release on publish: it takes the
@@ -74,7 +78,7 @@ consumers:
     requirements: requirements.txt
     test_deps: [pytest, hypothesis]
     test: pytest tests/ -q
-    provides: [gitleaks, bash, git]
+    provides: [gitleaks, bash, git, journalctl]
     # Its suite imports live crucible-executor source and reads nousergon-data's
     # Step Function definitions, exactly as its own ci.yml checks them out.
     siblings:

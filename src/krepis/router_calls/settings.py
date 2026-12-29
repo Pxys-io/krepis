@@ -21,6 +21,10 @@ class Settings(StrictModel):
         default=None, description="Delete a call from the router's table this long after its start, once our table holds "
         "it. Unset: never.")
 
+    gateway_unit: str | None = Field(
+        default=None, pattern=r"^[\w@.-]+\.service$", description="The systemd unit of the new router, agentgateway with `logging: {format: json}`. Its calls are "
+        "read from the journal, which this job's account has to be allowed to read.")
+
     @model_validator(mode="after")
     def _one_source(self) -> Settings:
         if (self.source_dsn_parameter is None) == (self.source_dsn is None):
