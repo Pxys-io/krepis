@@ -125,3 +125,21 @@ tags = ["aws", "fleet-custom"]
   description = "AWS published documentation example key ids"
   regexTarget = "match"
   regexes = ['''(AKIA|ASIA)IOSFODNN7EXAMPLE''']
+
+# ------------------------------------------------------------------
+# Two of gitleaks' own rules, without their groups
+# ------------------------------------------------------------------
+# In gitleaks 8.30.1 the first group of these two is not the secret, but a few characters in it.
+# A rule here with the same id replaces gitleaks' own.
+[[rules]]
+id = "jwt-base64"
+description = "Base64-encoded JSON Web Token"
+regex = '''\bZXlK(?:aGJHY2lPaU|aGNIVWlPaU|aGNIWWlPaU|aGRXUWlPaU|aU5qUWlP|amNtbDBJanBi|amRIa2lPaU|bGNHc2lPbn|bGJtTWlPaU|cWEzVWlPaU|cWQyc2lPb|cGMzTWlPaU|cGRpSTZJ|cmFXUWlP|clpYbGZiM0J6SWpwY|cmRIa2lPaUp|dWIyNWpaU0k2|d01tTWlP|d01uTWlPaU|d2NIUWlPaU|emRXSWlPaU|emRuUWlP|MFlXY2lPaU|MGVYQWlPaUp|MWNtd2l|MWMyVWlPaUp|MlpYSWlPaU|MlpYSnphVzl1SWpv|NElqb2|NE5XTWlP|NE5YUWlPaU|NE5YUWpVekkxTmlJNkl|NE5YVWlPaU|NmFYQWlPaU)[a-zA-Z0-9\/\\_+\-\r\n]{40,}={0,2}'''
+entropy = 2
+keywords = ["zxlk"]
+
+[[rules]]
+id = "microsoft-teams-webhook"
+description = "Microsoft Teams webhook"
+regex = '''https://[a-z0-9]+\.webhook\.office\.com/webhookb2/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}'''
+keywords = ["webhook.office.com", "webhookb2", "incomingwebhook"]

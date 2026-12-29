@@ -55,11 +55,14 @@ def test_a_secret_is_replaced_wherever_it_is_and_the_text_around_it_stays() -> N
 @pytest.mark.parametrize(("before", "secret"), [
     ("IbPassword" + " = ", "madeup-pass-9"),
     ("IQoJb3JpZ2lu" + "X2Vj", "Zq7Lx9Vb4N" * 12),
-], ids=["config-line", "session-token"])
-def test_the_whole_match_of_our_own_rule_is_redacted_and_not_its_first_group(before: str, secret: str) -> None:
+    ("ZXlK" + "aGJHY2lPaU", "pJVXpJMU5pSjkuZXlK" * 4),
+    ("https://example.webhook." + "office.com/webhookb2/", "@".join(["zq12xw34-zq12-xw34-vt56-zq12xw34vt56"] * 2)
+     + "/IncomingWebhook/" + "zq12xw34" * 4 + "/zq12xw34-zq12-xw34-vt56-zq12xw34vt56"),
+], ids=["config-line", "session-token", "encoded-token", "webhook"])
+def test_the_whole_match_of_a_rule_is_redacted_and_not_its_first_group(before: str, secret: str) -> None:
     payload: dict[str, object] = {"content": f"x {before}{secret} y"}
     assert dlp.redact_request(payload).ok
-    assert secret not in str(payload)
+    assert secret[-9:] not in str(payload)
 
 
 @needs_gitleaks

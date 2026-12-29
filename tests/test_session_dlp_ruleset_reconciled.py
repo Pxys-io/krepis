@@ -39,6 +39,8 @@ RECONCILED_RULE_IDS = (
     "nousergon-ibkr-config-credential-line",
     "nousergon-ssm-secure-string-response",
     "nousergon-aws-access-key-id",
+    "jwt-base64",
+    "microsoft-teams-webhook",
 )
 
 
