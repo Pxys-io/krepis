@@ -3,12 +3,11 @@
 use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
-use regex::{Captures, Regex};
-use serde::de::IgnoredAny;
+use regex::Regex;
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::{
-    borrow::Cow,
     collections::BTreeSet,
-    rc::Rc,
+    fmt::Formatter,
     sync::{Arc, LazyLock},
     time::Instant,
 };
@@ -24,7 +23,9 @@ pub struct Scan(Scanner);
 
 impl Scan {
     pub fn new(rules: RulesDatabase) -> Self {
-        LazyLock::force(&NO_SECRET); // now, and not at the first request
+        // Now, and not at the first request.
+        LazyLock::force(&BLOB);
+        LazyLock::force(&ID);
         let config = ScannerConfig {
             enable_dedup: false,
             ..Default::default()
@@ -38,9 +39,7 @@ impl Scan {
         if body.len() > LARGEST_REQUEST {
             return Err(Fault::new("a request that is too long to scan"));
         }
-        let body = std::str::from_utf8(body).told("the body")?;
-        let _: IgnoredAny = serde_json::from_str(body).told("the body")?;
-        let found = self.found(&lines(body, deadline)?, deadline)?;
+        let found = self.found(&Lines::of(body, deadline)?, deadline)?;
         // Here for everything before it: whatever took too long, no late answer lets a request go on.
         if Instant::now() >= deadline {
             return Err(too_slow());
@@ -72,105 +71,127 @@ fn too_slow() -> Fault {
 /// Today's scan, which goes with LiteLLM. What isn't scanned stands there alone until then.
 const TODAY: &str = include_str!("../../src/krepis/session_dlp.py");
 
-/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time, and
-/// an id in the form of a UUID, such as a session's.
-static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let blob = today("_BASE64_BLOB_RE").zip(today("_UUID_RE"));
-    let both = blob.and_then(|(blob, uuid)| Regex::new(&format!("{blob}|{uuid}")).ok());
-    both.unwrap_or_else(|| end("what isn't scanned"))
-});
+/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time.
+static BLOB: LazyLock<Regex> = LazyLock::new(|| today("_BASE64_BLOB_RE"));
+/// An id in the form of a UUID, such as a session's.
+static ID: LazyLock<Regex> = LazyLock::new(|| today("_UUID_RE"));
 
 /// The expression that today's scan compiles under this name.
-fn today(name: &str) -> Option<&'static str> {
-    let (_, from) = TODAY.split_once(&format!("\n{name} = re.compile("))?;
-    let (expression, rest) = from.trim_start().strip_prefix("r\"")?.split_once('"')?;
-    (!expression.is_empty() && rest.trim_start().starts_with(')')).then_some(expression)
+fn today(name: &str) -> Regex {
+    let expression = || {
+        let (_, from) = TODAY.split_once(&format!("\n{name} = re.compile("))?;
+        let (expression, rest) = from.trim_start().strip_prefix("r\"")?.split_once('"')?;
+        let whole = !expression.is_empty() && rest.trim_start().starts_with(')');
+        whole.then(|| Regex::new(expression).ok())?
+    };
+    expression().unwrap_or_else(|| end("what isn't scanned"))
 }
 
-/// The text without what isn't scanned. Today's expression ends an id at a sign of no word, and the two languages differ on
-/// which signs beyond ASCII are part of one. So an id next to such a sign is scanned.
-fn scanned(text: &str) -> Cow<'_, str> {
-    NO_SECRET.replace_all(text, |found: &Captures| {
-        let Some(found) = found.get(0) else {
-            return String::new();
-        };
-        let before = text[..found.start()].chars().next_back();
-        let after = text[found.end()..].chars().next();
-        if before.into_iter().chain(after).all(|sign| sign.is_ascii()) {
-            "[left out]".into()
-        } else {
-            found.as_str().into()
-        }
-    })
-}
-
-/// Every text of the request, each on a line behind the name of its field, which can tell that it is a secret, and one in a
-/// list behind the name of the list. These are the lines that `krepis.session_dlp` scans. After them comes every name.
-fn lines(body: &str, deadline: Instant) -> Result<String> {
-    let (mut texts, mut names, mut length, mut rest) = (String::new(), String::new(), 0, body);
-    let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("\"\"".into(), Vec::new());
-    while let Some((between, after)) = rest.split_once('"') {
-        if Instant::now() >= deadline {
-            return Err(too_slow());
-        }
-        let text;
-        (text, rest) = unescaped(after).told("the body")?;
-        for sign in between.chars() {
-            match sign {
-                '{' | '[' => around.push(Rc::clone(&name)),
-                '}' | ']' => name = around.pop().told("the body")?,
-                _ => {}
-            }
-        }
-        length += name.len() + text.len();
-        if length > LONGEST {
-            return Err(Fault::new("a request that is too long to scan"));
-        }
-        if rest.trim_start().starts_with(':') {
-            name = serde_json::to_string(&text).told("a name")?.into();
-            names.extend([&scanned(&text), "\n"]);
-        } else {
-            texts.extend([&scanned(&format!("{name} = {text}")), "\n"]);
+/// The text without what isn't scanned. Python and Rust differ on which signs beyond ASCII are part of a word, and a word's end
+/// is the end of an id. So an id next to such a sign is scanned.
+fn scanned(text: &str) -> String {
+    let text = BLOB.replace_all(text, "[left out]");
+    let ascii = |sign: Option<char>| sign.is_none_or(|sign| sign.is_ascii());
+    let (mut out, mut done) = (String::new(), 0);
+    for id in ID.find_iter(&text) {
+        if ascii(text[..id.start()].chars().next_back()) && ascii(text[id.end()..].chars().next()) {
+            out.extend([&text[done..id.start()], "[left out]"]);
+            done = id.end();
         }
     }
-    Ok(texts + &names)
+    out + &text[done..]
 }
 
-/// A text of JSON up to its end, and what comes after it. Half an emoji, which a program leaves that cuts a text, becomes the
-/// sign for "unreadable", because Rust's texts can't hold it.
-fn unescaped(mut rest: &str) -> Option<(String, &str)> {
-    let unit = |digits: &str| u16::from_str_radix(digits.get(..4)?, 16).ok();
-    let mut text = String::new();
-    loop {
-        let at = rest.find(['"', '\\'])?;
-        text += &rest[..at];
-        if rest[at..].starts_with('"') {
-            return Some((text, &rest[at + 1..]));
+/// What is scanned of a request.
+struct Lines {
+    /// Every text, each on a line behind the name of its field, which can tell that it is a secret, and one in a list behind
+    /// the name of the list. `krepis.session_dlp` scans these lines.
+    texts: String,
+    /// Every name.
+    names: String,
+    deadline: Instant,
+}
+
+impl Lines {
+    fn of(body: &[u8], deadline: Instant) -> Result<String> {
+        let (texts, names) = Default::default();
+        let mut lines = Self { texts, names, deadline };
+        let mut from = serde_json::Deserializer::from_slice(body);
+        let read = Field(&mut lines, "\"\"")
+            .deserialize(&mut from)
+            .and_then(|()| from.end());
+        lines.limits()?;
+        read.told("the body")?;
+        Ok(lines.texts + &lines.names)
+    }
+
+    fn limits(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(too_slow());
         }
-        let mut signs = rest[at + 1..].chars();
-        let sign = signs.next()?;
-        rest = signs.as_str();
-        text.push(match sign {
-            'n' => '\n',
-            't' => '\t',
-            'r' => '\r',
-            'b' => '\u{8}',
-            'f' => '\u{c}',
-            'u' => {
-                let first = unit(rest)?;
-                rest = &rest[4..];
-                let second = rest.strip_prefix("\\u").and_then(unit);
-                let both = second.and_then(|second| String::from_utf16(&[first, second]).ok());
-                match both.filter(|both| both.chars().count() == 1) {
-                    Some(emoji) => {
-                        rest = &rest[6..];
-                        emoji.chars().next()?
-                    }
-                    None => char::from_u32(first.into()).unwrap_or(char::REPLACEMENT_CHARACTER),
-                }
-            }
-            itself => itself,
-        });
+        if self.texts.len() + self.names.len() > LONGEST {
+            return Err(Fault::new("a request that is too long to scan"));
+        }
+        Ok(())
+    }
+}
+
+/// Reads a value into the lines, behind the name of its field in quotation marks.
+struct Field<'a>(&'a mut Lines, &'a str);
+
+impl<'de> DeserializeSeed<'de> for Field<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> std::result::Result<(), D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Field<'_> {
+    type Value = ();
+
+    fn expecting(&self, to: &mut Formatter) -> std::fmt::Result {
+        to.write_str("JSON")
+    }
+
+    fn visit_str<E: Error>(self, text: &str) -> std::result::Result<(), E> {
+        self.0.texts.extend([self.1, " = ", &scanned(text), "\n"]);
+        self.0.limits().map_err(E::custom)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> std::result::Result<(), A::Error> {
+        while list.next_element_seed(Field(self.0, self.1))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
+        while let Some(name) = fields.next_key::<String>()? {
+            self.0.names.extend([&scanned(&name), "\n"]);
+            self.0.limits().map_err(Error::custom)?;
+            let name = serde_json::to_string(&name).map_err(Error::custom)?;
+            fields.next_value_seed(Field(self.0, &scanned(&name)))?;
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
     }
 }
 
@@ -234,16 +255,15 @@ pub mod tests {
             json!({"input": {"command": concat!("curl https", "://example.org -u alice", ":q7Zpa9")}}).to_string(),
             // The provider can take the first of two fields, or the second.
             format!(r#"{{"input": "{key}", "input": "x"}}"#),
-            format!(r#"{{"input": "\ud83d {key}"}}"#),
         ] {
             assert!(found(&body), "{body}");
         }
     }
 
     #[test]
-    fn a_model_name_an_id_or_half_an_emoji_refuses_no_request() {
+    fn a_model_name_or_an_id_refuses_no_request() {
         for body in [
-            r#"{"input":"half of one \ud83d, \\ud83d, \ud83d\ude00", "n": [1, -1, 0.5, null, true, 18446744073709551617]}"#,
+            r#"{"input":"\\ud83d, \ud83d\ude00", "n": [1, -1, 0.5, null, true, 18446744073709551617]}"#,
             r#"{"input":"api key claude-credit-sonnet-4-6 (stream_broken), key claude-sonnet-5, api_key=gemini-3.5-flash"}"#,
             concat!(
                 r#"{"input": "hi", "prompt_cache_"#,
@@ -260,13 +280,36 @@ pub mod tests {
         let long = json!({"n ".repeat(1 << 19): vec!["a"; 64]}).to_string();
         // Although an image is left out.
         let image = json!({"data": "A".repeat(LARGEST_REQUEST)}).to_string();
-        for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#, &long, &image] {
+        for body in [
+            r#"{"input": "a\uZZZZb"}"#,
+            r#"{"input": "half an emoji \ud83d"}"#,
+            r#"{"input": "a"} "b""#,
+            &long,
+            &image,
+        ] {
             assert!(SCAN.rules(body.as_bytes(), soon()).is_err());
         }
         let now = Instant::now();
-        assert!(lines(r#"{"input": "a"}"#, now).is_err());
+        assert!(Lines::of(br#"{"input": "a"}"#, now).is_err());
         assert!(SCAN.found("text", now).is_err());
         assert!(SCAN.rules(b"1", now).is_err());
+    }
+
+    #[test]
+    fn a_text_is_scanned_behind_the_name_of_its_field_and_a_name_last() {
+        let body = br#"{"a \"b\"": ["x", {"c": 0.5, "d": "y\nz"}, "w"], "a": {"a": "v"}}"#;
+        let lines = Lines::of(body, soon()).unwrap();
+        let texts = [
+            "\"a \\\"b\\\"\" = x",
+            "\"d\" = y",
+            "z",
+            "\"a \\\"b\\\"\" = w",
+            "\"a\" = v",
+        ];
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [&texts[..], &["a \"b\"", "c", "d", "a", "a"]].concat()
+        );
     }
 
     #[test]
@@ -275,6 +318,7 @@ pub mod tests {
         for left_out in [id, &run] {
             assert_eq!(scanned(left_out), "[left out]");
         }
+        assert_eq!(scanned(&format!("\u{201c}{run}\u{201d}")), "\u{201c}[left out]\u{201d}");
         for kept in [
             &format!("{id}0"),
             &format!("0{id}"),

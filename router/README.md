@@ -9,11 +9,11 @@ The secret scan of our next model router. It runs beside [agentgateway](https://
 | `src/serve.rs` | answers agentgateway over HTTP |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
 
-A request in which no rule finds a secret goes on as it came. Any other is refused with 400, and the message names the rules. So is one whose body isn't JSON, one with too much to scan, or one whose scan isn't over two minutes after it arrived, its wait for a turn included. The program never changes a request: a secret has to be taken out where it came from.
+A request in which no rule finds a secret goes on as it came. Any other is refused with 400, and the message names the rules. So is one whose body isn't JSON or is nested more than 127 deep, one with half an emoji (a lone surrogate) in a text, one with too much to scan, or one whose scan isn't over two minutes after it arrived, its wait for a turn included. The program never changes a request: a secret has to be taken out where it came from.
 
 It is scanned once, as lines: first each text behind the name of its field, as `krepis.session_dlp` does, then each name. A request without a body, such as for the model list, goes on.
 
-It is there for a secret that slipped into the text of our own programs, and has to find at least what `krepis.session_dlp` finds. It is not there against a caller who hides one, for example in pieces that only make a secret when they are put together. Like `krepis.session_dlp` for LiteLLM, it leaves out ids in the form of a UUID and unbroken runs of 2,000 signs or more, such as images, and does not look for a secret in numbers, or for one that is escaped or encoded in another way than its rule knows. Kingfisher's rule for anything that looks random doesn't count when it only found the name of a model.
+It is there for a secret that slipped into the text of our own programs, and has to find at least what `krepis.session_dlp` finds. It is not there against a caller who hides one, for example in pieces that only make a secret when they are put together. Like `krepis.session_dlp` for LiteLLM, it leaves out ids in the form of a UUID (but not next to a sign beyond ASCII) and unbroken runs of 2,000 signs or more, such as images, and does not look for a secret in numbers, or for one that is escaped or encoded in another way than its rule knows. Kingfisher's rule for anything that looks random doesn't count when it only found the name of a model.
 
 Start it with `krepis-router 127.0.0.1:8982`. agentgateway's settings name it like this:
 
