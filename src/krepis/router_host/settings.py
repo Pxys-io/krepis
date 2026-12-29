@@ -224,8 +224,9 @@ class Router(StrictModel):
         if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
             raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
-        if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
-            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")
+        # Such a key would also win over a federation.
+        if (self.claude_plan_callers or self.federated) and any(name.startswith("ANTHROPIC_") for name in self.environment):
+            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers and a federation exclude ANTHROPIC_ variables")
         return self
 
 

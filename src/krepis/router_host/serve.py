@@ -7,8 +7,6 @@ retries the process. A release calls these in order:
 - ``prepare`` (root, while its environment is built) generates and compiles litellm's Prisma client.
 - ``qualify`` (the router's user, before activation) proves what the start will need.
 - ``migrate`` (the router's user, before activation) brings the key store to this release's schema.
-- ``identity`` (before each start, and then by a timer) writes the proof with which litellm signs in to a
-  provider that takes the host's identity in place of a key.
 - ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
   config into the unit's runtime directory and execs litellm with a clean environment. It leaves out
   the models of a provider whose key it can't get; ``qualify`` refuses a release for that.
@@ -45,7 +43,7 @@ from contextlib import suppress
 from functools import partial
 from ipaddress import ip_address
 from pathlib import Path
-from typing import IO, NoReturn, Protocol, cast
+from typing import IO, NoReturn, cast
 
 import yaml
 
@@ -77,8 +75,6 @@ FOLDER = "KREPIS_ROUTER_FOLDER"
 #: litellm imports it by name; it can't be imported here, because only litellm's environment has litellm.
 SCAN = "krepis.router_host.request_scan"
 REPORT_TIMEOUT_S = 30
-#: How long a proof of identity is valid: the most that AWS gives. A new one is written every four minutes.
-PROOF_S = 900
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
                  " ensure(BINARY_PATHS.query_engine)")
@@ -285,6 +281,8 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if (host := router.federated) and (federation := router.upstreams[host].federation):
         for params in (deployment["litellm_params"] for deployment in deployments):
             if params["api_key"] == f"os.environ/{upstream_key_name(host)}":
+                if not str(params["model"]).startswith("anthropic/"):
+                    raise Refused(f"a model of {host} does not speak Anthropic's API, so it can't use the federation")
                 del params["api_key"]  # litellm would take it first
                 params.update(federation.model_dump(), anthropic_identity_token_file=IDENTITY)
     served = cast("list[dict[str, object]]", config["model_list"])
@@ -367,37 +365,6 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
     return resolved, missing
 
 
-class _Sts(Protocol):
-    def get_web_identity_token(self, *, Audience: list[str], SigningAlgorithm: str, DurationSeconds: int) -> dict[str, str]: ...
-
-
-def write_identity(router: Router, folder: Path = Path(RUNTIME)) -> None:
-    """Write a new proof of this host's AWS role, made out to the provider that takes it."""
-    import boto3  # pyright: ignore[reportMissingTypeStubs]
-
-    if router.federated is None:
-        raise Refused("no upstream has a federation")
-    if not folder.is_dir():
-        log("write_identity", IDENTITY, "router_stopped")
-        return
-    sts = cast(_Sts, boto3.client("sts", region_name=router.region))  # pyright: ignore[reportUnknownMemberType]
-    answer = sts.get_web_identity_token(Audience=[router.upstreams[router.federated].address],
-                                        SigningAlgorithm="RS256", DurationSeconds=PROOF_S)
-    # litellm can read it at any moment. mkstemp lets nobody but this user in.
-    descriptor, name = tempfile.mkstemp(dir=folder)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-        _ = file.write(answer["WebIdentityToken"])
-    _ = Path(name).replace(folder / Path(IDENTITY).name)
-    log("write_identity", IDENTITY, "ok")
-
-
-def _proof_age() -> float:
-    try:
-        return time.time() - Path(IDENTITY).stat().st_mtime
-    except FileNotFoundError:
-        return float("inf")
-
-
 def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
     """litellm takes its own lock and applies only what the key store lacks. Its older resolver also
     drops every table of the schema that litellm doesn't know, so a shared key store needs the newer one."""
@@ -460,6 +427,8 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
     import psutil
     import requests
 
+    from .identity import is_valid
+
     port, address = router.listen.port, router.listen.host
     pids = {c.pid for c in psutil.net_connections(kind="tcp")
             if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port}
@@ -484,7 +453,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused("the router offers no model")
     if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
-    if router.federated and _proof_age() > PROOF_S:
+    if router.federated and not is_valid(Path(IDENTITY)):
         raise Refused(f"the router has no valid proof of identity for {router.federated}: see the unit {IDENTITY_UNIT}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}

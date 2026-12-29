@@ -9,12 +9,12 @@ from krepis import host_cli
 from krepis.safe_errors import failure, start_logging
 
 from .render import render
-from .serve import VENV, Refused, log, migrate, prepare, proxy_config, qualify, ready, report, serve, write_identity
+from .serve import VENV, Refused, log, migrate, prepare, proxy_config, qualify, ready, report, serve
 from .settings import Deployment
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "migrate", "identity", "serve", "ready", "report"),
+    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "migrate", "serve", "ready", "report"),
                                 bare=("prepare",))
     args = parser.parse_args(argv)
     step = cast(str, args.command)
@@ -32,8 +32,6 @@ def main(argv: list[str] | None = None) -> int:
             qualify(router, folder)
         elif step == "migrate":
             migrate(router)
-        elif step == "identity":
-            write_identity(router)
         elif step == "serve":
             serve(router, folder)
         elif step == "ready":

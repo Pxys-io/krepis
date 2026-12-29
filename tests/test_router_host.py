@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import socket
@@ -20,6 +21,7 @@ from typing import Any, NoReturn, cast
 import pytest
 import yaml
 
+from krepis.router_host import identity
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
 from krepis.router_host.settings import PLAN_CALLERS, PLAN_USAGE, Deployment, PlanUsage, Router
@@ -340,28 +342,50 @@ FEDERATION = {"anthropic_federation_rule_id": "example-rule", "anthropic_organiz
 FEDERATED: dict[str, object] = {"address": "https://example.com/v1", "federation": FEDERATION}
 
 
+def _proof(seconds: float, name: str = "example") -> str:
+    """What AWS signs, with an invented signature."""
+    claims = json.dumps({"sub": name, "exp": int(time.time() + seconds)}).encode()
+    return f"e30.{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.signature"
+
+
+def _federated(root: Path) -> Path:
+    config = release(root, _upstreams({PROVIDER: FEDERATED}))
+    _registry(lambda doc, _: doc["models"][0].update(endpoints={"anthropic": "http://127.0.0.1:9"}))(config.parent)
+    return config
+
+
 def test_a_provider_that_takes_the_hosts_identity_is_served_without_any_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A key that is left anywhere wins over the identity, and litellm then bills it without a word."""
     monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
     calls: Calls = []
-    config = release(tmp_path, _upstreams({PROVIDER: FEDERATED}))
+    config = _federated(tmp_path)
     with pytest.raises(Exec):
         host.serve(*loaded(config), fetch=lambda name: MASTER_KEY if name == "/example/router/master-key" else pytest.fail(name),
                    execve=capture_exec(calls))
     environment = calls[0][2]
     [params] = [row["litellm_params"] for row in yaml.safe_load((tmp_path / "litellm_config.yaml").read_text())["model_list"]
                 if row["model_name"] == "alpha"]
-    assert "api_key" not in params and params["api_base"] == "https://example.com/v1"
+    assert "api_key" not in params and params["api_base"] == "https://example.com/v1" and params["model"].startswith("anthropic/")
     assert FEDERATION.items() <= params.items() and params["anthropic_identity_token_file"] == "/run/litellm-proxy/identity"
     assert host.upstream_key_name(PROVIDER) not in environment
     assert environment["LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS"] == "/run/litellm-proxy"
     assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
-    proof = "-m krepis.router_host identity --config /srv/example/current/config/config.yaml"
-    assert f"ExecStartPre=-/srv/example/current/venv/bin/python -I {proof}" in (tmp_path / "units/litellm-proxy.service").read_text()
-    assert proof in (tmp_path / "units/litellm-proxy-identity.service").read_text()
+    command = ("/srv/example/current/venv/bin/python -I -m krepis.router_host.identity"
+               " --config /srv/example/current/config/config.yaml\n")
+    assert f"ExecStartPre=-{command}" in (tmp_path / "units/litellm-proxy.service").read_text()
+    assert f"ExecStart={command}" in (tmp_path / "units/litellm-proxy-identity.service").read_text()
     assert "OnUnitInactiveSec=4min" in (tmp_path / "units/litellm-proxy-identity.timer").read_text()
+
+
+def test_a_federation_for_models_that_do_not_speak_anthropics_api_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """They would lose their key and get no sign-in."""
+    config = release(tmp_path, _upstreams({PROVIDER: FEDERATED}))
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert "does not speak Anthropic's API" in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("sign_in", [{}, {"key": "/x", "federation": FEDERATION}], ids=["none", "both"])
@@ -372,6 +396,14 @@ def test_an_upstream_with_no_sign_in_or_two_is_refused(
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config)])
     assert "not_one_sign_in" in capfd.readouterr().err
+
+
+def test_a_key_that_would_win_over_a_federation_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    doc = _set("router", scan_requests=True, upstreams={PROVIDER: FEDERATED}, environment={"ANTHROPIC_API_KEY": "LEAKED"})
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(release(tmp_path, doc))])
+    err = capfd.readouterr().err
+    assert "claude_plan_and_anthropic" in err and "LEAKED" not in err
 
 
 def test_a_second_federation_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
@@ -390,18 +422,24 @@ def test_a_new_proof_replaces_the_old_one_and_only_the_router_can_read_it(
 
     client = boto3.client("sts", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
     monkeypatch.setattr(boto3, "client", lambda *_args, **_settings: client)
-    router, _ = loaded(release(tmp_path, _upstreams({PROVIDER: FEDERATED})))
+    router, _ = loaded(_federated(tmp_path))
     folder = tmp_path / "runtime"
+    first, second = _proof(900, "first"), _proof(900, "second")
     with Stubber(client) as sts:
-        host.write_identity(router, folder)  # the router is stopped, and the timer runs on
+        identity.write(router, folder)  # the router is stopped, and the timer runs on
         folder.mkdir()
-        for proof in ("first-proof", "second-proof"):
-            sts.add_response("get_web_identity_token", {"WebIdentityToken": proof}, {
+        for answer, kept in ((first, first), (second, second), ("no-proof", second)):
+            sts.add_response("get_web_identity_token", {"WebIdentityToken": answer}, {
                 "Audience": ["https://example.com/v1"], "SigningAlgorithm": "RS256", "DurationSeconds": 900})
-            host.write_identity(router, folder)
+            if answer == kept:
+                identity.write(router, folder)
+            else:
+                with pytest.raises(LookupError):
+                    identity.write(router, folder)
             [file] = folder.iterdir()
-            assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", proof, 0o600)
-    assert "-proof" not in capsys.readouterr().err
+            assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", kept, 0o600)
+    err = capsys.readouterr().err
+    assert first not in err and second not in err
 
 
 def _key(answer: object) -> Callable[[str], str]:
@@ -1094,18 +1132,17 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     assert "LEAKED" not in err and MASTER_KEY not in err
 
 
-@pytest.mark.parametrize("age, code", [(None, 1), (1000, 1), (10, 0)], ids=["no-proof", "old-proof", "new-proof"])
-def test_a_router_whose_proof_of_identity_ran_out_is_not_healthy(
+@pytest.mark.parametrize("proof, code", [(None, 1), ("", 1), ("example", 1), (_proof(-10), 1), (_proof(3600), 0)],
+                         ids=["no-file", "empty", "no-proof", "expired", "valid"])
+def test_a_router_without_a_valid_proof_of_identity_is_not_healthy(
     running: Callable[..., tuple[int, Path]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], age: int | None, code: int,
+    capsys: pytest.CaptureFixture[str], proof: str | None, code: int,
 ) -> None:
     """Its calls to that provider all fail, while the model list still answers."""
     _, config = running(upstream=FEDERATED)
-    proof = tmp_path / "identity"
-    monkeypatch.setattr(host, "IDENTITY", str(proof))
-    if age is not None:
-        proof.write_text("example")
-        os.utime(proof, (time.time() - age,) * 2)
+    monkeypatch.setattr(host, "IDENTITY", str(tmp_path / "identity"))
+    if proof is not None:
+        (tmp_path / "identity").write_text(proof)
     assert main(["report", "--config", str(config)]) == code
     assert ("no valid proof of identity" in capsys.readouterr().err) == bool(code)
 
