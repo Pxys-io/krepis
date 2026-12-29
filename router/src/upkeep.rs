@@ -1,9 +1,10 @@
 //! What the router needs from outside. The keys are read once, when it starts, and stand in agentgateway's settings. The
-//! model list and the tokens are kept true while it runs.
+//! model list, the tokens and the plans' usage are kept true while it runs.
 
 use crate::{
-    config::{Config, Credential, SignIn},
+    config::{self, Config, Credential, SignIn, Usage},
     fault::{Fault, Result, Told, log},
+    plan::{History, Meter, Plan, Plans, Record, Table, unusable},
     settings,
 };
 use serde_json::{Map, Value, json};
@@ -15,11 +16,12 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 const EVERY: Duration = Duration::from_secs(60);
+const READ_USAGE: Duration = Duration::from_secs(300);
 /// The proof that is traded once for a token. It may not outlive the credentials of this host's role, and a host gets new ones
 /// five minutes before the old ones end.
 const PROOF_SECONDS: &str = "300";
@@ -31,17 +33,17 @@ pub struct Upkeep {
     secrets: BTreeMap<String, String>,
     /// By provider: the token, and when to get the next one.
     tokens: BTreeMap<String, (String, Instant)>,
+    plans: watch::Sender<Plans>,
+    usage_read: Option<Instant>,
 }
 
 impl Upkeep {
     /// Reads the keys, writes the settings, and starts the rounds. Without AWS or a right model list there is no router:
     /// whatever started the program tries again.
-    /// What it returns is over when the rounds are.
-    pub fn start(config: Config) -> Result<oneshot::Receiver<()>> {
-        let mut upkeep = Self::new(config, Aws("aws".into()))?;
-        let (alive, ended) = oneshot::channel();
+    /// `plans` closes when the rounds end.
+    pub fn start(config: Config, plans: watch::Sender<Plans>) -> Result<()> {
+        let mut upkeep = Self::new(config, Aws("aws".into()), plans)?;
         thread::spawn(move || {
-            let _alive = alive;
             let mut before = None;
             loop {
                 let failed: Vec<_> = upkeep.round().iter().map(Fault::to_string).collect();
@@ -52,10 +54,17 @@ impl Upkeep {
                 thread::sleep(EVERY);
             }
         });
-        Ok(ended)
+        Ok(())
     }
 
-    fn new(config: Config, aws: Aws) -> Result<Self> {
+    fn new(config: Config, aws: Aws, plans: watch::Sender<Plans>) -> Result<Self> {
+        for (name, plan) in &config.plans {
+            if plan.usage.as_ref().is_some_and(|usage| !usage.makes_sense()) {
+                return Err(Fault::new(format!("the usage rule of {name}")));
+            }
+        }
+        // Closed until their records are read.
+        plans.send_replace(Plans(config.plans.iter().filter_map(unread).collect()));
         let mut secrets = aws.parameters(&names(&config))?;
         let sign_ins = config.providers.values().map(|provider| &provider.credential);
         let ids: BTreeSet<_> = sign_ins
@@ -77,6 +86,8 @@ impl Upkeep {
             aws,
             secrets,
             tokens: BTreeMap::new(),
+            plans,
+            usage_read: None,
         };
         upkeep.write_settings()?;
         Ok(upkeep)
@@ -99,6 +110,11 @@ impl Upkeep {
         failed.extend(missing.map(|name| Fault::new(format!("no usable parameter {name}"))));
         failed.extend(self.write_settings().err());
         self.sign_in(&mut failed);
+        if self.usage_read.is_none_or(|at| at.elapsed() >= READ_USAGE) {
+            let before = failed.len();
+            self.read_usage(&mut failed);
+            self.usage_read = (failed.len() == before).then(Instant::now);
+        }
         if failed.is_empty() {
             failed.extend(fs::write(self.config.directory.join("kept"), "").told("kept").err());
         }
@@ -131,6 +147,55 @@ impl Upkeep {
             }
         }
     }
+
+    /// A plan is closed while its record can't be read.
+    fn read_usage(&self, failed: &mut Vec<Fault>) {
+        let mut plans = Plans::default();
+        for (name, mut plan) in self.config.plans.iter().filter_map(unread) {
+            let record = self.record(&plan.rule.meter);
+            // Its meter has an alarm of its own, so an old record is said and doesn't count as a failure here.
+            if let Some(why) = record.as_ref().ok().and_then(|r| unusable(r, SystemTime::now())) {
+                log("plan_usage", json!({"plan": name, "unusable": why}));
+            }
+            let mut told = |fault| failed.push(Fault::new(format!("the use of {name}: {fault}")));
+            plan.history = self.history(&plan.rule).map_err(&mut told).ok().flatten();
+            plan.record = record.map_err(&mut told).ok();
+            plans.0.insert(name, plan);
+        }
+        self.plans.send_replace(plans);
+    }
+
+    /// What a plan's meter wrote last.
+    fn record(&self, meter: &Path) -> Result<Record> {
+        let meter = fs::read_to_string(meter).told("the meter's settings")?;
+        let meter: Meter = serde_yaml_ng::from_str(&meter).told("the meter's settings")?;
+        let record = self.aws.ask(&["s3", "cp", "--quiet", &meter.record, "-"])?;
+        serde_json::from_value(record).told("the record")
+    }
+
+    /// The use at each hour, for a plan that has a free part.
+    fn history(&self, rule: &Usage) -> Result<Option<History>> {
+        let Some(free) = &rule.free else { return Ok(None) };
+        let table = self.aws.ask(&["s3", "cp", "--quiet", &free.history, "-"])?;
+        let table: Table = serde_json::from_value(table).told("the cost table")?;
+        let of_plan = table.usage.into_iter().find(|history| history.model == free.model);
+        of_plan.told("the plan isn't in the cost table").map(Some)
+    }
+}
+
+/// A plan with a line, before anything is known of its use.
+fn unread((name, plan): (&String, &config::Plan)) -> Option<(String, Plan)> {
+    let (programs, rule) = (plan.programs.clone(), plan.usage.clone()?);
+    let (record, history) = (None, None);
+    Some((
+        name.clone(),
+        Plan {
+            programs,
+            rule,
+            record,
+            history,
+        },
+    ))
 }
 
 /// The parameters with the secrets.
@@ -285,11 +350,11 @@ credential = {sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids
     const LIST: &str = "{models: [{id: a, name: A, model: a-1, status: active, upstream_host: sign-in.example, \
         cost_per_1m_input: 1, cost_per_1m_output: 1}], keywords: {}, model_groups: {low: [a]}}";
 
-    /// Its aws command answers with the file `ssm` or `sts`, and fails without one.
+    /// Its aws command answers with the file `ssm`, `sts` or `s3`, and fails without one.
     fn folder() -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
         let aws = folder.path().join("aws");
-        let program = "#!/bin/sh\nfor a; do case $a in ssm|sts) exec cat \"$(dirname \"$0\")/$a\";; esac; done\n";
+        let program = "#!/bin/sh\nfor a; do case $a in ssm|sts|s3) exec cat \"$(dirname \"$0\")/$a\";; esac; done\n";
         fs::write(folder.path().join("list.yaml"), LIST).unwrap();
         fs::write(&aws, program).unwrap();
         fs::set_permissions(&aws, fs::Permissions::from_mode(0o700)).unwrap();
@@ -307,7 +372,11 @@ credential = {sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids
         let config = CONFIG
             .replace('@', folder.to_str().unwrap())
             .replace("EXCHANGE", exchange);
-        Upkeep::new(toml::from_str(&config).unwrap(), Aws(folder.join("aws")))
+        Upkeep::new(
+            toml::from_str(&config).unwrap(),
+            Aws(folder.join("aws")),
+            watch::Sender::default(),
+        )
     }
 
     fn failed(upkeep: &mut Upkeep) -> Vec<String> {
@@ -356,6 +425,38 @@ credential = {sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids
             (settings, "none yet".into())
         );
         assert!(!folder.path().join("kept").exists());
+    }
+
+    #[test]
+    fn a_plan_whose_record_cannot_be_read_is_closed_and_one_without_history_has_the_stricter_line() {
+        let folder = folder();
+        has(folder.path(), &["leaves"]);
+        let mut upkeep = start(folder.path(), "127.0.0.1:1").unwrap();
+        let meter = folder.path().join("meter.yaml");
+        fs::write(&meter, "record: s3://a/b").unwrap();
+        let usage = format!(
+            "usage = {{meter = {meter:?}, percent = 98, hours = 153, free = {{percent = 50, history = \"s3://a/c\", model = \"m\"}}, session = \"s\", session_hours = 6}}"
+        );
+        let plan = format!(
+            r#"plan = {{address = "https://a.example", kind = "openai", keywords = [], programs = [], sign_in = "", {usage}}}"#
+        );
+        let plan = toml::from_str::<toml::Table>(&plan).unwrap()["plan"].clone();
+        upkeep.config.plans.insert("a-plan".into(), plan.try_into().unwrap());
+        let read = |record: &str| {
+            fs::write(folder.path().join("s3"), record).unwrap();
+            let mut failed = Vec::new();
+            upkeep.read_usage(&mut failed);
+            let plans = upkeep.plans.borrow();
+            let plan = &plans.0["a-plan"];
+            (failed.len(), plan.record.as_ref().map(|_| plan.history.is_some()))
+        };
+        // The same answer for the record and for the table.
+        let record = json!({"utc": "2028-01-05T11:00:00+00:00",
+            "weekly": {"used_percent": 1, "week_start": "2028-01-03T00:00:00Z", "resets_at": "2028-01-10T00:00:00Z"},
+            "usage": [{"model": "m", "week_started_at": "2028-01-03T00:00:00+00:00", "used_pct": {"a": 1, "b": null}}]});
+        assert_eq!(read(&record.to_string()), (0, Some(true)));
+        assert_eq!(read(&record.to_string().replace(r#""m""#, r#""n""#)), (1, Some(false)));
+        assert_eq!(read("{}"), (2, None));
     }
 
     #[test]
