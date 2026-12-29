@@ -1,27 +1,20 @@
 # krepis-router
 
-Stands between [agentgateway](https://agentgateway.dev), our next model router, and our secret scan. agentgateway does everything else and asks this program about each request before a provider gets it.
+What [agentgateway](https://agentgateway.dev) lacks for our next model router. It runs beside agentgateway, which does everything else.
 
 | File | What it does |
 |---|---|
 | `src/serve.rs` | answers agentgateway over HTTP |
 | `src/scan.rs` | asks `krepis.scan_server`, which runs the scan that today's router has too, `krepis.session_dlp` |
+| `src/settings.rs`, `src/config.rs` | writes agentgateway's settings from the model list, the callers, the providers and the plans |
+| `src/upkeep.rs` | reads the keys once from AWS's parameter store. Every minute it reads the model list again, and gets a new token in time where a provider takes a proof of the server's role instead of a key |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
 
 A request in which no rule finds a secret goes on as it came. Any other is refused with 400, and the message names the rules. So is a compressed one that can't be read. One that wasn't scanned, because the scan failed, took over two minutes or could not read it, gets 503, as in today's router. The program never changes a request: a secret has to be taken out where it came from.
 
-Start `python -m krepis.scan_server 8984`, then `krepis-router 127.0.0.1:8982 127.0.0.1:8984`. agentgateway's settings name it like this:
+Start `python -m krepis.scan_server 8984`, then `krepis-router config.toml`; `src/config.rs` explains each line. It needs the AWS command. Then start agentgateway with `settings.json` from the config's `directory`. That file has the keys, so only its owner may read it. No key is in the log. Without AWS at its start the program ends, and what an earlier run wrote stays. A changed key needs a new start.
 
-```yaml
-llm:
-  policies:
-    extAuthz:
-      host: 127.0.0.1:8982
-      protocol: {http: {}}
-      includeRequestBody: {maxRequestBytes: 33554432}
-      policies: {http: {requestTimeout: 5m}}
-      failureMode: {denyWithStatus: 503}
-```
+Whoever runs it starts it again when it ends, and watches two things: that words sent to its address get 200, as said below, because agentgateway refuses every request without it, and that the file `kept` in the directory is younger than ten minutes. It is as old as the last minute in which nothing failed, and the log names what did. A model list that breaks one of the rules of `krepis.model_registry` on which the gateway depends counts as a failure: the settings of before stay.
 
 agentgateway takes in a whole request, asks with its body, and waits: 200 lets the request go on, any other answer goes to the caller. It refuses a request of more than 32 MB itself, with 413, and every request with 503 while the program doesn't answer.
 

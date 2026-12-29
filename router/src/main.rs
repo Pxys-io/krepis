@@ -1,10 +1,12 @@
-//! Between agentgateway and our secret scan: agentgateway asks it about each request before a provider gets it.
+//! The part of our router that agentgateway doesn't have: it writes agentgateway's settings, and has each request
+//! scanned for secrets.
 
 use krepis_router::{
+    config,
     fault::{Fault, Result, Told, end, log},
-    serve,
+    serve, upkeep,
 };
-use std::{net::SocketAddr, time::Instant};
+use std::{path::PathBuf, time::Instant};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -13,19 +15,24 @@ async fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|panic| {
         end(&panic.location().map(ToString::to_string).unwrap_or_default());
     }));
-    let [address, scan] = [1, 2].map(|at| {
-        let address = std::env::args_os()
-            .nth(at)
-            .and_then(|address| address.into_string().ok());
-        address
-            .told("usage: krepis-router <its own address:port> <the scan's address:port>")?
-            .parse::<SocketAddr>()
-            .told("an address")
-    });
-    let (address, start) = (address?, Instant::now());
-    let app = serve::app(scan?);
-    let listener = TcpListener::bind(address).await.told("the address")?;
+    let file = PathBuf::from(std::env::args_os().nth(1).told("usage: krepis-router <config.toml>")?);
+    let config = std::fs::read_to_string(&file).told("the config")?;
+    let mut config: config::Config = toml::from_str(&config).told("the config")?;
+    if let Some(folder) = file.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        std::env::set_current_dir(folder).told("the config's folder")?;
+    }
+    // agentgateway starts in another folder, and its settings name files in this one.
+    config.directory = std::fs::canonicalize(&config.directory).told("the directory for the settings")?;
+    let start = Instant::now();
+    let app = serve::app(config.scan_server);
+    let listener = TcpListener::bind(config.scan).await.told("the address")?;
+    // After the address, so that a second program on it ends before it writes anything.
+    let upkeep_ended = upkeep::Upkeep::start(config)?;
     log("ready", serde_json::json!({"seconds": start.elapsed().as_secs_f64()}));
-    serve::serve(listener, app).await;
-    Err(Fault::new("the server ended"))
+    let ended = tokio::select! {
+        () = serve::serve(listener, app) => "the server ended",
+        // Only a panic ends it. The program ends too, so that whatever started it sees that and starts it again.
+        _ = upkeep_ended => "the upkeep ended",
+    };
+    Err(Fault::new(ended))
 }
