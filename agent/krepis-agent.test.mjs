@@ -125,7 +125,7 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
       } else if (body.stream) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const used = JSON.stringify(body.messages).includes('"tool_result"');
-        response.end((tool && !used ? uses(tool) : events).map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
+        response.end((typeof tool === 'function' ? tool(request) : tool && !used ? uses(tool) : events).map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
       } else {
         json({ ...reply, content: [{ type: 'text', text: tool ? '<block>no</block>' : 'Hello from the fake router' }], stop_reason: 'end_turn' });
       }
@@ -260,8 +260,27 @@ test('runs a shell command in write mode without a question, and with the variab
   // The judge of auto mode is another Claude model, which has no tools.
   assert.ok(requests.some(({ body }) => body.model !== version), 'the judge was asked');
   assert.ok(requests.every(({ body }) => body.model === version || !body.tools?.length));
-  // By this the router tells new work from a helper of a running task.
-  assert.deepEqual(requests.map(({ headers }) => headers['x-claude-code-request-class']), ['main', 'auxiliary', 'main']);
+});
+
+// The router's limit goes by this.
+test('Claude Code tells new work from a helper, a subagent and a shortened conversation', async (t) => {
+  const of = ({ headers }) => headers['x-claude-code-request-class'];
+  let main = 0;
+  const { prompt, requests } = await fixture(t, {
+    externalTools: false,
+    tool(request) {
+      if (of(request) !== 'main' || ++main > 2) return events;
+      if (main === 1) return uses({ name: 'Agent', input: { description: 'Look', prompt: 'Look', subagent_type: 'general-purpose' } });
+      // So long that Claude Code shortens the conversation before it goes on.
+      return JSON.parse(JSON.stringify(uses({ name: 'Read', input: { file_path: '/etc/hostname' } }))
+        .replaceAll('"input_tokens":12', '"input_tokens":990000').replace('toolu_example', 'toolu_second'));
+    },
+  });
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
+  assert.deepEqual([...new Set(requests.map(of))].sort(), ['auxiliary', 'compaction', 'main', 'subagent']);
+  // A shortened conversation can start without an answer of the model's, as new work does.
+  const starts = requests.filter((request) => of(request) === 'main' && request.body.messages.every(({ role }) => role !== 'assistant'));
+  assert.deepEqual(starts.map(({ headers }) => headers['x-claude-code-context-compacted']), [undefined, 'auto']);
 });
 
 test('asks before each write in a session that starts as a review', async (t) => {
