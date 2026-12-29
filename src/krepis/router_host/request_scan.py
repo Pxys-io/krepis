@@ -33,6 +33,7 @@ from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
 
+from . import identity
 from .plan_line import PlanLine
 from .scan_alert import Told
 from .serve import Refused, log
@@ -256,6 +257,7 @@ class Scan(CustomLogger):
 
         app = cast(_Served, getattr(proxy_server, "app"))
         app.middleware_stack = _Gate(app.middleware_stack)
+        identity.install()
 
     async def async_filter_listed_models(self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]) -> Sequence[str]:
         """Show the models of a plan only to a caller that may use it."""

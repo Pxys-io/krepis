@@ -269,6 +269,18 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
+    for host, upstream in router.upstreams.items():
+        if not upstream.federation:
+            continue
+        signed_in = [params for deployment in deployments
+                     if (params := deployment["litellm_params"])["api_key"] == f"os.environ/{upstream_key_name(host)}"]
+        if not signed_in:
+            raise Refused("no model is served from the upstream with a federation")
+        for params in signed_in:
+            if not str(params["model"]).startswith("anthropic/"):
+                raise Refused("a model of the upstream with a federation does not speak Anthropic's API, so it can't use that")
+            del params["api_key"]  # litellm would take it first
+            params.update(upstream.federation.litellm_params(upstream.address))
     served = cast("list[dict[str, object]]", config["model_list"])
     offered = _name_models(folder / inputs.registry, served, router.plan_callers)
     aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
@@ -331,6 +343,8 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for host, upstream in router.upstreams.items():
+        if upstream.key is None:
+            continue
         try:
             value, reason = fetch(upstream.key).strip(), "empty"
         except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
@@ -428,7 +442,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
     if not answer.json()["data"]:
         raise Refused("the router offers no model")
-    if missing := [host for host in router.upstreams if upstream_key_name(host) not in environment]:
+    if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}
