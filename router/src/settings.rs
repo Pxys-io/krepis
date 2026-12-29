@@ -475,7 +475,6 @@ model_groups: {low: [gpt-gone, gpt-old-name]}
 "#;
     const CONFIG: &str = r#"
 scan = "127.0.0.1:1"
-scan_server = "127.0.0.1:2"
 models = "list.yaml"
 directory = "/keys"
 [agentgateway]
