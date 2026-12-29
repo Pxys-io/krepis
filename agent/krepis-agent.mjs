@@ -232,7 +232,8 @@ async function read(router, path) {
 
 /**
  * Whether a new task may start on a plan, from the router's header. A router without a line for its plans has no header.
- * Any other answer than yes or no is a fault in the router's setup that lasts until a person repairs it, so it counts as one.
+ * Any other answer than yes or no counts as a broken setup: the router looks again by itself, but most of its causes last
+ * until a person repairs them.
  */
 function mayStart(usage, mode) {
   if (usage === null) return;
