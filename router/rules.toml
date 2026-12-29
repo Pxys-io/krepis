@@ -51,7 +51,8 @@ keywords = ["webhook.office.com", "webhookb2", "incomingwebhook"]
 regex = '(?m)https://[a-z0-9]+\.webhook\.office\.com/webhookb2/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}'
 
 [[rules]]
-filter = '(entropy(finding["secret"]) <= 3.3) || (matchesAny(finding["secret"], [`^(?:\$?\{+[\w.-]+\}+|<[\w-]+>)(?:\\n)?$`]))'
+# Not a password: a variable, and without quotes a call, a name of several words or a path, as in code.
+filter = '''(entropy(finding["secret"]) <= 3.3) || (matchesAny(finding["secret"], [`^(?:\$?\{+[\w.-]+\}+|<[\w-]+>)(?:\\n)?$`])) || (matchesAny(finding["match"], [`[=:]\s*[A-Za-z_][\w.]*[(\[]`, `[=:]\s*(?:[A-Za-z]+[._])+[A-Za-z]+[,;)]*$`, `[=:]\s*(?:/[a-z._-]+){2,}$`]))'''
 id = "password-assignment"
 keywords = ["password", "passwd"]
 regex = '''(?m)(?i)[\w.-]{0,40}(?:password|passwd)["']?\s{0,3}(?:=|:)\s{0,3}["']?([^\s"'`]{12,})'''

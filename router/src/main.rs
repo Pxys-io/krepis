@@ -269,6 +269,17 @@ mod tests {
                 "{secret}"
             );
         }
+        // A password, and code that only handles one.
+        let password = |value: &str| message(&["db_password", value].join(" = "));
+        assert_eq!(status(&app, password(concat!("hunter2", "Vq9xL4mT")), None).await, 400);
+        for code in [
+            "secrets.token_urlsafe(32)",
+            "config.smtp_password",
+            "Optional[str]",
+            "/example/db_password",
+        ] {
+            assert_eq!(status(&app, password(code), None).await, 200, "{code}");
+        }
         // A secret as a name; a field that is there twice; a small request whose lines would fill the memory.
         let name = json!({"input": [{"arguments": {github: 1}}]}).to_string();
         let twice = format!(r#"{{"input": "{github}", "input": "clean"}}"#);

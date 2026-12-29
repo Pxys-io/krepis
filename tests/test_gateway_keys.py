@@ -1,5 +1,6 @@
 """krepis.gateway_keys: what the model gateway would do without a right key."""
 import hashlib
+import sys
 import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -21,6 +22,7 @@ def aws(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     client = MagicMock()
     client.get_parameter.side_effect = lambda Name, WithDecryption: {"Parameter": {"Value": f"key of {Name}\n"}}
     client.get_web_identity_token.return_value = {"WebIdentityToken": "proof"}
+    monkeypatch.setitem(sys.modules, "litellm", None)  # the job's own packages have none
     monkeypatch.setattr("boto3.client", lambda service, region_name: client)
     monkeypatch.setattr("krepis.router_host.identity._sts", lambda: client)
     answer = MagicMock(json=lambda: {"access_token": "token"})

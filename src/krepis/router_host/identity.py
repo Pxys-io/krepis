@@ -28,9 +28,9 @@ def _sts() -> _Sts:
 
 def proof(reference: str) -> str | None:
     """What litellm's own reader gives, and for `oidc/aws/<audience>` AWS's signed statement of this host's role."""
-    from litellm.secret_managers.main import get_secret_str  # pyright: ignore[reportMissingTypeStubs]
-
     if not reference.startswith(AWS_PROOF):
+        from litellm.secret_managers.main import get_secret_str  # pyright: ignore[reportMissingTypeStubs]
+
         return get_secret_str(reference)
     try:
         # A proof may not outlive the credentials of the role, and a host gets new ones five minutes before the old ones end.
