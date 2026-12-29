@@ -2460,6 +2460,8 @@ def test_job_service_staging_adds_exec_condition_only_for_run_when_jobs(tmp_path
 
 def test_job_condition_skips_only_a_clean_fresh_own_check_and_publishes_skipped_freshness(
         tmp_path, settings, deployment, capsys):
+    from botocore.exceptions import ClientError
+
     from krepis.agent_slot import job
 
     now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
@@ -2476,13 +2478,18 @@ def test_job_condition_skips_only_a_clean_fresh_own_check_and_publishes_skipped_
     class Store:
         def __init__(self):
             self.objects = {}
+            self.deny_writes = False
 
         def put_object(self, *, Bucket, Key, Body, ContentType):
+            if self.deny_writes:
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "private bucket detail"}},
+                                  "PutObject")
             self.objects[Bucket, Key] = Body
 
         def get_object(self, *, Bucket, Key):
             if (Bucket, Key) not in self.objects:
-                raise KeyError("missing")
+                raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "The specified key does not exist."}},
+                                  "GetObject")
             return {"Body": io.BytesIO(self.objects[Bucket, Key])}
 
     store = Store()
@@ -2506,12 +2513,16 @@ def test_job_condition_skips_only_a_clean_fresh_own_check_and_publishes_skipped_
         return job.condition_main(["--config", str(config), "--agent", AGENT, "--job", "report",
                                    "--check", "review"], s3=store, build=build, command=command, now=now)
 
-    assert condition({"check_id": "review", "status": "ok", "findings": []}) == 1
+    assert condition({"check_id": "review", "status": "ok", "findings": [],
+                      "ran_at": "2026-12-24T11:30:00Z", "cadence_minutes": 60}) == 1
     assert json.loads(capsys.readouterr().out.strip()) == {
         "event": "agent_job", "outcome": "skipped", "reason": "no_findings"}
     published = json.loads(store.objects[job_key])
     assert (published["status"], published["findings"], published["skipped"], published["cadence_minutes"]) == (
         "ok", [], True, 60)
+    assert condition({"status": "ok"}) == 1
+    assert json.loads(capsys.readouterr().out.strip())["reason"] == "no_findings"
+    assert json.loads(store.objects[job_key])["skipped"] is True
     for value in (
         {"check_id": "review", "status": "attention", "findings": [{"key": "x"}]},
         {"status": "attention", "findings": []},
@@ -2525,7 +2536,10 @@ def test_job_condition_skips_only_a_clean_fresh_own_check_and_publishes_skipped_
     for unreadable in (
         {"check_id": "review", "status": "ok", "findings": [],
          "valid_until": "2026-12-24T11:00:00+00:00"},
+        {"status": "ok", "findings": [], "ran_at": "2026-12-24T10:00:00Z", "cadence_minutes": 60},
+        {"status": "ok", "findings": [], "ran_at": "2026-12-24T11:30:00Z"},
         {"check_id": "other", "status": "ok", "findings": []},
+        {"status": "ok", "findings": None},
         b'{"status": "ok", "status": "ok", "findings": []}',
         b'{"status": "ok", "findings": [], "x": NaN}',
         None,
@@ -2549,4 +2563,10 @@ def test_job_condition_skips_only_a_clean_fresh_own_check_and_publishes_skipped_
                                "--check", "review"], s3=store, build=broken_build, command=command, now=now) == 0
     out = capsys.readouterr().out
     assert "secret detail" not in out and json.loads(out.strip())["reason"] == "skip_publish_failed"
+    assert job_key not in store.objects
+
+    store.deny_writes = True
+    assert condition({"status": "ok"}) == 0
+    out = capsys.readouterr().out
+    assert "private bucket detail" not in out and json.loads(out.strip())["reason"] == "skip_publish_failed"
     assert job_key not in store.objects

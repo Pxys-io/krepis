@@ -100,7 +100,7 @@ def render(deployment: Deployment, directory: Path, *, config: Path | None = Non
     interpreter = current / "venv/bin/python"
     config_file = current / "config" / release.source.config.name
     python = f"{interpreter} -I"
-    config = f"--config {config_file}"
+    config_arg = f"--config {config_file}"
     slot = f"{python} -m krepis.agent_slot.slot"
     promote = f"{python} -m krepis.agent_slot.promote"
     # Pages a failed run with the operator's registry text (UNIT_FAILURE_ALERT_REGISTRY).
@@ -138,7 +138,7 @@ BindsTo={network.GUARD_UNIT}
 
 [Service]
 Type=oneshot
-ExecStart={slot} run --agent %i {config}
+ExecStart={slot} run --agent %i {config_arg}
 Environment={home}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
 Environment={path}
@@ -151,7 +151,7 @@ Delegate=yes
 {memory(unit.slot_memory)}
 TasksMax=256
 TimeoutStartSec=50min
-ExecStopPost=-{failure_page} slot {config} --agent %i
+ExecStopPost=-{failure_page} slot {config_arg} --agent %i
 StandardOutput=journal
 StandardError=journal
 """
@@ -175,8 +175,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={promote} run --agent %i {config}
-ExecStopPost={promote} recover --agent %i {config}
+ExecStart={promote} run --agent %i {config_arg}
+ExecStopPost={promote} recover --agent %i {config_arg}
 Environment={home}
 Environment={path}
 StateDirectory={swap_state}
@@ -266,7 +266,7 @@ WantedBy=timers.target
             f"d {agent.root} 0700 root root -\n"
             f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
 
-        units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
+        units += agent_units(name, agent, python=python, config=config_arg, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory,
                              jobs=jobs.get(name))

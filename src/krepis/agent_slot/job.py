@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from krepis.safe_arguments import ArgumentParser
@@ -349,6 +349,16 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     return done(f"run {run_id} done" + (f", {len(rows.new)} new, {rows.later} later" if rows is not None else ""))
 
 
+def _check_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
 def condition_decision(document: object, *, check: str, now: datetime) -> bool | None:
     """Whether a job's `run_when` check says to skip: True for `ok` with no findings, False to run,
     None when the record is unreadable or stale and must never silently skip."""
@@ -358,16 +368,18 @@ def condition_decision(document: object, *, check: str, now: datetime) -> bool |
     if "check_id" in row and row["check_id"] != check:
         return None
     if "valid_until" in row:
-        value = row["valid_until"]
-        if not isinstance(value, str):
+        until = _check_time(row["valid_until"])
+        if until is None or now > until:
             return None
-        try:
-            until = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
+    elif "ran_at" in row or "cadence_minutes" in row:
+        # fleet_check_result only supplies valid_until with explicit grace. Otherwise use the
+        # advertised cadence (null for event-driven checks); minimal records have neither field.
+        ran_at = _check_time(row.get("ran_at"))
+        if ran_at is None or ran_at > now or "cadence_minutes" not in row:
             return None
-        if until.tzinfo is None:
-            return None
-        if now > until:
+        cadence = row["cadence_minutes"]
+        if cadence is not None and (
+                type(cadence) is not int or cadence <= 0 or (now - ran_at).total_seconds() / 60 > cadence):
             return None
     status = row.get("status")
     if not isinstance(status, str):
@@ -376,7 +388,7 @@ def condition_decision(document: object, *, check: str, now: datetime) -> bool |
         return False
     if status not in ("ok", "attention", "error"):
         return None
-    findings = row.get("findings")
+    findings = row.get("findings", [])
     if not isinstance(findings, list):
         return None
     if status == "ok":
@@ -388,7 +400,7 @@ def read_condition(s3: slot.ObjectStore, settings: Settings, check: str, now: da
     """Read the check's `latest.json`; None for any failure, malformed record or stale/foreign record."""
     try:
         response = s3.get_object(Bucket=settings.bucket, Key=settings.check_path(f"{check}/latest.json"))
-        body = response["Body"]
+        body = cast(BinaryIO, response["Body"])
         try:
             document = json_document(body.read().decode())
         finally:
@@ -422,8 +434,6 @@ def condition(*, settings: Settings, agent: str, job: str, deployment: LiveSetti
         envelope = build(check_id=identity, label=label(agent, job), status="ok",
                          summary=f"{label(agent, job)}: skipped, {check} had no findings",
                          cadence_minutes=cadence, findings=[], now=now)
-        if not isinstance(envelope, dict):
-            raise ValueError("envelope builder returned no mapping")
         envelope["skipped"] = True
         publish_envelope(s3, settings, identity, envelope)
     except Exception as error:  # noqa: BLE001 - fixed error class only; fall through to run the job
