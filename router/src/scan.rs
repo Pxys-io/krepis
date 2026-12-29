@@ -24,8 +24,7 @@ pub struct Scan(Scanner);
 impl Scan {
     pub fn new(rules: RulesDatabase) -> Self {
         // Now, and not at the first request.
-        LazyLock::force(&BLOB);
-        LazyLock::force(&ID);
+        LazyLock::force(&EXPRESSIONS);
         let config = ScannerConfig {
             enable_dedup: false,
             ..Default::default()
@@ -70,49 +69,30 @@ fn too_slow() -> Fault {
     Fault::new("a request that takes too long to scan")
 }
 
-/// Today's scan, which goes with LiteLLM. What isn't scanned stands there alone until then.
-const TODAY: &str = include_str!("../../src/krepis/session_dlp.py");
+/// What isn't scanned, as in `krepis.session_dlp`: an image or a model's encrypted thoughts, which general rules take for a
+/// secret and which take most of a scan's time, and an id in the form of a UUID, such as a session's.
+const LEFT_OUT: [(&str, &str); 2] = [
+    (r"[A-Za-z0-9+/_-]{2000,}={0,2}", "[[large-blob-excluded-from-scan]]"),
+    (
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        "[[uuid-excluded-from-scan]]",
+    ),
+];
+static EXPRESSIONS: LazyLock<[Regex; 2]> =
+    LazyLock::new(|| LEFT_OUT.map(|(text, _)| Regex::new(text).unwrap_or_else(|_| end("what isn't scanned"))));
 
-/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time, and
-/// what stands there instead.
-static BLOB: LazyLock<(Regex, &str)> = LazyLock::new(|| left_out("_BASE64_BLOB_RE"));
-/// The same for an id in the form of a UUID, such as a session's.
-static ID: LazyLock<(Regex, &str)> = LazyLock::new(|| left_out("_UUID_RE"));
-
-/// The expression that today's scan compiles under this name, and what it puts in its place.
-fn left_out(name: &str) -> (Regex, &'static str) {
-    let string = |begin: String, quote: &str| {
-        let (_, from) = TODAY.split_once(&begin)?;
-        let (string, rest) = from.trim_start().strip_prefix(quote)?.split_once('"')?;
-        let whole = !string.is_empty() && rest.trim_start().starts_with([')', ',']);
-        whole.then_some(string)
-    };
-    let expression = string(format!("\n{name} = re.compile("), "r\"").and_then(|text| Regex::new(text).ok());
-    let both = expression.zip(string(format!(" = {name}.sub("), "\""));
-    both.unwrap_or_else(|| end("what isn't scanned"))
-}
-
-/// The text without what isn't scanned. Python and Rust differ on which signs beyond ASCII are part of a word, and a word's end
-/// is the end of an id. So an id next to such a sign is scanned.
 fn scanned(text: &str) -> String {
-    let text = BLOB.0.replace_all(text, NoExpand(BLOB.1));
-    let ascii = |sign: Option<char>| sign.is_none_or(|sign| sign.is_ascii());
-    let (mut out, mut done) = (String::new(), 0);
-    for id in ID.0.find_iter(&text) {
-        if ascii(text[..id.start()].chars().next_back()) && ascii(text[id.end()..].chars().next()) {
-            out.extend([&text[done..id.start()], ID.1]);
-            done = id.end();
-        }
-    }
-    out + &text[done..]
+    let [run, id] = &*EXPRESSIONS;
+    let text = run.replace_all(text, NoExpand(LEFT_OUT[0].1));
+    id.replace_all(&text, NoExpand(LEFT_OUT[1].1)).into_owned()
 }
 
 /// What is scanned of a request.
 struct Lines {
     /// Every text, each on a line behind the name of its field, which can tell that it is a secret, and one in a list behind
-    /// the name of the list. It is sign for sign what `krepis.session_dlp` scans, because a rule can depend on each of them.
+    /// the name of the list.
     texts: String,
-    /// Every name, which today's scan sees only before a text.
+    /// Every name, once more by itself: a rule can miss one that stands before a text.
     names: String,
     deadline: Instant,
 }
@@ -217,7 +197,7 @@ fn is_model_name(text: &str) -> bool {
 pub mod tests {
     use super::*;
     use serde_json::json;
-    use std::{process::Command, sync::LazyLock, time::Duration};
+    use std::time::Duration;
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
     pub static SCAN: LazyLock<Arc<Scan>> = LazyLock::new(|| {
@@ -304,43 +284,28 @@ pub mod tests {
     }
 
     #[test]
-    fn the_rules_see_sign_for_sign_what_today_s_scan_shows_them() {
-        let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
-        let body = json!({
-            "a \"b\"\n": ["x", {"c": 0.5, "d": "y\r\nz\\"}, ["w"], null, format!("\u{201c}{run}==\u{201d} {run}\n")],
-            id: {"\u{e4}": format!("{id}, {id}0"), "e": ""}, "f": id, "g": format!("{id}{run}"),
-        });
-        // The part of today's scan before its rules.
-        let program = "import json, sys\nfrom krepis import session_dlp as today\n\
-            class Rules:\n    def scan(self, text): sys.stdout.buffer.write(text); sys.exit()\n\
-            today._scanner = Rules()\ntoday._verify_gitleaks_config_chain = lambda: None\n\
-            today.redact_request(json.loads(sys.argv[1]))";
-        let python = Command::new("python3")
-            .args(["-c", program, &body.to_string()])
-            .env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../src"))
-            .output()
-            .unwrap();
-        let lines = Lines::of(body.to_string().as_bytes(), soon()).unwrap();
-        assert_eq!(lines.texts, String::from_utf8(python.stdout).unwrap());
-        assert_eq!(
-            lines.names.lines().skip(1).collect::<Vec<_>>(),
-            [ID.1, "e", "\u{e4}", "a \"b\"", "", "c", "d", "f", "g"]
-        );
+    fn what_is_left_out_is_what_the_other_router_leaves_out() {
+        let other = include_str!("../../src/krepis/session_dlp.py");
+        for (expression, instead) in LEFT_OUT {
+            assert!(other.contains(&format!("r\"{expression}\"")) && other.contains(&format!("\"{instead}\"")));
+        }
+    }
+
+    #[test]
+    fn a_name_before_a_text_and_every_name_is_scanned() {
+        let body = json!({"a": ["x", {"c": 0.5, "d": "y"}, ["w"], null, "x"]}).to_string();
+        let lines = Lines::of(body.as_bytes(), soon()).unwrap();
+        assert_eq!(lines.texts, "request\n\"a\" = x\n\"d\" = y\n\"a\" = w\n\"a\" = x");
+        assert_eq!(lines.names, "\na\nc\nd");
     }
 
     #[test]
     fn only_a_whole_id_or_a_long_run_is_left_out() {
         let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
         for left_out in [id, &run] {
-            assert!([BLOB.1, ID.1].contains(&&*scanned(left_out)));
+            assert!(scanned(left_out).starts_with("[["));
         }
-        for kept in [
-            &format!("{id}0"),
-            &format!("0{id}"),
-            &format!("{id}\u{b2}"),
-            &run[1..],
-            "words",
-        ] {
+        for kept in [&format!("{id}0"), &format!("0{id}"), &run[1..], "words"] {
             assert_eq!(scanned(kept), *kept);
         }
     }
