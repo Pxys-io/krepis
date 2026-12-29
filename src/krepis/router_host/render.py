@@ -5,11 +5,9 @@ from pathlib import Path
 
 from krepis.host_units import Units
 
-from .settings import Deployment
+from .settings import RUNTIME, Deployment
 
 PROXY_UNIT = "litellm-proxy.service"
-#: systemd creates it empty for each start and removes it at each stop.
-RUNTIME = "litellm-proxy"
 #: Someone waits for every answer, so on a busy host the router goes before the jobs, which have 100 or less.
 CPU_WEIGHT = 1000
 

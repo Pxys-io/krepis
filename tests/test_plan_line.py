@@ -104,9 +104,12 @@ def test_the_model_list_says_it_to_a_caller_that_was_let_in(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, status: int, told: bool) -> None:
     pytest.importorskip("litellm")
     from krepis.router_host import request_scan
+    from krepis.router_host.identity import Identity
+    from krepis.router_host.settings import SignIn
 
     now = START + timedelta(hours=2)
     monkeypatch.setattr(request_scan, "LINE", _line(tmp_path, Store(_record(1, written=now)), now))
+    monkeypatch.setattr(request_scan, "IDENTITY", Identity(SignIn(address="https://example.com", params={})))
     sent: list[Any] = []
 
     async def app(_scope: object, _receive: object, send: Any) -> None:
@@ -118,4 +121,5 @@ def test_the_model_list_says_it_to_a_caller_that_was_let_in(
 
     scope: Any = {"type": "http", "method": "GET", "path": path, "headers": []}
     asyncio.run(request_scan._Gate(app)(scope, None, send))  # type: ignore[arg-type]
-    assert sent[0]["headers"] == [(b"a", b"b"), *([(b"krepis-plan-usage", b'{"claude-plan": {"open": true}}')] if told else [])]
+    said = [(b"krepis-plan-usage", b'{"claude-plan": {"open": true}}'), (b"krepis-identity", b"failed")]
+    assert sent[0]["headers"] == [(b"a", b"b"), *(said if told else [])]
