@@ -13,6 +13,7 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
+from nousergon_lib.agent_pr import GITHUB
 
 from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
 from krepis.agent_slot.settings import LeadBot
@@ -182,14 +183,29 @@ def test_write_applied(folder):
         "bot_reason": None, "run_id": "bot-run-1"}
     assert asked == [{**sent()[0], "repo": "unlisted", "body": "Approved by the operator.\n\nDone."}]
     assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
-        "proposal": PROPOSAL, "outcome": "done", "url": f"https://github.com/{BOT.owner}/unlisted/issues/32"}
+        "proposal": PROPOSAL, "outcome": "done", "url": f"{GITHUB}/{BOT.owner}/unlisted/issues/32"}
     assert lead_run.ledger(folder, AGENT, time.time()) == []
+
+
+def test_write_label_only_edit_preserves_null_body_with_attribution(folder):
+    action = {**plan()[1], "body": None}
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan(action=action, attribution="Approved by the operator."))
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        return {"outcome": "ok", "number": request["number"]}
+
+    status, line = _write_unit(folder, answer)
+    assert status == 0, line
+    assert asked == [{**sent()[1], "repo": "unlisted", "body": None}]
 
 
 @pytest.mark.parametrize(("plan_fields", "apply", "requests"), [
     pytest.param({}, "apply", 1, id="bot-refuses-unlisted-repo"),
     pytest.param({"repo": "other/tools"}, "apply", 0, id="another-owner"),
     pytest.param({"action": {"kind": "merge"}}, "apply", 0, id="unknown-action"),
+    pytest.param({"action": {**plan()[1], "body": False}}, "apply", 0, id="invalid-edit-body"),
     pytest.param({}, "record", 0, id="record-only"),
     pytest.param({"proposal": FIRE}, "apply", 0, id="mismatched-proposal"),
     pytest.param(None, "apply", 0, id="malformed-json"),

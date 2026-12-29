@@ -21,6 +21,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from nousergon_lib.agent_pr import GITHUB
+
 from krepis.strict_config import json_document
 
 from . import agent_folder, network, swap
@@ -471,14 +473,15 @@ def _finish_write(folder: int, agent: str, proposal: str, bot: LeadBot | None, a
         if apply != "apply":
             raise Refused("write_refused")
         request = _request(claimed.get("action"), full, repo)
-        if "body" in request and not isinstance(request["body"], str):
+        body = request.get("body")
+        if body is not None and not isinstance(body, str):
             raise Refused("write_refused")
         if "attribution" in claimed:
             attribution = claimed["attribution"]
             if not isinstance(attribution, str):
                 raise Refused("write_refused")
-            if "body" in request:
-                request["body"] = f"{attribution}\n\n{request['body']}"
+            if isinstance(body, str):
+                request["body"] = f"{attribution}\n\n{body}"
     except Refused:
         outcome = refusal
     else:
@@ -490,7 +493,7 @@ def _finish_write(folder: int, agent: str, proposal: str, bot: LeadBot | None, a
         if status in ("ok", "refused") or line["run_id"] is not None:
             line["bot_reason"] = _bot_token(reason)
         if status == "ok" and type(number) is int and number > 0:
-            outcome = {"outcome": "done", "url": f"https://github.com/{full}/issues/{number}"}
+            outcome = {"outcome": "done", "url": f"{GITHUB}/{full}/issues/{number}"}
         elif status == "refused":
             outcome = refusal
         else:
