@@ -2308,7 +2308,7 @@ def _agens_folder(tmp_path, settings, deployment, *, manifest=None, agens=None, 
         agens = {
             "workspace": "T1", "app": "A1", "bot_user": "U1", "users": ["U1"], "channels": ["C1"],
             "state_path": "/var/lib/example/state.db",
-            "router": {"base_url": "https://router.example/v1", "key_env": "ROUTER_KEY", "models": ["example-model"]},
+            "router": {"base_url": "https://example.com/v1", "key_env": "ROUTER_KEY", "models": ["example-model"]},
             "model_picker": {"choosers": ["U1"], "models": ["example-model"]},
             "thread_history": {"max_messages": 50, "max_chars": 40000},
             "slack": {"bot_token_env": "SLACK_BOT_TOKEN", "app_token_env": "SLACK_APP_TOKEN"},
@@ -2323,7 +2323,7 @@ def _agens_folder(tmp_path, settings, deployment, *, manifest=None, agens=None, 
                       "run": {"model": "example-model", "timeout_s": 900, "max_steps": 10}},
             "reminders": {}, "reply_deadline_s": 900, "reply_max_words": 150,
             "wiki": {"author": AGENT, "notes_bytes": 8192},
-            "reports": {"link_base": "https://example.test/reports", "max_words": 900},
+            "reports": {"link_base": "https://example.com/reports", "max_words": 900},
         }
     (folder / AGENT / "agent.yaml").write_text(manifest)
     (folder / AGENT / "agens-config.json").write_text(json.dumps(agens))
