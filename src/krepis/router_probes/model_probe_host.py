@@ -383,6 +383,8 @@ def account_result(account: Account, r: mp.ProbeResult) -> None:
     account.owe(r.id)
     if not r.measured:
         account.unmeasured(r.id, f"{r.reason} {r.detail}".strip(), cause=r.reason or "")
+    elif r.status == "unavailable" and r.reason == "payment_required":
+        account.no_credit(r.id)
     elif r.status != "ok":
         account.find(r.id, f"{r.reason} {r.detail}".strip(), failing=r.status == "fail", cause=r.reason or "")
     elif r.thinking == "not_observed":

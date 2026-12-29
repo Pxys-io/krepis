@@ -159,7 +159,7 @@ def run_stamp(when: datetime) -> str:
 
 
 class _End(NamedTuple):
-    outcome: str  # "ok" | "attention" | "error" | "unmeasured"
+    outcome: str  # "ok" | "no credit" | "attention" | "error" | "unmeasured"
     detail: str = ""
     #: The lasting condition that a person is told about; "" for one that only the check shows.
     condition: str = ""
@@ -229,6 +229,11 @@ class Account:
 
     def ok(self, item: str) -> None:
         self._end(item, _End("ok"))
+
+    def no_credit(self, item: str) -> None:
+        """End *item* as one whose provider account is empty. That is no fault: a caller goes on to the next model, and
+        comes back when there is credit. The summary names it. Whoever watches a balance says when to pay."""
+        self._end(item, _End("no credit"))
 
     def find(self, item: str, detail: str, *, failing: bool = False, condition: str = "", cause: str = "") -> None:
         """End *item* as a finding. A failing one, or one with a *condition*, is alerted; *condition* is
@@ -302,7 +307,7 @@ class Account:
 
     @property
     def coverage(self) -> dict[str, object]:
-        return {"owed": len(self._ends), "ok": len(self._ended("ok")), "unmeasured": self._ended("unmeasured")}
+        return {"owed": len(self._ends), "ok": len(self._ended("ok")), "no_credit": sorted(self._ended("no credit")), "unmeasured": self._ended("unmeasured")}
 
     @property
     def summary(self) -> str:
@@ -313,6 +318,8 @@ class Account:
             more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
             if named:
                 parts.append(f"{title}: " + ", ".join(named[:SUMMARY_ITEMS] + more))
+        if unpaid := self._ended("no credit"):
+            parts.append("no credit: " + ", ".join(unpaid))
         if self.switched_off:
             parts.append("off on purpose: " + ", ".join(self.switched_off))
         return "; ".join(parts)

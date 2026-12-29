@@ -55,7 +55,8 @@ def classify(status: int, body: str) -> str:
     Money comes before ``401``: an empty account answers ``401`` or ``403`` at
     some providers, and an alert that says "unauthorized" sends someone to look
     for a broken key instead of paying. The same is true of ``400`` and ``429``,
-    which is why a phrase of either tuple is read before any status rule.
+    which is why a phrase of either tuple is read before any status rule. ``unfunded`` is only what
+    :func:`out_of_credit` says; a phrase that a rate limit or a failure can use too is ``maybe_unfunded``.
 
     A whole HTML page, or the opening of one, means the URL reached something
     that is not the model's API; a ``404`` whose body is a page is that, not a
@@ -68,8 +69,10 @@ def classify(status: int, body: str) -> str:
         return "timeout" if ("timeout" in text or "timed out" in text) else "unreachable"
     if any(phrase in text for phrase in ("dlp", "secret detected", "blocked by", "gitleaks")):
         return "dlp_blocked"
-    if out_of_credit(status, text) or any(phrase in text for phrase in (*OUT_OF_CREDIT, *MAYBE_OUT_OF_CREDIT)):
+    if out_of_credit(status, text):
         return "unfunded"
+    if any(phrase in text for phrase in (*OUT_OF_CREDIT, *MAYBE_OUT_OF_CREDIT)):
+        return "maybe_unfunded"
     if status in (401, 403):
         return "unauthorized"
     if "unknown upstream host" in text:

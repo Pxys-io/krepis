@@ -47,6 +47,8 @@ def test_a_rate_limit_is_not_an_empty_account(status, message, reason):
     (402, "", "unfunded"),
     (429, '{"error": {"message": "insufficient_quota"}}', "unfunded"),
     (401, "Your credit balance is too low to access the API", "unfunded"),
+    (429, "quota exceeded for requests per minute", "maybe_unfunded"),
+    (503, "billing service unavailable", "maybe_unfunded"),
     (401, "invalid x-api-key", "unauthorized"),
     (401, "<!DOCTYPE html><html><body>login</body></html>", "unauthorized"),
     (400, "unknown upstream host: example.net", "route_unconfigured"),
