@@ -18,14 +18,14 @@ def group(name: str, *verdicts: str) -> dict[str, object]:
 
 
 def test_empty_and_unknown_groups_are_both_named_and_stay_critical() -> None:
-    n = notice([], ["alpha"], ["beta"], [group("alpha", "unfunded")])
+    n = notice([], ["alpha"], ["beta"], [group("alpha", "unfunded")], {})
     assert n.severity == "CRITICAL"
     assert "group(s) alpha can serve NOTHING" in n.issue
     assert "group(s) beta could not be measured" in n.issue
 
 
 def test_empty_and_unknown_with_unfunded_entry_names_all_three() -> None:
-    n = notice(["m1"], ["alpha"], ["beta"], [group("alpha", "unfunded")])
+    n = notice(["m1"], ["alpha"], ["beta"], [group("alpha", "unfunded")], {})
     assert n.severity == "CRITICAL"
     assert "group(s) alpha can serve NOTHING" in n.issue
     assert "group(s) beta could not be measured" in n.issue
@@ -33,61 +33,63 @@ def test_empty_and_unknown_with_unfunded_entry_names_all_three() -> None:
 
 
 def test_only_empty_group_keeps_todays_outage_text() -> None:
-    n = notice([], ["alpha"], [], [group("alpha", "unfunded")])
+    n = notice([], ["alpha"], [], [group("alpha", "unfunded")], {})
     assert n.issue == "router: group(s) alpha can serve NOTHING"
     assert n.action == FUNDING
     assert n.impact == "every call routed to alpha fails now"
 
 
 def test_only_unknown_group_keeps_todays_unknown_text() -> None:
-    n = notice([], [], ["beta"], [])
+    n = notice([], [], ["beta"], [], {})
     assert n.issue == "router: group(s) beta could not be measured"
     assert n.impact == "nobody knows whether those groups can serve"
     assert n.auto_fix == "the next run asks again"
 
 
-def test_only_unfunded_entries_keeps_todays_credit_text() -> None:
-    n = notice(["m1"], [], [], [])
-    assert n.issue == "router: 1 entry is out of credit (m1)"
-    assert n.impact == "calls still serve from the group's other providers"
-
-
 def test_one_entry_out_of_credit_says_entry_is() -> None:
-    assert "1 entry is out of credit (m1)" in notice(["m1"], [], [], []).issue
+    assert "1 entry is out of credit (m1)" in notice(["m1"], [], ["beta"], [], {}).issue
 
 
 def test_two_entries_out_of_credit_say_entries_are() -> None:
-    assert "2 entries are out of credit (m1, m2)" in notice(["m2", "m1"], [], [], []).issue
+    assert "2 entries are out of credit (m1, m2)" in notice(["m2", "m1"], [], ["beta"], [], {}).issue
 
 
 def test_outage_text_keeps_the_entries_out_of_credit() -> None:
-    n = notice(["m1"], ["alpha"], [], [group("alpha", "unfunded")])
+    n = notice(["m1"], ["alpha"], [], [group("alpha", "unfunded")], {})
     assert "group(s) alpha can serve NOTHING" in n.issue
     assert "1 entry is out of credit (m1)" in n.issue
 
 
 def test_unknown_text_keeps_the_entries_out_of_credit() -> None:
-    n = notice(["m1"], [], ["beta"], [])
+    n = notice(["m1"], [], ["beta"], [], {})
     assert "group(s) beta could not be measured" in n.issue
     assert "1 entry is out of credit (m1)" in n.issue
 
 
 def test_funding_action_when_every_member_of_empty_group_is_unfunded() -> None:
-    n = notice([], ["alpha"], [], [group("alpha", "unfunded", "unfunded")])
+    n = notice([], ["alpha"], [], [group("alpha", "unfunded", "unfunded")], {})
     assert n.action == FUNDING
 
 
 def test_empty_group_with_another_cause_does_not_speak_of_funding() -> None:
-    n = notice([], ["alpha"], [], [group("alpha", "unfunded", "error")])
+    n = notice([], ["alpha"], [], [group("alpha", "unfunded", "error")], {})
     assert n.action != FUNDING
     assert "error" in n.action
 
 
 def test_second_group_outside_empty_does_not_change_the_funding_action() -> None:
-    n = notice([], ["alpha"], [], [group("alpha", "unfunded"), group("beta", "error")])
+    n = notice([], ["alpha"], [], [group("alpha", "unfunded"), group("beta", "error")], {})
     assert n.action == FUNDING
 
 
 def test_second_empty_group_with_another_cause_does_not_speak_of_funding() -> None:
-    n = notice([], ["alpha", "beta"], [], [group("alpha", "unfunded"), group("beta", "error")])
+    n = notice([], ["alpha", "beta"], [], [group("alpha", "unfunded"), group("beta", "error")], {})
     assert n.action != FUNDING
+
+
+def test_a_refused_key_says_whose_and_what_to_do() -> None:
+    n = notice([], [], [], [], {"p1": ["m1", "m2"]})
+    assert (n.severity, n.issue) == ("WARNING", "router: p1 refuses our key (m1, m2)")
+    assert n.action.startswith("make a new key at p1")
+    outage = notice([], ["alpha"], [], [group("alpha", "unauthorized")], {"p1": ["m1"]})
+    assert outage.severity == "CRITICAL" and "p1 refuses our key (m1)" in outage.issue and outage.action.startswith("make a new key at p1")

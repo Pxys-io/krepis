@@ -4,7 +4,7 @@ One ``max_tokens=1`` completion per entry through the router's authenticated
 edge, with the probe's own consumer credential so its calls are attributable.
 The verdict is the HTTP answer, read by the same
 :func:`krepis.provider_answer.classify` the daily model probe uses
-(``servable``, ``unfunded``, ``unauthorized``, ``route_unconfigured``,
+(``servable``, ``unfunded``, ``maybe_unfunded``, ``unauthorized``, ``route_unconfigured``,
 ``wrong_path``, ``cooled_down``, ``not_served``, ``timeout``, ``unreachable``,
 ``dlp_blocked``, ``error``). A balance read cannot answer this: it is per
 account, needs an adapter per provider, and money in an account does not prove
@@ -25,7 +25,9 @@ is ``attention``, and an unmeasured member leaves the group unmeasured unless
 enough providers serve anyway. A group that serves nothing is asked a second time before that is
 said (:func:`confirm_empty_groups`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
-human must act today (money ran out, or a group can serve nothing).
+human must act today: a group can serve nothing, or a provider refuses our key (:func:`refused_keys`), which
+nothing repairs by itself. An empty account alone is no such thing: its models are named as without credit, and
+the watch on the balances says when to pay.
 
 It owes every offered and every declared entry and every production group; :class:`~krepis.router_probes._common.Account` turns how each
 ended into the check status and the exit code.
@@ -191,15 +193,38 @@ def confirm_empty_groups(results: Sequence[Entry], pop: Population, serve: Calla
     return [second.get(str(r["model"]), r) for r in results]
 
 
+def refused_keys(results: Sequence[Entry], pop: Population) -> dict[str, list[str]]:
+    """By provider that refuses our key, the models that it takes down. A provider that serves any model takes the key,
+    and refuses only the model. The other models need not all say ``unauthorized``: after such an answer the router
+    refuses the model by itself for a while."""
+    refused: dict[str, list[str]] = {}
+    takes_it: set[str] = set()
+    for r in results:
+        model, verdict = str(r["model"]), r["verdict"]
+        provider = pop.providers.get(model)
+        if not provider or model in pop.chaos:
+            continue
+        if verdict == "unauthorized":
+            refused.setdefault(provider, []).append(model)
+        elif verdict == "servable":
+            takes_it.add(provider)
+    return {provider: sorted(models) for provider, models in sorted(refused.items()) if provider not in takes_it}
+
+
 def account_entries(account: Account, results: Sequence[Entry], pop: Population) -> None:
+    refused = refused_keys(results, pop)
     for r in results:
         model, verdict = str(r["model"]), r["verdict"]
         if verdict == "not_probed":
             account.unmeasured(model, str(r["detail"]))
         elif model in pop.chaos:
             account.ok(model)  # unservable by design
+        elif verdict == "unfunded":
+            account.no_credit(model)
         elif verdict != "servable":
-            account.find(model, f"{verdict} (HTTP {r['http_status']})", condition=model if verdict == "unfunded" else "", cause=str(verdict))
+            provider = pop.providers.get(model, "")
+            account.find(model, f"{verdict} (HTTP {r['http_status']})", cause=str(verdict),
+                         condition=f"key:{provider}" if model in refused.get(provider, ()) else "")
         elif model not in pop.owed:
             account.find(model, "offered by the router but not declared active here")
         else:
@@ -233,27 +258,29 @@ def check_id_for(context: str) -> str:
     return COMPONENT_ID if context == "ec2" else f"{COMPONENT_ID}-{context}"
 
 
-def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
-    """What to say of the entries out of credit, the groups that serve nothing and those whose depth is *unknown*."""
+def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]],
+           refused: Mapping[str, Sequence[str]]) -> Notice:
+    """What to say of the entries out of credit, the groups that serve nothing, those whose depth is *unknown*, and the
+    providers that *refused* our key."""
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
     empty_clause = f"group(s) {', '.join(empty)} can serve NOTHING" if empty else ""
     unknown_clause = f"group(s) {', '.join(unknown)} could not be measured" if unknown else ""
+    refused_clause = "; ".join(f"{provider} refuses our key ({', '.join(models)})" for provider, models in refused.items())
+    new_key = f"make a new key at {', '.join(refused)}, store it in place of the old one and restart the router" if refused else ""
     if empty:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
                   for m in cast("list[Mapping[str, object]]", g["non_serving"])}
         action = ("fund the provider today, or rule on dropping the group" if causes == {"unfunded"}
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
-        head = "; ".join(part for part in (empty_clause, unknown_clause, issue) if part)
-        return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
+        head = "; ".join(part for part in (empty_clause, unknown_clause, refused_clause, issue) if part)
+        return Notice(severity="CRITICAL", issue=f"router: {head}", action="; ".join(part for part in (new_key, action) if part),
                       impact=f"every call routed to {', '.join(empty)} fails now")
-    if unknown:
-        head = "; ".join(part for part in (unknown_clause, issue) if part)
-        return Notice(issue=f"router: {head}",
-                      impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
-                      action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
-    return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
-                  auto_fix="the router falls back within each group",
-                  action="top up that provider's credit, or ask to retire the entries")
+    head = "; ".join(part for part in (refused_clause, unknown_clause, issue) if part)
+    if refused:
+        return Notice(issue=f"router: {head}", action=new_key, impact="every call to these models fails now, or goes to another model")
+    return Notice(issue=f"router: {head}",
+                  impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
+                  action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
 
 
 def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run: bool,
@@ -302,7 +329,8 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                 account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
 
     return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
-                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, unknown, groups), record=store)
+                                  cadence_minutes=CADENCE_MINUTES, deep_link=location,
+                                  notice=notice(unfunded, empty, unknown, groups, refused_keys(results, pop)), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
