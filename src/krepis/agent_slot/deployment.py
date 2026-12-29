@@ -82,23 +82,21 @@ class Deployment(StrictModel):
     @field_validator("deploy")
     @classmethod
     def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
-        """Keep host-wide units in `enable`; add every timer rendered for each live agent."""
-        enabled = list(deploy.enable)
-        for timer in enabled:
-            if PER_AGENT_UNIT.fullmatch(timer):
-                raise ValueError(f"{timer} in deploy.enable is refused: it is a per-agent unit, and per agent "
-                                 "timers are derived from live; enable keeps only units that are not per agent "
-                                 "(host-wide units)")
+        """`enable` as written names only host-wide units, and each live agent's timers are added from `live`. The
+        release's own copy (`write_staged_enable`) names exactly that full list, so it loads again unchanged."""
+        derived: list[str] = []
         for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
-            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
-            for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
-                                    (agent.state_backup, f"{name}-state-backup.timer"),
-                                    (agent.inputs, f"{name}-inputs.timer"),
-                                    (agent.leads, lead_timer(name))):
-                if settings is not None:
-                    timers.append(timer)
-            enabled.extend(timer for timer in timers if timer not in enabled)
-        return deploy.model_copy(update={"enable": tuple(enabled)})
+            derived += [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
+            derived += [timer for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
+                                                      (agent.state_backup, f"{name}-state-backup.timer"),
+                                                      (agent.inputs, f"{name}-inputs.timer"),
+                                                      (agent.leads, lead_timer(name))) if settings is not None]
+        named = [unit for unit in deploy.enable if PER_AGENT_UNIT.fullmatch(unit)]
+        if named and sorted(named) != sorted(derived):
+            raise ValueError(f"{', '.join(named)} in deploy.enable is refused: per-agent timers are derived from live; "
+                             "enable names only host-wide units")
+        host_wide = [unit for unit in deploy.enable if unit not in derived]
+        return deploy.model_copy(update={"enable": (*host_wide, *derived)})
 
     def write_staged_enable(self, path: Path) -> None:
         document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")

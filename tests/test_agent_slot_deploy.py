@@ -100,6 +100,8 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
         "second-state-backup.timer", "second-inputs.timer", "second-health.timer",
     ])
     host_release.Units(deploy.workers, deploy.enable).check(output)
+    # Every later program of the release loads this rewritten copy; refusing it stops every deploy.
+    assert Deployment.load(config).deploy.enable == tuple(deploy.enable)
     assert not (output / "agent-lead-second-check.timer").exists()
     assert {p.name: p.read_text() for p in (staged / "sysusers.d").iterdir()} == {
         "agent-assistant.conf": "u svc-assistant 987\n",
