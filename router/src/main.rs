@@ -9,12 +9,7 @@ use krepis_router::{
     serve,
     upkeep::Upkeep,
 };
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 use tokio::{net::TcpListener, sync::watch};
 
 #[tokio::main]
@@ -36,18 +31,10 @@ async fn main() -> Result<()> {
     let alerts = Arc::new(Alerts::new(std::mem::take(&mut config.alert)));
     let app = serve::app(config.scan_server, read.clone(), alerts);
     let listener = TcpListener::bind(config.scan).await.told("the address")?;
-    let address = listener.local_addr().told("the address")?;
     // After the address, so that a second program on it ends before it writes anything. It closes the plans until their use
     // is read, and nothing is answered before.
     Upkeep::start(config, plans)?;
-    thread::spawn(move || {
-        serve::check(address);
-        log("ready", serde_json::json!({"seconds": start.elapsed().as_secs_f64()}));
-        loop {
-            thread::sleep(Duration::from_secs(60));
-            serve::check(address);
-        }
-    });
+    log("ready", serde_json::json!({"seconds": start.elapsed().as_secs_f64()}));
     let ended = tokio::select! {
         () = serve::serve(listener, app) => "the server ended",
         // Only a panic ends it. The program ends too, so that whatever started it sees that and starts it again.
