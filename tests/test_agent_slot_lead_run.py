@@ -122,18 +122,24 @@ def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder
     assert (outcome["planned"], outcome["applied"], outcome["refused"]) == (3, 0, 0)
     assert outcome["run_id"] == FIRE
     assert calls[1][:4] == ["podman", "exec", "agent-gen", "node"] and calls[1][-5:-2] == ["run", "--fire", FIRE]
-    assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
+    assert sorted(path.name for path in folder.iterdir()) == [
+        f"actions-{FIRE}.json", f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
-        "fire": FIRE, "outcome": "planned", "item": 12, "track": "example/tools#7",
-        "actions": [{**action, "outcome": "planned"} for action in sent()]}
+        "fire": FIRE, "outcome": "planned", "item": 12, "track": "example/tools#7"}
+    assert json.loads((folder / f"actions-{FIRE}.json").read_text()) == [
+        {**action, "outcome": "planned"} for action in sent()]
 
 
-def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_line(folder, config):
+def test_a_long_comment_stays_out_of_the_journal_line_and_the_outcome_agens_reads(folder, config):
+    """A planned run's outcome file held its 3 issue texts (2026-12-29): Agens's lead check, which reads at most 4 KB,
+    refused it and failed every 5 minutes. The texts live only in the actions file."""
     comment = {**plan()[0], "body": "é" * 60000}
     written = json.dumps(result(actions=[comment]), ensure_ascii=False)
     assert len(json.dumps(finish(folder, config, setup_run(folder, written)[1], []))) < 1000
     path = folder / f"outcome-{FIRE}.json"
-    assert json.loads(path.read_text())["actions"] == [{**sent()[0], "body": "é" * 60000, "outcome": "planned"}]
+    assert path.stat().st_size < 4096
+    assert json.loads((folder / f"actions-{FIRE}.json").read_text()) == [
+        {**sent()[0], "body": "é" * 60000, "outcome": "planned"}]
     ended = path.stat().st_mtime
     [row] = lead_run.ledger(folder, AGENT, ended)
     assert (row["step"], row["item"]) == ("review", "example/tools#12")
@@ -148,8 +154,9 @@ def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, conf
     assert (outcome["planned"], outcome["applied"], outcome["refused"]) == (3, 3, 0)
     assert outcome["run_id"] == FIRE
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
-        "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7",
-        "actions": [{**action, "outcome": "applied"} for action in sent()]}
+        "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7"}
+    assert json.loads((folder / f"actions-{FIRE}.json").read_text()) == [
+        {**action, "outcome": "applied"} for action in sent()]
 
 
 @pytest.mark.parametrize(("written", "code"), [
@@ -304,7 +311,7 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
         FIRE, FIRE, 3, 1, 0)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_issue_edit_unanswered")
-    assert outcome["actions"] == [{**sent()[0], "outcome": "applied"},
+    assert json.loads((folder / f"actions-{FIRE}.json").read_text()) == [{**sent()[0], "outcome": "applied"},
                                   {**sent()[1], "outcome": "unanswered"},
                                   {**sent()[2], "outcome": "planned"}]
 
@@ -326,9 +333,10 @@ def test_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, denie
     assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 3 - denied, denied)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == "failed"
-    assert outcome["actions"][:denied] == [
+    actions = json.loads((folder / f"actions-{FIRE}.json").read_text())
+    assert actions[:denied] == [
         {**action, "outcome": "refused", "reason": "denied"} for action in sent()[:denied]]
-    assert outcome["actions"][denied:] == [{**action, "outcome": "applied"} for action in sent()[denied:]]
+    assert actions[denied:] == [{**action, "outcome": "applied"} for action in sent()[denied:]]
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
 

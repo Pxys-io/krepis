@@ -154,9 +154,8 @@ def _start(command: Runner, agent: str, fire: str, started: list[str], failed: l
 LEDGER_KEEP_S = 7 * 24 * 3600
 #: Start, claimed and done files are one short JSON line.
 LEDGER_FILE = 4 << 10
-#: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
+#: A bot's refusal reason, as kept beside its action.
 MAX_REASON = 256
-MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
 STEP = re.compile(r"(start|claimed|done|outcome)-([0-9a-f]{16})\.json")
 
 
@@ -181,14 +180,12 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 continue
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                limit = MAX_OUTCOME if match.group(1) == "outcome" else LEDGER_FILE
-                body: object = json.loads(_read(fd, name, limit))
+                body: object = json.loads(_read(fd, name, LEDGER_FILE))
             except (Refused, OSError, ValueError):
                 body, info = None, None
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
-            fields.pop("actions", None)
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
         raise Refused("lead_ledger_unreadable") from None
@@ -343,22 +340,31 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
             if "actions" not in refused.detail:
                 refused.detail.update(fire=fire, planned=0, applied=0, refused=0, run_id=fire)
             else:
-                outcome.update(actions=refused.detail.pop("actions"), item=refused.detail["item"],
-                               track=refused.detail["track"])
+                _actions(fd, fire, refused.detail.pop("actions"))
+                outcome.update(item=refused.detail["item"], track=refused.detail["track"])
             _outcome(fd, fire, outcome)
             raise
-        # Only the run's file holds the actions: their texts would split the caller's one line in the journal.
+        # Only the actions file holds their texts: they would split the caller's one line in the journal, and the
+        # outcome file stays one short line that Agens reads.
+        _actions(fd, fire, done.pop("actions"))
         _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
-                            "actions": done.pop("actions"), "item": done["item"], "track": done["track"]})
+                            "item": done["item"], "track": done["track"]})
         return done
     finally:
         os.close(fd)
 
 
+def _actions(folder: int, fire: str, actions: object) -> None:
+    """Keeps the run's actions, each with its outcome, in `actions-<fire>.json`: the one record of what a run planned
+    or applied. Nothing reads it automatically; a person does."""
+    if FIRE.fullmatch(fire) is not None:
+        agent_folder.write(folder, f"actions-{fire}.json", (json.dumps(actions) + "\n").encode())
+
+
 def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
-    """Hands the run's end back to Agens: `outcome-<fire>.json`, which its `lead check` reads to settle the fire (its
-    actions recorded or applied, or the host step that refused) and `agens act` posts on the track's card. Written
-    whole through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
+    """Hands the run's end back to Agens: `outcome-<fire>.json`, one short line that its `lead check` reads to settle
+    the fire (its plan recorded or applied, or the host step that refused) and `agens act` posts on the track's card.
+    Written whole through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
     if FIRE.fullmatch(fire) is None:
         return
     agent_folder.write(folder, f"outcome-{fire}.json", (json.dumps({"fire": fire, **outcome}) + "\n").encode())
