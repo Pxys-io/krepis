@@ -45,6 +45,11 @@ RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_
 #: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
 UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
 
+#: systemd creates it, for the router's user alone, at each start and removes it at each stop.
+RUNTIME = "/run/litellm-proxy"
+#: The host's signed proof of who it is, which litellm trades at a provider for a sign-in of up to an hour.
+IDENTITY = f"{RUNTIME}/identity"
+
 Seconds = Annotated[PositiveInt, Field(strict=True)]
 T = TypeVar("T")
 
@@ -90,14 +95,36 @@ class Budget(StrictModel):
         description="Hours, days or months, from the start of the router or the first answer after the last period.")
 
 
+FederationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+class Federation(StrictModel):
+    """The ids that Anthropic's console shows for the rule that trusts this host's AWS role. None is a secret. The names
+    are those of litellm's own settings."""
+
+    anthropic_federation_rule_id: FederationId
+    anthropic_organization_id: FederationId
+    anthropic_service_account_id: FederationId
+    anthropic_federation_workspace_id: FederationId
+
+
 class Upstream(StrictModel):
     """A provider that litellm calls itself, instead of the egress proxy."""
 
     address: Annotated[str, StringConstraints(
         pattern=r"^(https://[a-z0-9.-]+|http://127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9_.-]+)*$")] = Field(
         description="What litellm calls, with any path that the proxy put before litellm's own.")
-    key: ParameterName = Field(description="SSM name of the provider's key.")
+    key: Annotated[ParameterName | None, Filled] = Field(default=None, description="SSM name of the provider's key.")
+    federation: Annotated[Federation | None, Filled] = Field(
+        default=None, description="In place of key, for Anthropic: the host proves its AWS role, and no key is stored."
+        " One upstream at most.")
     budget: Budget | None = Field(default=None, description="One limit for all models of the host.")
+
+    @model_validator(mode="after")
+    def _one_sign_in(self) -> Upstream:
+        if (self.key is None) == (self.federation is None):
+            raise PydanticCustomError("not_one_sign_in", "an upstream has a key or a federation, and not both")
+        return self
 
 
 class Inputs(StrictModel):
@@ -162,6 +189,11 @@ class Router(StrictModel):
         return {plan: names for plan, names in callers.items() if names}
 
     @property
+    def federated(self) -> str | None:
+        """The one provider, by its host, that takes this host's identity in place of a key."""
+        return next((host for host, upstream in self.upstreams.items() if upstream.federation), None)
+
+    @property
     def has_key_store(self) -> bool:
         return self.local_database is not None or self.secrets.database_url is not None
 
@@ -178,6 +210,12 @@ class Router(StrictModel):
         return self
 
     @model_validator(mode="after")
+    def _one_federation(self) -> Router:
+        if sum(upstream.federation is not None for upstream in self.upstreams.values()) > 1:
+            raise PydanticCustomError("two_federations", "one upstream at most has a federation: there is one proof of identity")
+        return self
+
+    @model_validator(mode="after")
     def _the_plan_is_scanned_and_pays(self) -> Router:
         if self.plan_callers and not self.scan_requests:
             raise PydanticCustomError("plan_needs_scan_requests", "a plan's callers need scan_requests: true")
@@ -186,8 +224,9 @@ class Router(StrictModel):
         if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
             raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
-        if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
-            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")
+        # Such a key would also win over a federation.
+        if (self.claude_plan_callers or self.federated) and any(name.startswith("ANTHROPIC_") for name in self.environment):
+            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers and a federation exclude ANTHROPIC_ variables")
         return self
 
 

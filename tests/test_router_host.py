@@ -20,6 +20,7 @@ from typing import Any, NoReturn, cast
 import pytest
 import yaml
 
+from krepis.router_host import identity
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
 from krepis.router_host.settings import PLAN_CALLERS, PLAN_USAGE, Deployment, PlanUsage, Router
@@ -333,6 +334,142 @@ def test_the_real_litellm_gives_each_kind_of_provider_its_key_and_no_header_of_t
     [(sent_to, headers)] = received
     assert (sent_to, headers.get(header)) == (path, value)
     assert "x-upstream-host" not in headers and sum(PROVIDER_KEY in text for text in headers.values()) == 1
+
+
+FEDERATION = {"anthropic_federation_rule_id": "example-rule", "anthropic_organization_id": "example-org",
+              "anthropic_service_account_id": "example-account", "anthropic_federation_workspace_id": "example-workspace"}
+FEDERATED: dict[str, object] = {"address": "https://example.com/v1", "federation": FEDERATION}
+
+
+def _federated(root: Path) -> Path:
+    config = release(root, _upstreams({PROVIDER: FEDERATED}))
+    _registry(lambda doc, _: doc["models"][0].update(endpoints={"anthropic": "http://127.0.0.1:9"}))(config.parent)
+    return config
+
+
+def test_a_provider_that_takes_the_hosts_identity_is_served_without_any_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that is left anywhere wins over the identity, and litellm then bills it without a word."""
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    calls: Calls = []
+    config = _federated(tmp_path)
+    with pytest.raises(Exec):
+        host.serve(*loaded(config), fetch=lambda name: MASTER_KEY if name == "/example/router/master-key" else pytest.fail(name),
+                   execve=capture_exec(calls))
+    environment = calls[0][2]
+    [params] = [row["litellm_params"] for row in yaml.safe_load((tmp_path / "litellm_config.yaml").read_text())["model_list"]
+                if row["model_name"] == "alpha"]
+    assert "api_key" not in params and params["api_base"] == "https://example.com/v1" and params["model"].startswith("anthropic/")
+    assert FEDERATION.items() <= params.items() and params["anthropic_identity_token_file"] == "/run/litellm-proxy/identity"
+    assert host.upstream_key_name(PROVIDER) not in environment
+    assert environment["LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS"] == "/run/litellm-proxy"
+    assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
+    command = ("/srv/example/current/venv/bin/python -I -m krepis.router_host.identity"
+               " --config /srv/example/current/config/config.yaml\n")
+    assert f"ExecStartPre=-{command}" in (tmp_path / "units/litellm-proxy.service").read_text()
+    assert f"ExecStart={command}" in (tmp_path / "units/litellm-proxy-identity.service").read_text()
+    assert "OnUnitInactiveSec=4min" in (tmp_path / "units/litellm-proxy-identity.timer").read_text()
+
+
+def test_a_federation_for_models_that_do_not_speak_anthropics_api_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """They would lose their key and get no sign-in."""
+    config = release(tmp_path, _upstreams({PROVIDER: FEDERATED}))
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert "does not speak Anthropic's API" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("sign_in", [{}, {"key": "/x", "federation": FEDERATION}], ids=["none", "both"])
+def test_an_upstream_with_no_sign_in_or_two_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], sign_in: dict[str, object],
+) -> None:
+    config = release(tmp_path, _upstreams({PROVIDER: {"address": "https://example.com/v1", **sign_in}}))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "not_one_sign_in" in capfd.readouterr().err
+
+
+def test_a_key_that_would_win_over_a_federation_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    doc = _set("router", scan_requests=True, upstreams={PROVIDER: FEDERATED}, environment={"ANTHROPIC_API_KEY": "LEAKED"})
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(release(tmp_path, doc))])
+    err = capfd.readouterr().err
+    assert "claude_plan_and_anthropic" in err and "LEAKED" not in err
+
+
+def test_a_second_federation_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    """There is one proof of identity, and it names one provider."""
+    config = release(tmp_path, _upstreams({PROVIDER: FEDERATED, "second.example.com": FEDERATED}))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "two_federations" in capfd.readouterr().err
+
+
+def test_only_a_proof_from_a_host_that_can_sign_in_replaces_the_last_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With the real litellm. A proof that is spent in the trial would leave the router without one."""
+    import boto3
+    from botocore.stub import Stubber
+
+    client = boto3.client("sts", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+    monkeypatch.setattr(boto3, "client", lambda *_args, **_settings: client)
+    for name in ("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", "LITELLM_LOCAL_MODEL_COST_MAP"):
+        monkeypatch.setenv(name, "")  # so that what is set here is taken back
+    monkeypatch.setenv("LITELLM_ANTHROPIC_WIF_ALLOWED_HOSTS", "127.0.0.1")
+    tried: list[str] = []
+    folder = tmp_path / "runtime"
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            tried.append(body["assertion"])
+            taken = self.path == "/v1/oauth/token" and body["federation_rule_id"] == "example-rule" and "good" in tried[-1]
+            answer = json.dumps({"access_token": "EXAMPLE", "expires_in": 60} if taken else {"error": "invalid_grant"}).encode()
+            self.send_response(200 if taken else 400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - the base class names it
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server, Stubber(client) as sts:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}"
+        router, _ = loaded(release(tmp_path, _upstreams({PROVIDER: {"address": address, "federation": FEDERATION}})))
+
+        def aws_gives(*proofs: str) -> None:
+            for proof in proofs:
+                sts.add_response("get_web_identity_token", {"WebIdentityToken": proof}, {
+                    "Audience": [address], "SigningAlgorithm": "RS256", "DurationSeconds": 900})
+
+        identity.write(router, folder)  # the router is stopped, and the timer runs on
+        folder.mkdir()
+        aws_gives("good-1", "good-2", "good-3", "good-4")
+        identity.write(router, folder)
+        identity.write(router, folder)
+        aws_gives("revoked", "")
+        for _ in range(2):
+            with pytest.raises(Exception, match="federation failed"):
+                identity.write(router, folder)
+        sts.add_client_error("get_web_identity_token")
+        with pytest.raises(client.exceptions.ClientError):
+            identity.write(router, folder)
+        server.shutdown()
+    [file] = folder.iterdir()
+    assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", "good-4", 0o600)
+    assert tried == ["good-1", "good-3", "revoked"]
+    assert "good" not in capsys.readouterr().err
+
+
+def test_the_identity_command_does_not_repeat_what_was_typed(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        identity.main(["--config", "/x", "--token", "LEAKED"])
+    assert "LEAKED" not in capsys.readouterr().err
 
 
 def _key(answer: object) -> Callable[[str], str]:
@@ -970,7 +1107,7 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
 
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
               status: int = 200, answer: str = MODELS, listens: bool = True,
-              upstream_key: str | None = None) -> tuple[int, Path]:
+              upstream_key: str | None = None, upstream: dict[str, object] | None = None) -> tuple[int, Path]:
         env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
                **({host.upstream_key_name(PROVIDER): PROVIDER_KEY} if upstream_key == "held" else {}),
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
@@ -979,7 +1116,9 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
         monkeypatch.setattr(host, "ssm_secret", lambda _name, region: stored)
         while listens and not host._listens(proxy.pid, port):
             time.sleep(0.05)
-        upstreams = {PROVIDER: {"address": "https://example.com/v1", "key": "/x"}} if upstream_key else {}
+        if upstream_key:
+            upstream = {"address": "https://example.com/v1", "key": "/x"}
+        upstreams = {PROVIDER: upstream} if upstream else {}
         return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}, scan_requests=True, upstreams=upstreams))
 
     yield start
@@ -1021,6 +1160,11 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     out, err = capsys.readouterr()
     assert out == "" and reason in err.splitlines()[-1]
     assert "LEAKED" not in err and MASTER_KEY not in err
+
+
+def test_a_router_that_needs_no_key_for_a_provider_is_reported(running: Callable[..., tuple[int, Path]]) -> None:
+    _, config = running(upstream=FEDERATED)
+    assert main(["report", "--config", str(config)]) == 0
 
 
 def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:
