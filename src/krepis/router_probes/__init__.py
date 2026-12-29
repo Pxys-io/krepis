@@ -1,11 +1,13 @@
 """Scheduled probes and the spend export for a krepis router deployment.
 
-Four command-line components, each run by the operator's scheduler with one
+Five command-line components, each run by the operator's scheduler with one
 ``--config`` file (:class:`~krepis.router_probes.settings.RouterProbeSettings`):
 
 * :mod:`krepis.router_probes.funded_depth` sends one ``max_tokens=1`` call to
   every entry the router offers or the registry declares active here, and
   reports which can serve and how deep each group is.
+* :mod:`krepis.router_probes.plan_usage` checks hourly whether the router can
+  tell if new work may start on each subscription plan.
 * :mod:`krepis.router_probes.model_versions` compares the version that each keyword
   runs with the public model list, inside the model probe's daily run.
 * :mod:`krepis.router_probes.model_probe_host` runs :mod:`krepis.model_probe`

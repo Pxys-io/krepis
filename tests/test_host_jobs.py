@@ -20,7 +20,7 @@ DEPLOY = {"example-deploy.service", "example-deploy.timer"}
 JOBS = {
     "llm_usage": {"llm-usage-daily"},
     "router_calls": {"router-calls"},
-    "router_probes": {"funded-depth", "model-probe", "spend-export", "declared-routes"},
+    "router_probes": {"funded-depth", "model-probe", "spend-export", "declared-routes", "plan-usage"},
     "edge_secrets": {"edge-secrets"},
 }
 
@@ -44,6 +44,7 @@ def document() -> Doc:
                 "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC", "memory": memory(30)},
                 "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC", "memory": memory(40)},
                 "declared-routes": {"user": "probe", "on_calendar": "Mon *-*-* 07:00:00 UTC", "memory": memory(50)},
+                "plan-usage": {"user": "probe", "on_calendar": "hourly", "memory": memory(25)},
                 "edge-secrets": {"user": "root", "on_calendar": "daily", "memory": memory(60)},
             },
             "lanes": {"cli-one": {"user": "lane-one", "memory": memory(70), "writable": ["/var/lib/lane-one"]},
@@ -111,12 +112,18 @@ def render(tmp_path: Path, doc: Doc) -> dict[str, str]:
     return {path.name: path.read_text() for path in units.iterdir()}
 
 
-def test_a_changed_unit_is_seen_in_review(tmp_path: Path) -> None:
+@pytest.mark.parametrize("plan_usage", [True, False], ids=["with-plan-usage", "without-plan-usage"])
+def test_a_changed_unit_is_seen_in_review(tmp_path: Path, plan_usage: bool) -> None:
     """A wrong user, limit, order or missing timer that nobody looked at."""
     expected = {path.name: path.read_text() for path in UNITS.iterdir()}
     expected["krepis-edge-secrets.service"] = expected["krepis-edge-secrets.service"].replace(
         "TimeoutStartSec=420\n", f"TimeoutStartSec={420 + ROUTER_WAIT}\n")
-    assert render(tmp_path, document()) == expected
+    doc = document()
+    if not plan_usage:
+        del doc["systemd"]["jobs"]["plan-usage"]
+        del expected["krepis-plan-usage.service"]
+        del expected["krepis-plan-usage.timer"]
+    assert render(tmp_path, doc) == expected
 
 
 def test_the_unit_outlives_the_wait_for_the_router(tmp_path: Path) -> None:
@@ -212,6 +219,14 @@ def test_a_lane_that_only_one_file_knows_is_refused_before_it_is_deployed(
     error = capsys.readouterr().err
     assert refused.value.code == 2 and message in error
     assert not any(text in error for text in ("LEAKED", "native-one", "retired-one"))
+
+
+def test_plan_usage_without_probe_settings_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    doc = only("llm_usage")
+    doc["systemd"]["jobs"]["plan-usage"] = document()["systemd"]["jobs"]["plan-usage"]
+    with pytest.raises(SystemExit) as refused:
+        main(["config", "check", "--config", str(write(tmp_path, doc))])
+    assert refused.value.code == 2 and "jobs_differ_from_sections" in capsys.readouterr().err
 
 
 def test_a_registry_given_to_a_folder_without_probes_is_refused(tmp_path: Path) -> None:

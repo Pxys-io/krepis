@@ -36,6 +36,8 @@ PLAN_MODEL = "-plan"
 PLAN_CALLERS = "KREPIS_PLAN_CALLERS"
 #: The variable that gives request_scan the setting `plan_usage`.
 PLAN_USAGE = "KREPIS_PLAN_USAGE"
+#: The response header that carries the plans' standing on GET /v1/models.
+PLAN_USAGE_HEADER = "krepis-plan-usage"
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
