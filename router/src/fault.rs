@@ -49,6 +49,8 @@ fn kind<E: Error + 'static>(error: &E) -> String {
         format!("{:?}", e.kind())
     } else if let Some(e) = any.downcast_ref::<serde_json::Error>() {
         format!("JSON, line {} column {}", e.line(), e.column())
+    } else if let Some(e) = any.downcast_ref::<serde_yaml_ng::Error>() {
+        format!("YAML, line {}", e.location().map_or(0, |at| at.line()))
     } else if let Some(e) = any.downcast_ref::<toml::de::Error>() {
         format!("TOML, byte {}", e.span().map_or(0, |at| at.start))
     } else {
