@@ -398,11 +398,11 @@ for (const [says, plan, usage, code, until] of [
   ['the line is reached', codex, { 'chatgpt-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003, '2100-01-01T00:00:00.000Z'],
   ['the line is reached on a Claude plan', undefined, { 'claude-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003, '2100-01-01T00:00:00.000Z'],
   ['the line is reached, until nobody knows when', codex, { 'chatgpt-plan': { open: false, resets_at: null } }, -32003],
-  ['the use is unknown', codex, { 'chatgpt-plan': { open: null } }, -32005],
-  ['the answer is not a yes', codex, { 'chatgpt-plan': { open: 'false' } }, -32005],
-  ['the answer is empty', codex, null, -32005],
-  ['the answer is cut off', codex, '{"chatgpt-plan": {"open": tr', -32005],
-  ['it has a line, but not for this plan', codex, { 'claude-plan': { open: true } }, -32005],
+  ['the use is unknown', codex, { 'chatgpt-plan': { open: null } }, -32000],
+  ['the answer is not a yes', codex, { 'chatgpt-plan': { open: 'false' } }, -32000],
+  ['the answer is empty', codex, null, -32000],
+  ['the answer is cut off', codex, '{"chatgpt-plan": {"open": tr', -32000],
+  ['it has a line, but not for this plan', codex, { 'claude-plan': { open: true } }, -32000],
 ]) {
   test('starts only as the router allows: ' + says, async (t) => {
     const { hello, requests } = await fixture(t, { plan, usage });

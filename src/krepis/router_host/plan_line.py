@@ -6,7 +6,8 @@ begun goes on: the router says how things stand and refuses nothing for it.
 
 The gate puts the answer on the model list, which a program reads before it starts, as the header `krepis-plan-usage`:
 one JSON object by the plan's mode, `{"open": true}`, `{"open": false, "resets_at": …}`, or `{"open": null}` if the use
-or the line can't be told. Then nothing may start either.
+or the line can't be told. Then nothing may start either. The router looks again by itself, but most causes last until a person
+repairs them, so krepis-agent answers that the plan's setup is broken, for which each agent has an alarm.
 """
 from __future__ import annotations
 
@@ -31,6 +32,8 @@ HEADER = b"krepis-plan-usage"
 TABLE = "x-usage-line"
 #: A record older than this says nothing about now.
 FRESH = timedelta(hours=6)
+#: How long a meter may take to read a new week. Until then nothing starts, but nothing is broken either.
+NEW_WEEK = timedelta(hours=1)
 #: How long to keep what was read, and how soon to look again after a failure.
 KEEP_S, RETRY_S = 300, 30
 
@@ -81,16 +84,18 @@ def unusable(record: Record, now: datetime) -> str | None:
     """Why *record* says nothing about now."""
     if record.utc < now - FRESH:
         return "stale"
-    return None if record.weekly.week_start <= now < record.weekly.resets_at else "another_week"
+    return None if record.weekly.week_start <= now < record.weekly.resets_at + NEW_WEEK else "another_week"
 
 
 def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
-    """Whether new work may start, and if not, when the line reaches what is used, or the next week begins."""
+    """Whether new work may start, and if not, when the line reaches what is used, or the next week is read."""
     if unusable(record, now):
         return {"open": None}
     week = record.weekly
     until = week.resets_at
-    if week.used_percent < line.percent:
+    if now >= until:
+        until += NEW_WEEK
+    elif week.used_percent < line.percent:
         until = min(until, week.week_start + timedelta(hours=week.used_percent * line.hours / line.percent))
     if now >= until:
         return {"open": True}
