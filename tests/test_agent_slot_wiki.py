@@ -289,7 +289,7 @@ def test_snapshot_reads_hand_merged_page_and_keeps_every_page_whole(setup, show)
     """A page that a person merged shows within the hour, and text between two rules is not taken for front matter."""
     code, shown, commit = show({
         "index.md": '---\nname: index\ndescription: "Read: first"\nupdated: 2026-12-28\n---\nPages\n',
-        "bad.md": "---\nupdated: 2026-13-45\n---\nBad\n", "rules.md": "---\nJust text\n---\nMore\n", "experts/gen/index.md": "---\n{}\n---\n# Gen\n",
+        "bad.md": "---\nupdated: 2026-13-45\n---\nBad\n", "rules.md": "---\nJust text\n---\nMore\n", "experts/gen/index.md": "# Gen\n",
         "experts/gen/deep/no.md": "no", "notes.txt": "no", ".gitattributes": "rules.md export-ignore\n"})
     calls, seen, command = runner(*setup[2:], shown=shown)
     status, line, stored = go(setup, command, hour=10, snapshot=True)
@@ -305,6 +305,14 @@ def test_snapshot_reads_hand_merged_page_and_keeps_every_page_whole(setup, show)
         {"path": "rules.md", "name": "rules.md", "description": "", "updated": "",
          "body": "---\nJust text\n---\nMore\n"}]
     assert not any("snapshot" in argv for argv in runs(calls)[:-1])
+
+
+@pytest.mark.parametrize(("head", "kept"), [
+    ("", False), ("{}\n", False), ("# a comment\n", False), ("name: a\n", False), ("Text\n", True), ("- a\n", True),
+    ("a: b: c\n", True)])
+def test_front_matter_never_shows_in_the_body_and_text_is_never_taken_for_it(head, kept):
+    text = f"---\n{head}---\nBody\n"
+    assert wiki.wiki_page("a.md", text)["body"] == (text if kept else "Body\n")
 
 
 def test_snapshot_scan_refuses_secret_and_keeps_the_stored_copy(setup, show):

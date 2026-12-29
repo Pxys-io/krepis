@@ -238,13 +238,13 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
 
 
 def wiki_page(path: str, text: str) -> dict[str, str]:
-    """One page as the console shows it. Only a YAML mapping is front matter: text between two rules stays in the body."""
+    """One page as the console shows it. Front matter is a YAML mapping, empty or not; text between two rules is the body's."""
     head: object = None
     lines = text.splitlines(keepends=True)
     fences = [number for number, line in enumerate(lines) if line.rstrip() == "---"][:2]
     if len(fences) == 2 and fences[0] == 0:
         try:
-            head = yaml.safe_load("".join(lines[1:fences[1]]))
+            head = cast(object, yaml.safe_load("".join(lines[1:fences[1]]))) or {}
         except (yaml.YAMLError, ValueError):  # ValueError: a date that does not exist
             head = None
     front = cast(dict[str, object], head) if isinstance(head, dict) else {}
