@@ -630,16 +630,18 @@ def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tm
     assert {f["key"] for f in rec.checks[0]["findings"]} == found
 
 
-@pytest.mark.parametrize(("verdict", "alerted"), [("servable", []), ("unauthorized", ["router-funded-depth:CRITICAL:alpha"])])
-def test_a_model_in_no_group_stops_answering_and_nobody_is_told(tmp_path, monkeypatch, verdict, alerted):
+@pytest.mark.parametrize("verdict", ["servable", "unauthorized"])
+@pytest.mark.parametrize("name", ["alpha", "laptop-only", "in-no-registry"])
+def test_a_model_in_no_group_stops_answering_and_nobody_is_told(tmp_path, monkeypatch, name, verdict):
     monkeypatch.setattr(fd.time, "sleep", lambda _seconds: None)
     registry = {**REGISTRY, "model_groups": {"low": ["beta"], "chaos_probe": ["chaos"]}}
-    record, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos"], {"alpha": verdict}, registry=registry)
-    assert [kw["condition"] for _, kw in rec.alerts] == alerted
+    record, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos", name], {name: verdict}, registry=registry)
+    alerted = verdict != "servable"
+    assert [kw["condition"] for _, kw in rec.alerts] == ([f"router-funded-depth:CRITICAL:{name}"] if alerted else [])
     assert {g["group"]: g["servable_members"] for g in record["groups"]} == {
-        "alpha": [] if alerted else ["alpha"], "low": ["beta"]}
+        "alpha": ["alpha"], "low": ["beta"], name: [] if alerted else [name]}
     told = {f["key"]: f["detail"] for f in rec.checks[0]["findings"]}  # the settings ask two providers of a group
-    assert told.get("group:alpha") == ("0/1 members serve, providers: NONE (1 required)" if alerted else None)
+    assert told.get(f"group:{name}") == ("0/1 members serve, providers: NONE (1 required)" if alerted else None)
 
 
 def _with_beta_off():
