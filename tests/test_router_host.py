@@ -420,18 +420,28 @@ def test_a_new_proof_replaces_the_old_one_and_only_the_router_can_read_it(
     with Stubber(client) as sts:
         identity.write(router, folder)  # the router is stopped, and the timer runs on
         folder.mkdir()
-        for proof in ("first-proof", "second-proof"):
+        for proof in ("first.proof.example", "second.proof.example"):
             sts.add_response("get_web_identity_token", {"WebIdentityToken": proof}, {
                 "Audience": ["https://example.com/v1"], "SigningAlgorithm": "RS256", "DurationSeconds": 900})
             identity.write(router, folder)
             [file] = folder.iterdir()
             assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", proof, 0o600)
+        for no_proof in ("", "third", "third.proof", "third.proof.", "third.proof.example\n"):
+            sts.add_response("get_web_identity_token", {"WebIdentityToken": no_proof})
+            with pytest.raises(ValueError, match="without a proof"):
+                identity.write(router, folder)
         sts.add_client_error("get_web_identity_token")
         with pytest.raises(client.exceptions.ClientError):
             identity.write(router, folder)
-        assert file.read_text() == "second-proof"
+        assert [path.read_text() for path in folder.iterdir()] == ["second.proof.example"]
     err = capsys.readouterr().err
-    assert "-proof" not in err
+    assert ".proof" not in err
+
+
+def test_the_identity_command_does_not_repeat_what_was_typed(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        identity.main(["--config", "/x", "--token", "LEAKED"])
+    assert "LEAKED" not in capsys.readouterr().err
 
 
 def _key(answer: object) -> Callable[[str], str]:

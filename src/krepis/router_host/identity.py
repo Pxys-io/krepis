@@ -6,18 +6,20 @@ Whether the provider takes them is what the hourly check of every model finds ou
 """
 from __future__ import annotations
 
-import argparse
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, start_logging
 
 from .serve import log
 from .settings import IDENTITY, RUNTIME, Deployment, Router
 
 PROOF_S = 900  # the most that AWS gives
+PROOF = re.compile(r"[\w-]+\.[\w-]+\.[\w-]+", re.ASCII)  # a signed JWT
 
 
 class _Sts(Protocol):
@@ -33,6 +35,8 @@ def write(router: Router, folder: Path = Path(RUNTIME)) -> None:
     sts = cast(_Sts, boto3.client("sts", region_name=router.region))  # pyright: ignore[reportUnknownMemberType]
     proof = sts.get_web_identity_token(Audience=[router.upstreams[cast(str, router.federated)].address],
                                        SigningAlgorithm="RS256", DurationSeconds=PROOF_S)["WebIdentityToken"]
+    if not PROOF.fullmatch(proof):
+        raise ValueError("AWS answered without a proof")
     # litellm can read it at any moment. mkstemp lets nobody but this user in.
     descriptor, name = tempfile.mkstemp(dir=folder)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -42,7 +46,7 @@ def write(router: Router, folder: Path = Path(RUNTIME)) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m krepis.router_host.identity", description=__doc__)
+    parser = ArgumentParser(prog="python -m krepis.router_host.identity", description=__doc__)
     _ = parser.add_argument("--config", type=Path, required=True)
     try:
         write(Deployment.load(cast(Path, parser.parse_args(argv).config)).router)

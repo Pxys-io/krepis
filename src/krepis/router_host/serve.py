@@ -282,7 +282,7 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
         for params in (deployment["litellm_params"] for deployment in deployments):
             if params["api_key"] == f"os.environ/{upstream_key_name(host)}":
                 if not str(params["model"]).startswith("anthropic/"):
-                    raise Refused(f"a model of {host} does not speak Anthropic's API, so it can't use the federation")
+                    raise Refused("a model of the upstream with a federation does not speak Anthropic's API, so it can't use that")
                 del params["api_key"]  # litellm would take it first
                 params.update(federation.model_dump(), anthropic_identity_token_file=IDENTITY)
     served = cast("list[dict[str, object]]", config["model_list"])
