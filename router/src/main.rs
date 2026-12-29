@@ -1,12 +1,14 @@
-//! The secret scan of our router: agentgateway asks it about each request before a provider gets it.
+//! The part of our router that agentgateway doesn't have: it writes agentgateway's settings, and scans each request
+//! for secrets.
 
 use kingfisher_rules::{RuleCacheConfig, RulesDatabase};
 use krepis_router::{
+    config,
     fault::{Fault, Result, Told, end, log},
-    rules, scan, serve,
+    rules, scan, serve, upkeep,
 };
 use std::{
-    net::SocketAddr,
+    path::PathBuf,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -19,21 +21,24 @@ async fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|panic| {
         end(&panic.location().map(ToString::to_string).unwrap_or_default());
     }));
-    let address = std::env::args_os()
-        .nth(1)
-        .and_then(|address| address.into_string().ok());
-    let address: SocketAddr = address
-        .told("usage: krepis-router <address:port>")?
-        .parse()
-        .told("the address")?;
+    let file = PathBuf::from(std::env::args_os().nth(1).told("usage: krepis-router <config.toml>")?);
+    let config = std::fs::read_to_string(&file).told("the config")?;
+    let mut config: config::Config = toml::from_str(&config).told("the config")?;
+    if let Some(folder) = file.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        std::env::set_current_dir(folder).told("the config's folder")?;
+    }
+    // agentgateway starts in another folder, and its settings name files in this one.
+    config.directory = std::fs::canonicalize(&config.directory).told("the directory for the settings")?;
     let start = Instant::now();
     // The compiled rules are kept in KF_RULE_CACHE_DIR, because compiling them takes about 15 seconds.
     let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
         .map_err(|_| Fault::new("the rules don't compile"))?;
     let count = rules.num_rules();
     let app = serve::app(Arc::new(scan::Scan::new(rules)));
-    let listener = TcpListener::bind(address).await.told("the address")?;
+    let listener = TcpListener::bind(config.scan).await.told("the address")?;
     let address = listener.local_addr().told("the address")?;
+    // After the address, so that a second program on it ends before it writes anything.
+    let upkeep_ended = upkeep::Upkeep::start(config)?;
     thread::spawn(move || {
         serve::check(address);
         log(
@@ -45,6 +50,10 @@ async fn main() -> Result<()> {
             serve::check(address);
         }
     });
-    serve::serve(listener, app).await;
-    Err(Fault::new("the server ended"))
+    let ended = tokio::select! {
+        () = serve::serve(listener, app) => "the server ended",
+        // Only a panic ends it. The program ends too, so that whatever started it sees that and starts it again.
+        _ = upkeep_ended => "the upkeep ended",
+    };
+    Err(Fault::new(ended))
 }
