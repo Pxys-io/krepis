@@ -26,12 +26,14 @@ ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$"
 AwsName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")]
 EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
 FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
-#: The variable that tells request_scan which router keys may use the Claude plan's route.
-PLAN_CALLERS = "KREPIS_CLAUDE_PLAN_CALLERS"
-#: Ends the name of a model on the Claude plan, after the registry's keyword for that model: `claude-opus-plan`.
+#: The plans that krepis-agent can start a program on: the `mode` of a plan's models, by which the scan and the products
+#: know them, and the registry's provider of these models.
+CLAUDE_PLAN, CHATGPT_PLAN = "claude-plan", "chatgpt-plan"
+PLANS = {CLAUDE_PLAN: "anthropic", CHATGPT_PLAN: "openai"}
+#: Ends the name of a plan's model, after the registry's keyword for that model: `claude-opus-plan`.
 PLAN_MODEL = "-plan"
-#: The `mode` of such a model. The scan and the products tell it by this and never by its name.
-PLAN_MODE = "claude-plan"
+#: The variable that tells request_scan which router keys may use which plan.
+PLAN_CALLERS = "KREPIS_PLAN_CALLERS"
 #: The variable that gives request_scan the setting `plan_usage`.
 PLAN_USAGE = "KREPIS_PLAN_USAGE"
 #: Names serve sets itself; a static entry must not shadow them.
@@ -116,9 +118,8 @@ class PlanUsage(StrictModel):
 
     limits: UnitPath = Field(description="A TOML file whose table [x-usage-line] holds `percent` and `hours`: no new work"
                              " starts above a straight line to that percentage, that many hours after the plan's week began.")
-    records: dict[Annotated[str, StringConstraints(pattern=r"^[a-z-]+$")],
-                  Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]] = Field(
-        min_length=1, description="By the mode of the plan's models, the object that the plan's meter writes.")
+    records: dict[str, Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]] = Field(
+        min_length=1, description="By plan, the object that the plan's meter writes.")
 
 
 class Router(StrictModel):
@@ -139,6 +140,9 @@ class Router(StrictModel):
     claude_plan_callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
         default=(), description="Names of the router keys whose Claude Code may pass its own Claude plan sign-in"
         " through /anthropic. Only they see the models of the plan in the model list. Nobody may while this is empty.")
+    chatgpt_plan_callers: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")], ...] = Field(
+        default=(), description="Names of the router keys that see the models of a ChatGPT plan in the model list."
+        " Codex's own route is open to each key that brings a ChatGPT sign-in, with or without this.")
     plan_usage: Annotated[PlanUsage | None, Filled] = Field(
         default=None, description="Without it the model list says nothing about the use of a plan, and no plan has a line.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
@@ -150,6 +154,12 @@ class Router(StrictModel):
         if shadowed:
             raise ValueError(f"environment may not set {', '.join(shadowed)}; serve sets them")
         return value
+
+    @property
+    def plan_callers(self) -> dict[str, tuple[str, ...]]:
+        """By plan, for each that somebody may use."""
+        callers = {CLAUDE_PLAN: self.claude_plan_callers, CHATGPT_PLAN: self.chatgpt_plan_callers}
+        return {plan: names for plan, names in callers.items() if names}
 
     @property
     def has_key_store(self) -> bool:
@@ -169,10 +179,12 @@ class Router(StrictModel):
 
     @model_validator(mode="after")
     def _the_plan_is_scanned_and_pays(self) -> Router:
-        if self.claude_plan_callers and not self.scan_requests:
-            raise PydanticCustomError("claude_plan_needs_scan_requests", "claude_plan_callers needs scan_requests: true")
+        if self.plan_callers and not self.scan_requests:
+            raise PydanticCustomError("plan_needs_scan_requests", "a plan's callers need scan_requests: true")
         if self.plan_usage and not self.scan_requests:
             raise PydanticCustomError("plan_usage_needs_scan_requests", "plan_usage needs scan_requests: true")
+        if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
+            raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
         if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
             raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")

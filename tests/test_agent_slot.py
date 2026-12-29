@@ -1023,7 +1023,7 @@ def config_document(settings, deployment, *, agent=AGENT):
             "lock_path": "agent/host.lock",
             "render": ["{release}/venv/bin/python", "-I", "-m", "krepis.agent_slot", "deploy",
                        "--config", "{release}/config/agent.yaml", "--render", "{units}"],
-            "enable": [f"agent-slot@{agent}.timer", f"{agent}-health.timer", f"{agent}-deploy.timer"],
+            "enable": [f"{agent}-deploy.timer"],
         },
         "systemd": {
             "path": ["/usr/bin", "/bin"],
@@ -1951,11 +1951,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     root = "/run/agent-lead"
     assert lead.check_timer(AGENT) in Deployment.model_validate(doc).deploy.enable
     doc["deploy"]["enable"].append(lead.check_timer(AGENT))
-    assert Deployment.model_validate(doc).deploy.enable.count(lead.check_timer(AGENT)) == 1
+    with pytest.raises(ValidationError, match="per-agent"):
+        Deployment.model_validate(doc)
+    doc["deploy"]["enable"].remove(lead.check_timer(AGENT))
     timer_only = json.loads(json.dumps(doc))
     del timer_only["live"][AGENT]["leads"]
-    with pytest.raises(ValidationError, match="requires its live settings"):
-        Deployment.model_validate(timer_only)
+    assert lead.check_timer(AGENT) not in Deployment.model_validate(timer_only).deploy.enable
     # The state file's own folder is what the container binds: a state file directly in /run binds all of /run.
     for field, overlapping in (("state", f"{root}/gen/state.db"), ("state", "/run/state.db"),
                                ("credential_dir", root), ("credential_dir", "/run"),
