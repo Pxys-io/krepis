@@ -39,7 +39,7 @@ def test_an_alert_that_fails_never_reaches_the_request_and_is_tried_again(capsys
         told._worker.submit(lambda: None).result(timeout=5)
         output = capsys.readouterr().err
         assert len(output.splitlines()) == 1
-        assert '"step": "scan_alert"' in output
+        assert '"step": "alert"' in output and "request-scan:caller:rule" in output
         assert '"outcome": "failed"' in output
         assert "RuntimeError" in output
         assert "secret exception text" not in output
@@ -66,6 +66,20 @@ def test_an_alert_names_the_caller_and_rule_only():
     assert all(isinstance(value, str) and value for value in
                (message, fields["impact"], fields["action"], fields["auto_fix"]))
     assert "rotate" in fields["action"]
+
+
+def test_an_unknown_use_is_told_once_a_day_with_what_to_do():
+    now = datetime(2026, 1, 1, 3, tzinfo=timezone.utc)
+    publish = Mock()
+    told = Told(publish, clock=lambda: now)
+    for hour in (3, 4, 27, 28):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(hours=hour)
+        told.use_unknown("claude-plan")
+    told._worker.shutdown(wait=True)
+    assert publish.call_count == 2
+    fields = publish.call_args.kwargs
+    assert "claude-plan" in publish.call_args.args[0] and fields["dedup_key"] == fields["identity_key"] == "plan-usage:claude-plan"
+    assert fields["source"] == "router-plan-usage" and fields["dedup_window_min"] < 24 * 60 and "plan_usage" in fields["action"]
 
 
 def test_a_slow_alert_does_not_hold_up_a_request():

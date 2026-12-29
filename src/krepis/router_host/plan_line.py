@@ -7,7 +7,9 @@ begun goes on: the router says how things stand and refuses nothing for it.
 The gate puts the answer on the model list, which a program reads before it starts, as the header `krepis-plan-usage`:
 one JSON object by the plan's mode, `{"open": true}`, `{"open": false, "resets_at": …}`, or `{"open": null}` if the use
 or the line can't be told. Then nothing may start either. The router looks again by itself, but most causes last until a person
-repairs them, so krepis-agent answers that the plan's setup is broken, for which each agent has an alarm.
+repairs them, so krepis-agent answers that the plan's setup is broken, for which each agent has an alarm. The router tells
+its operator too, since a plan that no program starts on makes no call that could fail. The probe `funded_depth` reads the
+list each hour, so it doesn't depend on a caller.
 """
 from __future__ import annotations
 
@@ -34,6 +36,8 @@ TABLE = "x-usage-line"
 FRESH = timedelta(hours=6)
 #: How long a meter may take to read a new week. Until then nothing starts, but nothing is broken either.
 NEW_WEEK = timedelta(hours=1)
+#: How long an answer is missing before a person is told. A record that can't be fetched once is no fault.
+PATIENCE = timedelta(minutes=30)
 #: How long to keep what was read, and how soon to look again after a failure.
 KEEP_S, RETRY_S = 300, 30
 
@@ -105,13 +109,19 @@ def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
 class PlanLine:
     """Reads the limits file and each record, where its meter now writes it, again after some minutes, and logs what is wrong with it once for each read."""
 
-    def __init__(self, usage: PlanUsage, store: Callable[[], _Store] = _store,
+    def __init__(self, usage: PlanUsage, tell: Callable[[str], None], store: Callable[[], _Store] = _store,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
-        self._usage, self._store, self._clock = usage, store, clock
+        self._usage, self._tell, self._store, self._clock = usage, tell, store, clock
+        self._unknown = dict[str, datetime]()  # by plan, since when
         self._line, self._records = _Kept[Line](), {mode: _Kept[Record]() for mode in usage.meters}
 
     def header(self) -> tuple[bytes, bytes]:
-        return HEADER, json.dumps({mode: self._plan(mode) for mode in self._usage.meters}).encode()
+        said, now = {mode: self._plan(mode) for mode in self._usage.meters}, self._clock()
+        self._unknown = {mode: self._unknown.get(mode, now) for mode, plan in said.items() if plan["open"] is None}
+        for mode, since in self._unknown.items():
+            if now - since >= PATIENCE:
+                self._tell(mode)
+        return HEADER, json.dumps(said).encode()
 
     def _plan(self, mode: str) -> dict[str, object]:
         line = self._line.get("limits", self._read_line)

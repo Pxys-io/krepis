@@ -46,7 +46,7 @@ def _line(folder: Path, store: Store, now: datetime, limits: str | None = LIMITS
     if meter is not None:
         settings.write_text(meter, encoding="utf-8")
     usage = PlanUsage(limits=str(file), meters={"claude-plan": str(settings)})
-    return PlanLine(usage, lambda: store, lambda: now)
+    return PlanLine(usage, print, lambda: store, lambda: now)
 
 
 def _said(line: PlanLine) -> dict[str, object]:
@@ -123,6 +123,17 @@ def test_what_is_wrong_is_logged_once_for_each_read_and_not_for_each_request(
     for clock[0] in (1000.0, 1001.0, 1029.0, 1301.0):
         assert _said(line) == {"open": None}
     assert [json.loads(row)["outcome"] for row in capsys.readouterr().err.splitlines()] == [outcome] * 2
+
+
+def test_a_plan_lies_idle_because_its_use_is_unknown_and_nobody_is_told(tmp_path: Path) -> None:
+    """No program starts on it, so no call of it ever fails."""
+    clock, told = [START], list[tuple[float, str]]()
+    line = _line(tmp_path, Store(_record(0, written=START + timedelta(hours=2))), START)
+    line._clock, line._tell = lambda: clock[0], lambda plan: told.append((hours, plan))
+    for hours in (0, 0.4, 2, 7.9, 8.1, 8.5, 8.7, 9.7):  # after six hours its record says nothing
+        clock[0] = START + timedelta(hours=hours)
+        line.header()
+    assert told == [(8.7, "claude-plan"), (9.7, "claude-plan")]
 
 
 @pytest.mark.parametrize(("path", "status", "told"), [("/v1/models", 200, True), ("/v1/models", 401, False), ("/v1/model/info", 200, False)])

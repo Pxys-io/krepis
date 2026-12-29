@@ -58,7 +58,6 @@ CLAUDE_CODE = b"claude-cli/"
 NOT_THE_PLAN = "this route takes only Claude Code with a Claude plan's sign-in, for the callers in the router's config"
 PLAN_BY_AGENT = "a model of a plan works only through krepis-agent"
 MODELS = "/v1/models"
-LINE = PlanLine(PlanUsage.model_validate_json(os.environ[PLAN_USAGE])) if PLAN_USAGE in os.environ else None
 #: Read only: a Codex client asks for its models here.
 CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
@@ -66,6 +65,7 @@ ADMINISTRATION = ("/key/", "/team/", "/user/", "/budget/", "/customer/")
 #: Requests that wait at once for `session_dlp`'s one gitleaks process, which scans all of them together.
 SCANS = ThreadPoolExecutor(32, thread_name_prefix="request-scan")
 TOLD = Told()
+LINE = PlanLine(PlanUsage.model_validate_json(os.environ[PLAN_USAGE]), TOLD.use_unknown) if PLAN_USAGE in os.environ else None
 #: Seconds for a scan and its wait: only a scanner that hangs takes this long.
 SCAN_S = 60
 #: The whole header: litellm takes a body as multipart if that word is anywhere in it.
