@@ -4,6 +4,9 @@ inputs:
   version:
     description: The version it gets, without the v
     required: true
+  lock:
+    description: The jobs-host.lock of that release, which has krepis and the installer. Without it, as in a pull request, only the program is locked.
+    default: ""
 outputs:
   folder:
     description: Holds the wheel and gateway-host.lock
@@ -34,6 +37,5 @@ runs:
     - shell: bash
       env:
         VERSION: ${{ inputs.version }}
-      run: |
-        python -m pip install --quiet uv==0.13.17
-        router/package.sh "$VERSION" router/dist
+        LOCK: ${{ inputs.lock }}
+      run: router/package.sh "$VERSION" router/dist $LOCK

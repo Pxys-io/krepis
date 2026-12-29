@@ -335,6 +335,7 @@ mod tests {
 
     const CONFIG: &str = r#"
 scan = "127.0.0.1:1"
+scan_server = "127.0.0.1:2"
 models = "@/list.yaml"
 directory = "@"
 [agentgateway]
