@@ -165,12 +165,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ matrix.version }}
-        # An upload that broke off leaves its name there, in another state.
+        # It is there if the lock's last line names the wheel that is there, with its hash. An upload that broke off leaves
+        # its name there, in another state.
         run: |
           set -euo pipefail
-          whole="$(gh release view "v$VERSION" --json assets --jq '[.assets[] | select(.state == "uploaded").name
-            | select(. == "gateway-host.lock" or (startswith("krepis_router-") and endswith(".whl")))] | length')"
-          if [ "$whole" != 2 ]; then
+          has() { gh api "repos/$GH_REPO/releases/tags/v$VERSION" --jq ".assets[] | select(.state == \"uploaded\") | $1"; }
+          wheel="$(has 'select(.name | startswith("krepis_router-")) | "krepis-router @ \(.browser_download_url) --hash=\(.digest)"')"
+          lock="$(has 'select(.name == "gateway-host.lock").name')"
+          if [ -n "$lock" ]; then
+            lock="$(gh release download "v$VERSION" --pattern gateway-host.lock --output - | tail -n 1)"
+          fi
+          if [ -z "$wheel" ] || [ "$lock" != "$wheel" ]; then
             echo "missing=yes" >> "$GITHUB_OUTPUT"
             gh release download "v$VERSION" --pattern jobs-host.lock --dir "$RUNNER_TEMP"
           fi
@@ -214,12 +219,20 @@ jobs:
           pattern: router-${{ matrix.version }}  # none if the release has the program or can't have it
           path: router
           merge-multiple: true
-      - if: hashFiles('router/gateway-host.lock') != ''
+      # Only these two: the job before this one ran what others wrote.
+      - if: hashFiles('router/**') != ''
+        working-directory: router
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ matrix.version }}
-        run: gh release upload "v$VERSION" router/* --clobber
+        run: |
+          set -euo pipefail
+          wheel="$(ls krepis_router-"$VERSION"-*.whl)"
+          url="https://github.com/$GH_REPO/releases/download/v$VERSION/$wheel"
+          hash="$(sha256sum "$wheel" | cut -d ' ' -f 1)"
+          [ "$(tail -n 1 gateway-host.lock)" = "krepis-router @ $url --hash=sha256:$hash" ]
+          gh release upload "v$VERSION" "$wheel" gateway-host.lock --clobber
 
   notify-main-failure:
     needs: [build, tag, publish, locks, router, attach-router]
