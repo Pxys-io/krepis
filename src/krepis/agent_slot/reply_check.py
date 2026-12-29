@@ -70,9 +70,14 @@ def fact(text: str) -> bool:
     return _FACTUAL.search(text) is not None or _STATUS.search(text) is not None
 
 
+#: Where a reply's sources start: a line that begins "Sources:", whatever follows it on that line or below
+#: (a footnote and link, or a numbered list). Agens accepts the same line as a citation.
+_SOURCES = re.compile(r"^Sources:", re.MULTILINE)
+
+
 def _body(reply: str) -> str:
-    """The reply without its "Sources:" line."""
-    return reply.split("\n\nSources: ", 1)[0]
+    """The reply without its sources, so a list number or a link there is never read as a fact."""
+    return _SOURCES.split(reply, maxsplit=1)[0]
 
 
 #: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
