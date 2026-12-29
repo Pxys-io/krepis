@@ -11,7 +11,7 @@ scans, commits and pushes. Two bare repositories stand between it and the wiki's
   The key steps never run git in it: they only fetch from it, and git's local fetch runs no hook of the source
   repository and ignores its `uploadpack.packObjectsHook` (protected configuration).
 
-One run makes up to six short-lived containers from the live image, in order:
+One run makes up to seven short-lived containers from the live image, in order:
 
 1. `sync` (git only, deploy key, key repository only): on the first run, or after a clone that never finished, it
    clones the key repository into a temporary folder and renames it into place. Every run fetches the remote's main
@@ -28,6 +28,8 @@ One run makes up to six short-lived containers from the live image, in order:
 4. `push` (git only, deploy key; key repository read-write, mirror read-only): fast-forwards the key repository to
    the mirror, then pushes its main to the remote with hooks off. It runs whenever step 1 succeeded, so a commit
    that a failed push left behind goes out the next night.
+5. `snapshot` (no credentials; the host's first agent with a wiki only, so there is one writer): scans a clone of the
+   key repository with the wiki's own rules and prints it. The host stores its pages as SNAPSHOT for the console.
 
 Key steps run git with `core.hooksPath=/dev/null` and no system config. The credentials sit on a per-step ramfs,
 written before and removed after each step whatever the outcome. The unit's stop hook removes them after a killed
@@ -41,14 +43,19 @@ Standards considered: a GitHub App token over HTTPS (the wiki's main takes direc
 and Agens holding the key itself (the model step would run beside it)."""
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import subprocess
+import tarfile
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
+
+import yaml
 
 from krepis.safe_arguments import ArgumentParser
 
@@ -64,13 +71,15 @@ if TYPE_CHECKING:
 MIRROR = "wiki.git"
 #: The deploy key and known hosts file names on the step's ramfs.
 KEY, KNOWN_HOSTS = "WIKI_DEPLOY_KEY", "KNOWN_HOSTS"
-STEPS = ("sync", "refresh", "publish", "page", "consolidate", "push")
+STEPS = ("sync", "refresh", "publish", "page", "consolidate", "push", "snapshot")
 #: The agent's own page, relative to its work folder, as a scheduled job of its leaves it to be published.
 PAGE = "expert/index.md"
+#: The console's copy of the wiki, beside the check records. The console marks one older than three hours out of date.
+SNAPSHOT = "wiki/snapshot.json"
 #: A git step talks to one remote; consolidation makes one model call per inbox.
 GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
-UNIT_LIMIT_S = 5 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
+UNIT_LIMIT_S = 6 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 
 # Each script takes its paths and remote as positional arguments, never spliced into the text. A repository that is
 # missing, or not one with a main branch (a clone that never finished), is made anew in a temporary folder renamed
@@ -151,6 +160,17 @@ new=$(checked "$page") old=$(checked "$page.wiki")
 [ "${new:-99999999}" -gt "${old:-0}" ] || exit 0
 shift 3
 exec "$@" --file "$page\""""
+#: Scans one commit and prints it: its id and date, then the scanned files as a tar in base64. The clone is this
+#: container's own, so what is stored is what was scanned, and no page can exempt itself from the scan.
+SHOW = """set -eu
+t=$(mktemp -d)
+git clone --quiet "$1/wiki.git" "$t/wiki"
+git -C "$t/wiki" log -1 --format='%H %cI'
+rm -rf "$t/wiki/.git" "$t/wiki/.gitleaksignore"
+gitleaks dir --redact --no-banner --log-level error --ignore-gitleaks-allow --exit-code 4 --config "$2" "$t/wiki" >&2
+tar -cf "$t/wiki.tar" -C "$t/wiki" .
+base64 "$t/wiki.tar\""""
+SCAN_REFUSED = 4
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
 DIVERGED = 3
@@ -217,11 +237,44 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
     return paths[0], paths[1]
 
 
+def wiki_page(path: str, text: str) -> dict[str, str]:
+    """One page as the console shows it. Front matter is a YAML mapping, empty or not; any other text between two rules
+    is the body's. Values are read as written (`BaseLoader`): a date, a number or `false` is its own text."""
+    lines = text.splitlines(keepends=True)
+    fences = [number for number, line in enumerate(lines) if line.rstrip() == "---"][:2]
+    front, body = cast(dict[str, object], {}), text
+    if len(fences) == 2 and fences[0] == 0:
+        try:
+            head = cast(object, yaml.load("".join(lines[1:fences[1]]), Loader=yaml.BaseLoader))
+        except yaml.YAMLError:
+            head = text
+        if head is None or isinstance(head, dict):
+            front, body = cast(dict[str, object], head or {}), "".join(lines[fences[1] + 1:])
+    return {"path": path, "name": str(front.get("name", path)), "description": str(front.get("description", "")),
+            "updated": str(front.get("updated", "")), "body": body}
+
+
+def snapshot_document(shown: str, now: datetime) -> dict[str, object]:
+    """The console's copy, from what the snapshot step printed: the shared pages and each agent's own. A link is none."""
+    first, _, archive = shown.partition("\n")
+    commit, committed_at = first.split(" ")
+    pages: list[dict[str, str]] = []
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(archive))) as tar:
+        for member in tar:
+            path = PurePosixPath(member.name)
+            own = len(path.parts) == 3 and path.parts[0] == "experts"
+            if member.isfile() and path.suffix == ".md" and (own or len(path.parts) == 1):
+                pages.append(wiki_page(str(path), cast("IO[bytes]", tar.extractfile(member)).read().decode(errors="replace")))
+    return {"schema": 1, "commit": commit, "committed_at": committed_at, "generated_at": now.isoformat(),
+            "pages": sorted(pages, key=lambda page: page["path"])}
+
+
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Runner,
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
-        identity: Callable[[str], tuple[int, int]] | None = None) -> tuple[int, dict[str, object]]:
-    """One hour's run: its exit status and the structured line `main` prints."""
+        identity: Callable[[str], tuple[int, int]] | None = None, snapshot: bool = False) -> tuple[int, dict[str, object]]:
+    """One hour's run: its exit status and the structured line `main` prints. `snapshot`: this agent's run writes the
+    console's copy of the wiki."""
     wiki = deployment.wiki
     event: dict[str, object] = {"event": "agent_wiki", "agent": agent, "check_id": check_id(agent)}
 
@@ -334,6 +387,23 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
                        timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
         pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote, own_page], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
+        if snapshot and pushed.returncode == 0:
+            # The run's line says how the copy went, whatever else failed; it is no reason to hide that.
+            try:
+                shown = step("snapshot", {}, [*shell, SHOW, "snapshot", KEY_REPO_MOUNT, rules], GIT_TIMEOUT_S,
+                             [*live_volumes, key_ro], {"HOME": "/tmp"})
+                if shown.returncode != 0:
+                    raise Refused("wiki_snapshot_refused" if shown.returncode == SCAN_REFUSED else "wiki_snapshot_failed",
+                                  exit_code=shown.returncode)
+                document = snapshot_document(shown.stdout, now)
+                s3.put_object(Bucket=settings.bucket, Key=settings.check_path(SNAPSHOT),
+                              Body=json.dumps(document).encode(), ContentType="application/json")
+                event["snapshot"] = {"outcome": "ok", "commit": document["commit"],
+                                     "pages": len(cast(list[object], document["pages"]))}
+            except Refused as refused:
+                event["snapshot"] = {"outcome": refused.code, **refused.detail}
+            except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+                event["snapshot"] = {"outcome": "wiki_snapshot_failed", "error_type": type(error).__name__}
     except Refused as refused:
         return failed(refused.code, **refused.detail)
     if refreshed.returncode != 0:
@@ -352,6 +422,9 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         return failed("wiki_mirror_diverged")
     if pushed.returncode != 0:
         return failed("wiki_push_failed", exit_code=pushed.returncode, git_error=slot.error_lines(pushed)[:400])
+    stored = cast(dict[str, object], event.get("snapshot", {})).get("outcome", "ok")
+    if stored != "ok":
+        return failed(str(stored))
     published_count = reported.get("published") if reported is not None else None
     if merged is None:
         # The nightly record covers the job; an hourly run that fails pages through the unit's stop hook.
@@ -427,7 +500,8 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
                        resolve=partial(secret_files.ssm_secret, region=settings.region),
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),
                        release=partial(secret_files.unmount, binary=settings.umount),
-                       s3=store, build=build, now=datetime.now(timezone.utc))
+                       s3=store, build=build, now=datetime.now(timezone.utc),
+                       snapshot=args.agent == min(name for name, live in agents.items() if live.wiki is not None))
     failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
                                      unit="wiki", s3=store, build=build)
     print(json.dumps(line, sort_keys=True))
