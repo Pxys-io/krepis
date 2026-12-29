@@ -260,6 +260,8 @@ test('runs a shell command in write mode without a question, and with the variab
   // The judge of auto mode is another Claude model, which has no tools.
   assert.ok(requests.some(({ body }) => body.model !== version), 'the judge was asked');
   assert.ok(requests.every(({ body }) => body.model === version || !body.tools?.length));
+  // By this the router tells new work from a helper of a running task.
+  assert.deepEqual(requests.map(({ headers }) => headers['x-claude-code-request-class']), ['main', 'auxiliary', 'main']);
 });
 
 test('asks before each write in a session that starts as a review', async (t) => {

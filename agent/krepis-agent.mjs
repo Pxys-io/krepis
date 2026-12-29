@@ -67,6 +67,8 @@ const plans = {
         // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with either, auto mode has no judge and
         // asks for each command.
         DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+        // Each request says what it is for, so that the router's limit stops new work and lets a running task finish.
+        CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1',
       };
     },
     session(params, { version, tools, mode, systemPrompt, maxTurns }) {
