@@ -19,6 +19,7 @@ from pydantic import Field
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel
+from krepis.edge_keys import key_of
 from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
@@ -32,7 +33,7 @@ class SignIn(StrictModel):
 class Settings(StrictModel):
     region: str
     keys: dict[str, str] = Field(description="File name to SSM parameter.")
-    callers: dict[str, str] = Field(description="Variable to the SSM parameter of a caller's key. The file `callers` gets its hash.")
+    callers: dict[str, str] = Field(description="Variable to the SSM parameter of a caller's token. The file `callers` gets the hash of its key.")
     sign_ins: dict[str, SignIn] = Field(description="File name to the sign-in whose token it gets.")
 
 
@@ -57,10 +58,11 @@ def token(sign_in: SignIn, region: str) -> str:
 
 
 def callers(settings: Settings) -> str:
-    keys = {name: ssm_secret(key, region=settings.region).strip() for name, key in settings.callers.items()}
-    if not all(keys.values()):
-        raise ValueError("an empty key")
-    return "".join(f"{name}=sha256:{hashlib.sha256(key.encode()).hexdigest()}\n" for name, key in keys.items())
+    tokens = {name: ssm_secret(parameter, region=settings.region).strip() for name, parameter in settings.callers.items()}
+    if not all(tokens.values()):
+        raise ValueError("an empty token")
+    # The key that the edge sends for it.
+    return "".join(f"{name}=sha256:{hashlib.sha256(key_of(token).encode()).hexdigest()}\n" for name, token in tokens.items())
 
 
 def bring(settings: Settings, folder: Path) -> int:

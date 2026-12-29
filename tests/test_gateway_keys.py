@@ -32,7 +32,7 @@ def test_a_provider_or_a_caller_gets_a_wrong_key(aws: MagicMock, tmp_path: Path)
     assert gateway_keys.bring(SETTINGS, tmp_path) == 0
     assert {file.name: file.read_text() for file in tmp_path.iterdir()} == {
         "openai": "key of /x/openai", "deepinfra": "key of /x/deepinfra", "anthropic": "token",
-        "callers": f"SHIPRU=sha256:{hashlib.sha256(b'key of /x/shipru').hexdigest()}",
+        "callers": f"SHIPRU=sha256:{hashlib.sha256(b'sk-key of /x/shipru').hexdigest()}",
     }
     assert all(file.stat().st_mode & 0o777 == 0o600 for file in tmp_path.iterdir())
     assert aws.post.call_args.kwargs["json"] == {
