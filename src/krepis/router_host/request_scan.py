@@ -290,13 +290,13 @@ class Scan(CustomLogger):
         seconds = time.monotonic() - started
         _record_scan(data, block, seconds, not (verdict.ok or verdict.blocked), refused=not verdict.ok)
         if verdict.ok:
-            if verdict.redacted:
-                report("redacted", rules=verdict.redacted)
-                TOLD.found(user_api_key_dict.key_alias, route, verdict.redacted)
+            if verdict.rules:
+                report("redacted", rules=verdict.rules)
+                TOLD.found(user_api_key_dict.key_alias, route, verdict.rules)
             return data
         report("refused" if verdict.blocked else "failed", reason=verdict.reason)
         if verdict.blocked:
-            TOLD.found(user_api_key_dict.key_alias, route, (verdict.reason,))
+            TOLD.found(user_api_key_dict.key_alias, route, verdict.rules or ("unknown",))
             raise Refusal(400, "the request holds a secret that the router can't remove")
         raise Refusal(503, "the router could not scan the request for secrets")
 
@@ -315,7 +315,7 @@ def main() -> None:
     secret = "sk-ant-api03-" + "planted" * 3
     data: dict[str, object] = {"messages": [{"role": "user", "content": f"before {secret} after"}]}
     planted, clean = _redact(data, "metadata"), _redact({"input": "nothing to hide"}, "metadata")
-    if not planted.ok or secret in json.dumps(data) or not clean.ok or clean.redacted:
+    if not planted.ok or secret in json.dumps(data) or not clean.ok or clean.rules:
         raise Refused(f"the scan is not in effect: {planted.verdict}, {clean.verdict}")
 
 

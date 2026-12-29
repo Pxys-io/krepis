@@ -651,16 +651,16 @@ def _scan(leaves: List[str]) -> _Scan:
 class DLPVerdict:
     """A completed DLP scan result — callers branch on :attr:`verdict`."""
 
-    __slots__ = ("verdict", "reason", "scan_ms", "cache_ratio", "redacted")
+    __slots__ = ("verdict", "reason", "scan_ms", "cache_ratio", "rules")
 
     def __init__(self, verdict: str, reason: str, scan_ms: float, cache_ratio: float,
-                 redacted: Tuple[str, ...] = ()) -> None:
+                 rules: Tuple[str, ...] = ()) -> None:
         self.verdict = verdict
         self.reason = reason
         self.scan_ms = scan_ms
         self.cache_ratio = cache_ratio
-        #: The rules whose findings :func:`redact_request` replaced.
-        self.redacted = redacted
+        #: The rules that found a secret in :func:`redact_request`. If the verdict is ok, all of it was replaced.
+        self.rules = rules
 
     @property
     def ok(self) -> bool:
@@ -752,23 +752,23 @@ def redact_request(payload: Dict[str, object], *, ignore: Callable[[_Path], bool
     """
     if not dlp_enabled():
         return DLPVerdict(DLP_DISABLED, "DLP scanning administratively disabled", 0.0, 1.0)
-    redacted: Set[str] = set()
+    rules: Set[str] = set()
     scan_ms, attempts = 0.0, 0
     while True:
         leaves = [leaf for leaf in _leaves(payload) if not ignore(leaf.path)]
         found = _scan([leaf.labelled() for leaf in leaves])
         scan_ms += found.scan_ms
         reason = found.reason
+        rules.update(hit.rule for hit in found.hits)
         if found.verdict == DLP_BLOCKED and attempts < REDACTION_ATTEMPTS and found.hits:
             changes = [(leaf, text) for leaf in leaves if (text := _redacted(leaf, found.hits)) != leaf.text]
             if not any(_must_stay(leaf.path) for leaf, _ in changes):
                 for leaf, text in changes:
                     leaf.replace(text)
-                redacted.update(hit.rule for hit in found.hits)
                 attempts += 1
                 continue
             reason += " in a field that can't be changed"
-        return DLPVerdict(found.verdict, reason, scan_ms, found.cache_ratio, tuple(sorted(redacted)))
+        return DLPVerdict(found.verdict, reason, scan_ms, found.cache_ratio, tuple(sorted(rules)))
 
 
 # ── preflight ────────────────────────────────────────────────────────────

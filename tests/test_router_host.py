@@ -1236,7 +1236,7 @@ def test_the_time_of_every_scan_is_on_the_call(
         if outcome == "exception":
             raise RuntimeError(text)
         if outcome == "blocked":
-            return DLPVerdict(DLP_BLOCKED, text, 0.0, 1.0)
+            return DLPVerdict(DLP_BLOCKED, text, 0.0, 1.0, ("rule",))
         if outcome == "scan_error":
             return DLPVerdict(DLP_SCAN_ERROR, text, 0.0, 1.0)
         if outcome == "redacted":
@@ -1245,7 +1245,8 @@ def test_the_time_of_every_scan_is_on_the_call(
 
     monkeypatch.setattr(request_scan, "_redact", redact)
     monkeypatch.setattr(request_scan, "time", SimpleNamespace(monotonic=lambda: next(now)))
-    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *_args: None))
+    told: list[object] = []
+    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *args: told.append(args[2])))
     data: dict[str, object] = {
         block: {"user_api_key_hash": "hash", "spend_logs_metadata": {
             "callsite_id": "site", "scan_seconds": 99, "scan_failed": not failed}},
@@ -1266,6 +1267,7 @@ def test_the_time_of_every_scan_is_on_the_call(
     logs = own["spend_logs_metadata"]
     assert logs == {"callsite_id": "site", "scan_seconds": 0.123, "scan_failed": failed}
     assert text not in json.dumps(logs)
+    assert told == ([("rule",)] if outcome in {"redacted", "blocked"} else [])
     if refused:
         metadata = data["metadata"]
         assert isinstance(metadata, dict)

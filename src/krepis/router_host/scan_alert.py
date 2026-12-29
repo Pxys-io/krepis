@@ -42,7 +42,7 @@ class Told:
             identity = f"request-scan:{caller}:{rule}"
             publish(
                 f"Caller {caller} sent a secret on route {route}; rule: {rule}.",
-                severity="warning", source="router-request-scan", alert_class=f"router-request-scan-{caller}",
+                severity="warning", source="router-request-scan", alert_class=f"router-request-scan-{caller}-{rule}",
                 dedup_key=identity, identity_key=identity, dedup_window_min=7 * 24 * 60,
                 impact="A prompt contained a secret; the router removed it or refused the request.",
                 action=f"Find where {caller} puts a secret in its prompt, take it out, "

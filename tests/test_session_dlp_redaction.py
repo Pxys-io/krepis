@@ -47,7 +47,7 @@ def test_a_secret_is_replaced_wherever_it_is_and_the_text_around_it_stays() -> N
     }
     expected = json.loads(json.dumps(payload).replace(KEY, MARK))
     verdict = dlp.redact_request(payload)
-    assert verdict.ok and verdict.redacted == ("nousergon-anthropic-api-key",)
+    assert verdict.ok and verdict.rules == ("nousergon-anthropic-api-key",)
     assert payload == expected
 
 
@@ -86,6 +86,7 @@ def test_a_field_the_provider_checks_is_refused_and_not_broken(payload: dict[str
     before = copy.deepcopy(payload)
     verdict = dlp.redact_request(payload)
     assert verdict.blocked and KEY not in verdict.reason
+    assert verdict.rules == ("nousergon-anthropic-api-key",)
     assert payload == before
 
 

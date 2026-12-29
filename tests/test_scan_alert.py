@@ -68,7 +68,7 @@ def test_an_alert_names_the_caller_and_rule_only():
     assert fields["dedup_key"] == fields["identity_key"] == "request-scan:unnamed:rule"
     assert fields["severity"] == "warning"
     assert fields["source"] == "router-request-scan"
-    assert fields["alert_class"] == "router-request-scan-unnamed"
+    assert fields["alert_class"] == "router-request-scan-unnamed-rule"
     assert all(isinstance(value, str) and value for value in
                (message, fields["impact"], fields["action"], fields["auto_fix"]))
     assert "rotate" in fields["action"]
