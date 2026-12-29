@@ -9,7 +9,7 @@ from unittest.mock import Mock
 from krepis.router_host.scan_alert import Told
 
 
-def test_a_caller_that_repeats_a_secret_is_told_once_not_per_request():
+def test_a_callers_rule_is_told_once_not_per_request_or_set_of_rules():
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     publish = Mock()
     told = Told(publish, clock=lambda: now)
@@ -20,12 +20,17 @@ def test_a_caller_that_repeats_a_secret_is_told_once_not_per_request():
         told.found("caller", "/responses", ["rule-c"])
         told.found("another", "/responses", ["rule-a", "rule-b"])
         told._worker.submit(lambda: None).result(timeout=5)
-        assert publish.call_count == 3
+        assert publish.call_count == 5
+        told.found("caller", "/responses", ["rule-a", "rule-c"])
+        told.found("caller", "/responses", ["rule-b", "rule-d"])
+        told._worker.submit(lambda: None).result(timeout=5)
+        assert publish.call_count == 6
+        assert publish.call_args.kwargs["dedup_key"] == "request-scan:caller:rule-d"
         now += timedelta(days=1)
         told.found("caller", "/responses", ["rule-b", "rule-a"])
         told._worker.submit(lambda: None).result(timeout=5)
-        assert publish.call_count == 4
-        assert publish.call_args.kwargs["dedup_key"] == "request-scan:caller:rule-a,rule-b"
+        assert publish.call_count == 8
+        assert publish.call_args.kwargs["dedup_key"] == "request-scan:caller:rule-b"
         assert publish.call_args.kwargs["dedup_window_min"] == 10080
     finally:
         told._worker.shutdown(wait=True)
@@ -63,6 +68,7 @@ def test_an_alert_names_the_caller_and_rule_only():
     assert fields["dedup_key"] == fields["identity_key"] == "request-scan:unnamed:rule"
     assert fields["severity"] == "warning"
     assert fields["source"] == "router-request-scan"
+    assert fields["alert_class"] == "router-request-scan-unnamed-rule"
     assert all(isinstance(value, str) and value for value in
                (message, fields["impact"], fields["action"], fields["auto_fix"]))
     assert "rotate" in fields["action"]

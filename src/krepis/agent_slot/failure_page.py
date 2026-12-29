@@ -128,10 +128,10 @@ def fresh(s3: slot.ObjectStore, settings: Settings, check_id: str, now: datetime
     return latest.get("status") != "ok" and now - at <= timedelta(seconds=FRESH_S)
 
 
-def default_page(message: str, check_id: str) -> None:  # pragma: no cover - live transport
+def default_page(message: str, check_id: str) -> None:
     from krepis.alerts import publish
 
-    _ = publish(message, source=check_id, severity="error", dedup_key=f"{check_id}:unit-failure")
+    _ = publish(message, source=f"agent-unit:{check_id}", severity="error", dedup_key=f"{check_id}:unit-failure")
 
 
 def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, env: Mapping[str, str],

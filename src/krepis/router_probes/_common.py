@@ -443,7 +443,7 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
 
     from krepis import alert_tiers
     from krepis.agent_slot.metrics import connect_store
-    from krepis.alerts import publish
+    from krepis.alerts import publish, resolve_delivery_tier
     from krepis.secrets import get_secret
 
     s3 = cast(_ObjectStore, boto3.client("s3", region_name=settings.region))  # pyright: ignore[reportUnknownMemberType]
@@ -467,9 +467,10 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
               condition: str, details_url: str | None) -> None:
         # The console page is the same for every probe; without one the alert links to the run's record.
         # A lasting condition is told once each UTC day, and again when its declared tier changes.
-        # A source declared tracked-only asked for the record and no message. It has no key: the library
-        # would call a repeat a duplicate though the record of the first was lost.
-        tier = alert_tiers.resolve_tier(source, severity).tier
+        # A source declared stored or tracked-only asked for the record and no message. It has no key:
+        # the library would call a repeat a duplicate though the record of the first was lost.
+        decision, _ = resolve_delivery_tier(source, severity)
+        tier = decision.tier
         record_only = tier == alert_tiers.TIER_TRACKED_ONLY
         # The library cuts a long message in the chat, but never these three lines.
         sent = publish(message, impact=impact, auto_fix=auto_fix, action=action,

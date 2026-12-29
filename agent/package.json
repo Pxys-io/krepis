@@ -8,5 +8,8 @@
   "files": ["krepis-agent.mjs"],
   "engines": { "node": ">=22" },
   "scripts": { "test": "node --test" },
-  "dependencies": { "@agentclientprotocol/claude-agent-acp": "0.119.2" }
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.119.2",
+    "@agentclientprotocol/codex-acp": "2.18.0"
+  }
 }

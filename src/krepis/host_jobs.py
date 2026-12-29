@@ -34,7 +34,7 @@ from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-JobName = Literal["llm-usage-daily", "router-calls", "funded-depth", "model-probe", "spend-export", "declared-routes", "edge-secrets"]
+JobName = Literal["llm-usage-daily", "router-calls", "funded-depth", "model-probe", "spend-export", "declared-routes", "plan-usage", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -90,6 +90,8 @@ class Deployment(StrictModel):
             jobs.add("router-calls")
         if probes:
             jobs |= {"funded-depth", "model-probe", "spend-export", "declared-routes"}
+            if "plan-usage" in self.systemd.jobs:
+                jobs.add("plan-usage")
             _ = state_directory(probes.state_dir)
         if self.edge_secrets:
             jobs.add("edge-secrets")
@@ -151,6 +153,9 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
     units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
     units.job("declared-routes", "Router declared routes: capabilities and fallbacks", "krepis.router_probes.declared_routes",
               found, limit_s=3600, after=(PROXY_UNIT,))
+    if "plan-usage" in units.systemd.jobs:
+        units.job("plan-usage", "Router plan usage", "krepis.router_probes.plan_usage",
+                  found, limit_s=600, after=(PROXY_UNIT,))
 
 
 def render(deployment: Deployment, directory: Path) -> None:

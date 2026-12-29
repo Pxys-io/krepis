@@ -441,6 +441,45 @@ def _real_publisher(monkeypatch, boto3, chat, tier):
                         lambda *a, **k: alerts.alert_tiers.TierDecision(tier=tier(), reason="r"))
 
 
+@pytest.mark.send_gate
+@pytest.mark.parametrize(("send", "event_up", "code"), [
+    ("stored", True, EXIT_FINDING),
+    ("stored", False, 2),
+    ("page", True, EXIT_FINDING),
+])
+def test_a_stored_alert_fails_the_job_even_when_recorded(
+        tmp_path, monkeypatch, fake_boto3_with_s3, send, event_up, code):  # noqa: F811
+    source = "probe"
+    index = tmp_path / "alert_send.json"
+    index.write_text(json.dumps({"schema_version": 1, "kinds": {source: {"send": send}}}), encoding="utf-8")
+    monkeypatch.setenv(alerts.alert_send.INDEX_ENV, str(index))
+    fake, _, sns, _, _ = fake_boto3_with_s3
+    sent, events = [], []
+    _real_publisher(monkeypatch, fake,
+                    lambda text, **_: sent.append(text) or alerts.ChannelResult(ok=True),
+                    lambda: "page" if send == "stored" else "tracked-only")
+
+    def emit(**event):
+        if event_up:
+            events.append(event)
+        return event_up
+
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", emit)
+    account = Account(logging.getLogger("t"), "r", ["x"])
+    account.find("x", "bad", failing=True)
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    rec = Recorder()
+    io = dataclasses.replace(rec.io(), alert=live_io(settings, "x").alert)
+    assert account.finish(io, check_id=source, label="Probe", notice=_common.Notice("i", "a", "f")) == code
+    assert len(sent) == (send == "page")
+    assert [c.kwargs["TopicArn"] == "muted" for c in sns.publish.call_args_list] == [send == "stored"]
+    if event_up:
+        assert len(events) == 1 and events[0]["source"] == source and events[0]["send"] == send
+        assert (events[0]["dedup_key"] is None) == (send == "stored")
+    else:
+        assert not events and "the alert log did not take the alert" in rec.checks[0]["summary"]
+
+
 @pytest.mark.no_action_gate
 def test_a_long_alert_still_tells_its_reader_what_to_do(tmp_path, monkeypatch, fake_boto3_with_s3):  # noqa: F811
     """Through the real publisher, which cuts a chat message that links to a page."""
@@ -628,6 +667,23 @@ def _funded(tmp_path, offered, verdicts, **over):
 def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tmp_path, needed, found):
     _, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos"], {"beta": "not_served"}, group_providers=needed)
     assert {f["key"] for f in rec.checks[0]["findings"]} == found
+
+
+@pytest.mark.parametrize("group", ["low", "alpha"])  # a group may have the name of a model that is in none
+@pytest.mark.parametrize("name", ["alpha", "laptop-only", "in-no-registry"])
+@pytest.mark.parametrize(("verdict", "severity", "says"), [
+    ("servable", None, ""), ("unauthorized", "CRITICAL", "can serve NOTHING"), ("no answer", "WARNING", "could not be measured")])
+def test_a_model_in_no_group_stops_answering_and_nobody_is_told(tmp_path, monkeypatch, group, name, verdict, severity, says):
+    waited = []
+    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
+    registry = {**REGISTRY, "model_groups": {group: ["beta"], "chaos_probe": ["chaos"]}}
+    rec = Recorder()
+    router = fd.RouterIO(list_models=lambda: _offer(*{"alpha", "beta", "chaos", name}),
+                         serve=lambda m: ("servable", 200) if m != name or verdict == "servable" else (verdict, 0 if severity == "WARNING" else 401))
+    fd.run(RouterProbeSettings.load(_settings(tmp_path, registry=registry, group_providers=1)), rec.io(), router, dry_run=False, now=NOW)
+    assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == ([(severity, f"router-funded-depth:{severity}:{name}")] if severity else [])
+    assert all(f"model(s) {name} {says}" in text for text, _ in rec.alerts)
+    assert len(waited) == bool(severity)  # it is asked again before a person is told
 
 
 def _with_beta_off():

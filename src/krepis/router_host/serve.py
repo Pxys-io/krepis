@@ -53,7 +53,7 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, PLAN_MODE, PLAN_MODEL, PLAN_USAGE, UPSTREAM_KEY, Router
+from .settings import PLAN_CALLERS, PLAN_MODEL, PLAN_USAGE, PLANS, UPSTREAM_KEY, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -218,34 +218,37 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
         cast("dict[str, object]", config["litellm_settings"])["global_disable_no_log_param"] = True
 
 
-def _name_models(registry: Path, served: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Name each keyword's entry for a person who chooses a model, and return each Claude model again, for Claude Code
-    on a Claude plan. litellm shows `display_name` and `description` in the model list that it gives a caller with an
-    `anthropic-version` header. Only a keyword has a description, which is the version it runs, so a list for a person
-    leaves out what has none: groups, and names with a version in them.
+def _name_models(registry: Path, served: list[dict[str, object]], plans: Collection[str]) -> list[dict[str, object]]:
+    """Name each keyword's entry for a person who chooses a model, and return each model that one of *plans* has
+    again, for the plan's own program. litellm shows `display_name` and `description` in the model list that it gives a
+    caller with an `anthropic-version` header. Only a keyword has a description, which is the version it runs, so a list
+    for a person leaves out what has none: groups, and names with a version in them.
 
-    `mode` tells the caller to start krepis-agent for a plan's model, and the entry names the version that Claude Code then
+    `mode` tells the caller to start krepis-agent for a plan's model, and the entry names the version that the program then
     asks for. Its address leads nowhere, so neither a call that gets past the scan's refusal, as a fallback does, nor
-    litellm's own health check reaches Anthropic."""
+    litellm's own health check reaches a provider."""
     document = model_registry.load_registry(registry)
-    live, plan = document.live_models, list[dict[str, object]]()
+    live, offered = document.live_models, list[dict[str, object]]()
     entries = {row["model_name"]: row for row in served}
     for name, entry in cast("Mapping[str, object]", document.doc.get("keywords") or {}).items():
-        if name not in live:
+        if not (model := live.get(name)):
             continue
-        version, title = model_registry.Keyword.model_validate(entry).versions[0], str(live[name]["name"])
+        version, title = model_registry.Keyword.model_validate(entry).versions[0], str(model["name"])
         info: dict[str, object] = {"display_name": title, "description": version.offered_as.rpartition("/")[2]}
         if row := entries.get(name):  # none while its provider has no key, which a plan does not need
             row["model_info"] = {**cast("dict[str, object]", row.get("model_info") or {}), **info}
-        # A model that a reseller serves has the reseller's name for it, which Claude Code can't ask Anthropic for.
-        if live[name].get("provider") == "anthropic" and "/" not in version.model:
-            plan.append({"model_name": name + PLAN_MODEL,
-                         "model_info": {**info, "display_name": title.partition(" (")[0] + " (subscription)", "mode": PLAN_MODE},
-                         # Under a name of its own: litellm keeps one `mode` for all entries of the same model.
-                         "litellm_params": {"model": f"anthropic/claude-plan/{version.model}",
-                                            "api_base": "http://127.0.0.1:1",  # where nothing listens
-                                            "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}})
-    return plan
+        # litellm's word for the API that OpenAI's newer models speak, and no part of their name.
+        asked = version.model.removeprefix("responses/")
+        plan = next((plan for plan in plans if PLANS[plan] == model.get("provider")), None)
+        # A model that a reseller serves has the reseller's name for it, which a plan's program can't ask for.
+        if plan and "/" not in asked:
+            offered.append({"model_name": name + PLAN_MODEL,
+                            "model_info": {**info, "display_name": title.partition(" (")[0] + " (subscription)", "mode": plan},
+                            # Under a name of its own: litellm keeps one `mode` for all entries of the same model.
+                            "litellm_params": {"model": f"{PLANS[plan]}/{plan}/{asked}",
+                                               "api_base": "http://127.0.0.1:1",  # where nothing listens
+                                               "api_key": f"os.environ/{model_registry.EGRESS_PLACEHOLDER_ENV}"}})
+    return offered
 
 
 def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:
@@ -266,13 +269,21 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
+    federated = {f"os.environ/{upstream_key_name(host)}": upstream.federation.litellm_params(upstream.address)
+                 for host, upstream in router.upstreams.items() if upstream.federation}
+    for deployment in deployments:
+        params = deployment["litellm_params"]
+        if sign_in := federated.get(str(params["api_key"])):
+            if not str(params["model"]).startswith("anthropic/"):
+                raise Refused("a model of an upstream with a federation does not speak Anthropic's API, so it can't use that")
+            del params["api_key"]  # litellm would take it first
+            params.update(sign_in)
     served = cast("list[dict[str, object]]", config["model_list"])
-    plan = _name_models(folder / inputs.registry, served)
-    if router.claude_plan_callers:
-        aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
-        if {row["model_name"] for row in plan} & ({row["model_name"] for row in served} | aliases.keys()):
-            raise Refused("a model of the Claude plan has the name of another model or group")
-        served.extend(plan)
+    offered = _name_models(folder / inputs.registry, served, router.plan_callers)
+    aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
+    if {row["model_name"] for row in offered} & ({row["model_name"] for row in served} | aliases.keys()):
+        raise Refused("a model of a plan has the name of another model or group")
+    served.extend(offered)
     if router.scan_requests:
         cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
@@ -285,7 +296,7 @@ def _litellm_environment(router: Router) -> dict[str, str]:
         **router.environment,
         **base_environment(router.path),
         "AWS_DEFAULT_REGION": router.region,
-        **({PLAN_CALLERS: ",".join(router.claude_plan_callers)} if router.claude_plan_callers else {}),
+        **({PLAN_CALLERS: json.dumps(router.plan_callers)} if router.plan_callers else {}),
         **({PLAN_USAGE: router.plan_usage.model_dump_json()} if router.plan_usage else {}),
     }
 
@@ -329,6 +340,8 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for host, upstream in router.upstreams.items():
+        if upstream.key is None:
+            continue
         try:
             value, reason = fetch(upstream.key).strip(), "empty"
         except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
@@ -426,7 +439,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
     if not answer.json()["data"]:
         raise Refused("the router offers no model")
-    if missing := [host for host in router.upstreams if upstream_key_name(host) not in environment]:
+    if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}

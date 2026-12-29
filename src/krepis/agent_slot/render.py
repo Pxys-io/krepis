@@ -49,6 +49,12 @@ def render(deployment: Deployment, directory: Path) -> None:
     unit = deployment.systemd
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
     release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
+    staged_config = None
+    if directory.name == "systemd" and directory.parent.name.endswith(".new"):
+        from .deployment import release_defaults
+
+        staged_config = directory.parent / "config" / release.source.config.name
+        _ = release_defaults(staged_config, deployment)
     home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
@@ -232,8 +238,8 @@ WantedBy=timers.target
         _ = (directory / name).write_text(body, encoding="utf-8")
 
     # host_deploy reads enable again from the staged release after the render command exits.
-    if directory.name == "systemd" and directory.parent.name.endswith(".new"):
-        deployment.write_staged_enable(directory.parent / "config" / release.source.config.name)
+    if staged_config is not None:
+        deployment.write_staged_enable(staged_config)
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
@@ -381,7 +387,7 @@ WantedBy=timers.target
 
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
+    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports and its page hourly, consolidation in `wiki.hour_utc`,
     in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
     service = f"""[Unit]
@@ -403,7 +409,7 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Publish agent {agent}'s reports hourly and consolidate its wiki notes nightly
+Description=Publish agent {agent}'s reports and page hourly and consolidate its wiki notes nightly
 X-DeadManStaleness={duration(2 * 24 * 3600)}
 
 [Timer]

@@ -1232,7 +1232,7 @@ def test_proc_unmask_reaches_the_bench_and_the_live_unit_and_admits_only_podmans
                         image_spec=tmp_path / "image.json", proc_unmask=manifest.proc_unmask)
     assert "\nUnmask=/proc/acpi:/proc/sys\n" in unit
     # Without the key, both keep every default mask.
-    plain = slot.Slot(config="c", env={})
+    plain = slot.Slot(env={})
     assert not any(arg.startswith("--security-opt=unmask") for arg in slot.run_argv(PIN.reference, plain, tmp_path, agent=AGENT,
                                                             cgroup="/test", settings=settings))
     assert "Unmask=" not in live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1,
@@ -1524,6 +1524,103 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
             watched(refused)
 
 
+WAITING_JOB = '{"event":"job_waiting","job":"j","run_id":"j-x"}'
+DELIVERED_JOB = '{"event":"job_delivered"}'
+
+
+@pytest.fixture
+def scheduled_job(tmp_path, settings, deployment):
+    from krepis.agent_slot import job
+
+    inputs = Path(deployment.state).parent / "inputs"
+    inputs.mkdir(parents=True)
+    rows = [{"kind": "review", "item": item} for item in ("a", "b")]
+    (inputs / "rows.json").write_text(json.dumps({"rows": rows}))
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path)})
+    timer = tmp_path / job.timer_name(AGENT, "j")
+    now = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+    store = ObjectStore()
+
+    def run(stdout, *, with_rows=True, at=now):
+        timer.write_text(job.timer(AGENT, "j", context.LiveJob("p.md", "13:00 UTC", "rows.json" if with_rows else None)))
+
+        def command(argv, *, timeout):
+            if "systemd-analyze" in argv:
+                out = ANALYZED
+            elif "inspect" in argv:
+                out = '["agent"]'
+            else:
+                assert argv[1] == "exec"
+                out = stdout
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        status, line = job.run(settings=settings, agent=AGENT, job="j", deployment=deployment, command=command,
+                               s3=store, build=_envelope, now=at)
+        assert status == 0 and line["published"]
+        record = json.loads(store.objects[settings.bucket, settings.check_path(f"{job.check_id(AGENT, 'j')}/latest.json")])
+        assert record["status"] == "ok"
+        return line, record
+
+    return run, inputs, rows, now
+
+
+def _assert_waiting(line, record, count):
+    assert line["outcome"] == "waiting"
+    assert record["summary"] == f"Agent {AGENT}: scheduled job j: waiting, {count} rows kept"
+    assert record["findings"] == [{"key": "run_id", "detail": line["run_id"]}, {"key": "waiting", "detail": "true"}]
+
+
+def _assert_waiting_rows(scheduled_job, stdout, history):
+    run, inputs, rows, now = scheduled_job
+    given = inputs / "j.given.json"
+    if history is not None:
+        given.write_bytes(history)
+    _assert_waiting(*run(stdout), 2)
+    assert (given.read_bytes() if given.exists() else None) == history
+    # Remove the first start's input so this reads what the next start actually wrote.
+    new = inputs / "j.new.json"
+    new.unlink()
+    _assert_waiting(*run(stdout, at=now + timedelta(minutes=5)), 2)
+    assert json.loads(new.read_text()) == {"new": rows, "known": [], "later": 0}
+    assert (given.read_bytes() if given.exists() else None) == history
+
+
+@pytest.mark.parametrize("history", [None, b'{"day":"2026-12-23","keys":["old"]}'])
+def test_waiting_job_keeps_rows_new(scheduled_job, history):
+    _assert_waiting_rows(scheduled_job, WAITING_JOB, history)
+
+
+def test_waiting_line_not_last_still_waits(scheduled_job):
+    _assert_waiting_rows(scheduled_job, f'{WAITING_JOB}\n{{"event":"job_finished"}}', None)
+
+
+def test_waiting_job_without_rows_reports_waiting(scheduled_job):
+    run, inputs, _, _ = scheduled_job
+    _assert_waiting(*run(WAITING_JOB, with_rows=False), 0)
+    assert not (inputs / "j.given.json").exists() and not (inputs / "j.new.json").exists()
+
+
+def _assert_delivered_rows(scheduled_job, stdout):
+    from krepis.agent_slot import job
+
+    run, inputs, rows, now = scheduled_job
+    line, record = run(stdout)
+    assert line["outcome"] == "ok"
+    assert record["findings"] == [{"key": "run_id", "detail": line["run_id"]}]
+    assert json.loads((inputs / "j.given.json").read_text()) == {
+        "day": now.date().isoformat(), "keys": [job.Rows.key(row) for row in rows],
+    }
+
+
+def test_delivered_job_marks_rows_given(scheduled_job):
+    _assert_delivered_rows(scheduled_job, DELIVERED_JOB)
+
+
+@pytest.mark.parametrize("stdout", ["", "not JSON", f"[{WAITING_JOB}]"])
+def test_odd_stdout_is_delivered(scheduled_job, stdout):
+    _assert_delivered_rows(scheduled_job, stdout)
+
+
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
     """Wording no longer refuses a bench, so its drift needs its own signal."""
     base = {"agent": AGENT, "ran_at": "2026-01-01T00:00:00Z", "verdict": "pass", "reason": "12/12 passed",
@@ -1578,6 +1675,14 @@ def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_
     ("88 PRs merged Dec 21–27.¹", "88 PRs merged 21–27 Dec.¹", True),
     ("88 PRs merged from December 21st to January 3rd.¹", "88 PRs merged 21-27 December.¹", True),
     ("88 PRs merged Dec 21–27.¹", "201 PRs merged 21–27 Dec.¹", False),
+    # sources_list_read_as_a_fact: "1." before a source's link once disagreed with a reply that had no list.
+    ("6 files changed.¹\n\nSources:\n1. https://example.com/pull/694",
+     "6 files changed, 60 lines added.¹\n\nSources: ¹ https://example.com/pull/694", True),
+    ("6 files changed.¹\nSources: 1. https://example.com/pull/694", "6 files changed.¹", True),
+    # Only a line that is nothing but a numbered link is left out: an answer or a date before a number is not.
+    ("88. All were merged this week.¹", "201 PRs merged this week.¹", False),
+    ("Dec 24 88. Dec 25 12.¹", "Dec 24 201. Dec 25 12.¹", False),
+    ("6 files changed.¹\nSources:\n1. https://example.com/pull/694", "7 files changed.¹", False),
 ])
 def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, mention, agrees, capsys):
     """Asked the same count by DM and by mention, Gen once answered 88 and 201: one was a wrong fact
@@ -2280,3 +2385,79 @@ def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_reco
                                         "reason": "other", "step": "probe", "code": "EACCES", "name": "Error",
                                         "exit": None}, {"event": "lead_silent"}]
 
+
+def _agens_folder(tmp_path, settings, deployment, *, manifest=None, agens=None, shared=False):
+    document = config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host"}
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    folder = tmp_path / "host"
+    (folder / AGENT).mkdir(parents=True)
+    config = folder / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    if shared:
+        (folder / "agent_defaults.yaml").write_text(
+            "image: {policies: [host/policies.md]}\n"
+            "slot:\n  config: host/{agent}/agens-config.json\n"
+            "  prompts: [{case: hello, kind: talk, text: Hello}]\n"
+            "live:\n  lead_brief: host/lead-brief.md\n")
+        (folder / "agens-defaults.json").write_text(json.dumps({
+            "health_path": "/var/lib/example/health.json",
+            "bash": {"workdir": "/work", "timeout_s": 5},
+        }))
+    if manifest is None:
+        manifest = f"name: {AGENT}\n" if shared else (
+            f"name: {AGENT}\nimage:\n  policies: [host/policies.md]\n"
+            f"slot:\n  config: host/{AGENT}/agens-config.json\n"
+            "  prompts: [{case: hello, kind: talk, text: Hello}]\n")
+    if agens is None:
+        agens = {
+            "workspace": "T1", "app": "A1", "bot_user": "U1", "users": ["U1"], "channels": ["C1"],
+            "state_path": "/var/lib/example/state.db",
+            "router": {"base_url": "https://example.com/v1", "key_env": "ROUTER_KEY", "models": ["example-model"]},
+            "model_picker": {"choosers": ["U1"], "models": ["example-model"]},
+            "thread_history": {"max_messages": 50, "max_chars": 40000},
+            "slack": {"bot_token_env": "SLACK_BOT_TOKEN", "app_token_env": "SLACK_APP_TOKEN"},
+            "health_path": "/var/lib/example/health.json",
+            "bash": {"workdir": "/work", "timeout_s": 5},
+            "approvals": {"approvers": ["U1"], "repos": ["example/repo"], "outbox_path": "/work/proposals",
+                          "expire_minutes": 1440},
+            "jobs": {"sweep": {"channel": "C1", "teammates": ["U1"], "timeout_s": 240,
+                               "bash": {"max_steps": 30}}},
+            "leads": {"tracks": [{"runner": "api", "repo": "example/repo", "number": 1}],
+                      "authors": ["U1"], "silent_minutes": 240, "max_live": 2,
+                      "run": {"model": "example-model", "timeout_s": 900, "max_steps": 10}},
+            "reminders": {}, "reply_deadline_s": 900, "reply_max_words": 150,
+            "wiki": {"author": AGENT, "notes_bytes": 8192},
+            "reports": {"link_base": "https://example.com/reports", "max_words": 900},
+        }
+    (folder / AGENT / "agent.yaml").write_text(manifest)
+    (folder / AGENT / "agens-config.json").write_text(json.dumps(agens))
+    return config
+
+
+def test_check_agents_accepts_valid_folders_after_defaults(tmp_path, settings, deployment):
+    pytest.importorskip("nousergon_lib.host_deploy")
+    from krepis.agent_slot.__main__ import main
+
+    config = _agens_folder(tmp_path, settings, deployment, shared=True)
+    assert main(["check-agents", "--config", str(config)]) == 0
+
+
+@pytest.mark.parametrize(("manifest", "agens", "field"), [
+    ("name: assistant\nslot:\n  config: host/assistant/agens-config.json\n"
+     "  prompts: [{case: hello, kind: wrong, text: Hello}]\n", None, "slot.prompts"),
+    (None, {"bash": {"timeout_s": "fast"}}, "bash.timeout_s"),
+])
+def test_check_agents_refuses_a_malformed_folder_and_names_the_field(
+    tmp_path, settings, deployment, capsys, manifest, agens, field,
+):
+    pytest.importorskip("nousergon_lib.host_deploy")
+    from krepis.agent_slot.__main__ import main
+
+    config = _agens_folder(tmp_path, settings, deployment, manifest=manifest, agens=agens)
+    with pytest.raises(SystemExit) as error:
+        main(["check-agents", "--config", str(config)])
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    assert field in err
+    assert AGENT in err

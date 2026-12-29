@@ -33,10 +33,11 @@ from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
 
+from . import identity
 from .plan_line import PlanLine
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import PLAN_CALLERS, PLAN_MODE, PLAN_USAGE, PlanUsage
+from .settings import CLAUDE_PLAN, PLAN_CALLERS, PLAN_USAGE, PLANS, PlanUsage
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
@@ -48,13 +49,14 @@ SEPARATE_METADATA = frozenset({"/v1/messages", "/responses", "/v1/responses"})
 ORDINARY = SEPARATE_METADATA | {"/chat/completions", "/v1/chat/completions", "/embeddings", "/v1/embeddings"}
 SCANNED = ORDINARY | {"/backend-api/codex/responses"}
 #: For a Claude plan's sign-in, in service only while the config names the keys that may use it.
-CLAUDE_PLAN = "/anthropic/v1/messages"
-CALLERS = frozenset(os.environ.get(PLAN_CALLERS, "").split(",")) - {""}
+CLAUDE_CODES = "/anthropic/v1/messages"
+#: By plan, the names of the keys that may use it.
+CALLERS: dict[str, list[str]] = json.loads(os.environ.get(PLAN_CALLERS, "{}"))
 #: Anthropic lets a plan pay for its own Claude Code program alone. An API key would be billed, past the registry.
 PLAN_SIGN_IN = re.compile(rb"Bearer sk-ant-oat[\w-]+")
 CLAUDE_CODE = b"claude-cli/"
 NOT_THE_PLAN = "this route takes only Claude Code with a Claude plan's sign-in, for the callers in the router's config"
-PLAN_BY_AGENT = "a model of the Claude plan works only in Claude Code: start it with krepis-agent"
+PLAN_BY_AGENT = "a model of a plan works only through krepis-agent"
 MODELS = "/v1/models"
 LINE = PlanLine(PlanUsage.model_validate_json(os.environ[PLAN_USAGE])) if PLAN_USAGE in os.environ else None
 #: Read only: a Codex client asks for its models here.
@@ -104,11 +106,12 @@ def _from_claude_code(headers: list[tuple[bytes, bytes]]) -> bool:
             and PLAN_SIGN_IN.fullmatch(sign_ins[0]) is not None and all(name != b"x-api-key" for name, _ in sent))
 
 
-def _on_the_plan(name: str) -> bool:
+def _plan_of(name: str) -> str | None:
     from litellm.proxy import proxy_server
 
     router = cast("_Router | None", getattr(proxy_server, "llm_router"))
-    return router is not None and router.registry().group(name, field="mode") == PLAN_MODE
+    mode = router.registry().group(name, field="mode") if router else None
+    return mode if isinstance(mode, str) and mode in PLANS else None
 
 
 #: Where the failure hook leaves the request's error, for the gate.
@@ -162,7 +165,7 @@ class _Gate:
             return await self.app(scope, receive, send)
         headers = cast("list[tuple[bytes, bytes]]", scope["headers"])
         kinds = [value for name, value in headers if name.lower() == b"content-type"]
-        if path == CLAUDE_PLAN and CALLERS:
+        if path == CLAUDE_CODES and CLAUDE_PLAN in CALLERS:
             served, message = scope["method"] == "POST" and _from_claude_code(headers), NOT_THE_PLAN
         else:
             served, message = (scope["method"] in {"GET", "HEAD", "OPTIONS"} or path in SCANNED
@@ -254,22 +257,22 @@ class Scan(CustomLogger):
 
         app = cast(_Served, getattr(proxy_server, "app"))
         app.middleware_stack = _Gate(app.middleware_stack)
+        identity.install()
 
     async def async_filter_listed_models(self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]) -> Sequence[str]:
-        """Show the models of the Claude plan only to a caller that may use it."""
-        if user_api_key_dict.key_alias in CALLERS:
-            return model_names
-        return [name for name in model_names if not _on_the_plan(name)]
+        """Show the models of a plan only to a caller that may use it."""
+        return [name for name in model_names
+                if (plan := _plan_of(name)) is None or user_api_key_dict.key_alias in CALLERS.get(plan, ())]
 
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache,
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
         route = user_api_key_dict.request_route
-        if route == CLAUDE_PLAN and CALLERS:
-            if user_api_key_dict.key_alias not in CALLERS:
+        if route == CLAUDE_CODES and CLAUDE_PLAN in CALLERS:
+            if user_api_key_dict.key_alias not in CALLERS[CLAUDE_PLAN]:
                 raise Refusal(403, NOT_THE_PLAN)
         elif route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
-        elif isinstance(model := data.get("model"), str) and _on_the_plan(model):
+        elif isinstance(model := data.get("model"), str) and _plan_of(model):
             raise Refusal(400, PLAN_BY_AGENT)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
         # A caller can put user_api_key_hash in the provider's metadata too.
@@ -287,13 +290,13 @@ class Scan(CustomLogger):
         seconds = time.monotonic() - started
         _record_scan(data, block, seconds, not (verdict.ok or verdict.blocked), refused=not verdict.ok)
         if verdict.ok:
-            if verdict.redacted:
-                report("redacted", rules=verdict.redacted)
-                TOLD.found(user_api_key_dict.key_alias, route, verdict.redacted)
+            if verdict.rules:
+                report("redacted", rules=verdict.rules)
+                TOLD.found(user_api_key_dict.key_alias, route, verdict.rules)
             return data
         report("refused" if verdict.blocked else "failed", reason=verdict.reason)
         if verdict.blocked:
-            TOLD.found(user_api_key_dict.key_alias, route, (verdict.reason,))
+            TOLD.found(user_api_key_dict.key_alias, route, verdict.rules or ("unknown",))
             raise Refusal(400, "the request holds a secret that the router can't remove")
         raise Refusal(503, "the router could not scan the request for secrets")
 
@@ -312,7 +315,7 @@ def main() -> None:
     secret = "sk-ant-api03-" + "planted" * 3
     data: dict[str, object] = {"messages": [{"role": "user", "content": f"before {secret} after"}]}
     planted, clean = _redact(data, "metadata"), _redact({"input": "nothing to hide"}, "metadata")
-    if not planted.ok or secret in json.dumps(data) or not clean.ok or clean.redacted:
+    if not planted.ok or secret in json.dumps(data) or not clean.ok or clean.rules:
         raise Refused(f"the scan is not in effect: {planted.verdict}, {clean.verdict}")
 
 

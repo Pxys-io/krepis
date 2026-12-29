@@ -47,8 +47,23 @@ def test_a_secret_is_replaced_wherever_it_is_and_the_text_around_it_stays() -> N
     }
     expected = json.loads(json.dumps(payload).replace(KEY, MARK))
     verdict = dlp.redact_request(payload)
-    assert verdict.ok and verdict.redacted == ("nousergon-anthropic-api-key",)
+    assert verdict.ok and verdict.rules == ("nousergon-anthropic-api-key",)
     assert payload == expected
+
+
+@needs_gitleaks
+@pytest.mark.parametrize(("before", "secret"), [
+    ("IbPassword" + " = ", "madeup-pass-9"),
+    ("IQoJb3JpZ2lu" + "X2Vj", "Zq7Lx9Vb4N" * 12),
+    ("ZXlK" + "aGJHY2lPaU", "pJVXpJMU5pSjkuZXlK" * 4),
+    ("ZXlK" + "aGJHY2lPaU", "a" * 50),  # gitleaks measures a limit for randomness on the secret, so without the group it would be here
+    ("https://example.webhook." + "office.com/webhookb2/", "@".join(["zq12xw34-zq12-xw34-vt56-zq12xw34vt56"] * 2)
+     + "/IncomingWebhook/" + "zq12xw34" * 4 + "/zq12xw34-zq12-xw34-vt56-zq12xw34vt56"),
+], ids=["config-line", "session-token", "encoded-token", "encoded-token-of-one-letter", "webhook"])
+def test_the_whole_match_of_a_rule_is_redacted_and_not_its_first_group(before: str, secret: str) -> None:
+    payload: dict[str, object] = {"content": f"x {before}{secret} y"}
+    assert dlp.redact_request(payload).ok
+    assert secret[-9:] not in str(payload)
 
 
 @needs_gitleaks
@@ -71,6 +86,7 @@ def test_a_field_the_provider_checks_is_refused_and_not_broken(payload: dict[str
     before = copy.deepcopy(payload)
     verdict = dlp.redact_request(payload)
     assert verdict.blocked and KEY not in verdict.reason
+    assert verdict.rules == ("nousergon-anthropic-api-key",)
     assert payload == before
 
 
