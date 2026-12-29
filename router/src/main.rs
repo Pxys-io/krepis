@@ -3,9 +3,14 @@
 
 use kingfisher_rules::{RuleCacheConfig, RulesDatabase};
 use krepis_router::{
+    alert::Alerts,
     config,
     fault::{Fault, Result, Told, end, log},
-    rules, scan, serve, upkeep,
+    plan::Plans,
+    rules,
+    scan::Scan,
+    serve,
+    upkeep::Upkeep,
 };
 use std::{
     path::PathBuf,
@@ -13,7 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -34,11 +39,14 @@ async fn main() -> Result<()> {
     let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
         .map_err(|_| Fault::new("the rules don't compile"))?;
     let count = rules.num_rules();
-    let app = serve::app(Arc::new(scan::Scan::new(rules)));
+    let (plans, mut read) = watch::channel(Plans::default());
+    let alerts = Arc::new(Alerts::new(std::mem::take(&mut config.alert)));
+    let app = serve::app(Arc::new(Scan::new(rules)), read.clone(), alerts);
     let listener = TcpListener::bind(config.scan).await.told("the address")?;
     let address = listener.local_addr().told("the address")?;
-    // After the address, so that a second program on it ends before it writes anything.
-    let upkeep_ended = upkeep::Upkeep::start(config)?;
+    // After the address, so that a second program on it ends before it writes anything. It closes the plans until their use
+    // is read, and nothing is answered before.
+    Upkeep::start(config, plans)?;
     thread::spawn(move || {
         serve::check(address);
         log(
@@ -53,7 +61,7 @@ async fn main() -> Result<()> {
     let ended = tokio::select! {
         () = serve::serve(listener, app) => "the server ended",
         // Only a panic ends it. The program ends too, so that whatever started it sees that and starts it again.
-        _ = upkeep_ended => "the upkeep ended",
+        () = async { while read.changed().await.is_ok() {} } => "the upkeep ended",
     };
     Err(Fault::new(ended))
 }
