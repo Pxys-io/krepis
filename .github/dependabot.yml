@@ -55,3 +55,11 @@ updates:
       majors:
         update-types:
           - major
+
+  - package-ecosystem: cargo
+    directory: "/router"
+    schedule:
+      interval: weekly
+    groups:
+      all:
+        patterns: ["*"]
