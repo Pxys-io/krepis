@@ -309,6 +309,8 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
     detail = failed.value.detail
     assert (detail["fire"], detail["run_id"], detail["planned"], detail["applied"], detail["refused"]) == (
         FIRE, FIRE, 3, 1, 0)
+    # The actions file is the plan's one home: the run's own result file is gone on this path too.
+    assert not (folder / f"{FIRE}.json").exists()
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert (outcome["outcome"], outcome["reason"]) == ("failed", "bot_issue_edit_unanswered")
     assert json.loads((folder / f"actions-{FIRE}.json").read_text()) == [{**sent()[0], "outcome": "applied"},
@@ -503,3 +505,22 @@ def test_a_busy_server_does_not_refuse_a_run_whose_isolation_probes_take_longer_
     assert bounds == [lead_run.EXEC_TIMEOUT_S] * 2 and lead_run.EXEC_TIMEOUT_S > network.EXEC_TIMEOUT_S
     assert lead_run.SETUP_S >= 60 + network.NFT_TIMEOUT_S + network.IP_TIMEOUT_S + network.INSPECT_TIMEOUT_S \
         + 2 * lead_run.EXEC_TIMEOUT_S
+
+
+def test_an_item_no_issue_can_have_keeps_the_outcome_one_short_line(folder, config):
+    """A stop line naming a 4,100-digit number made an outcome Agens's 4 KB reader refuses on every check."""
+    written = json.dumps(result(stopped="Planned #" + "9" * 4100 + "."))
+    finish(folder, config, setup_run(folder, written)[1], [])
+    path = folder / f"outcome-{FIRE}.json"
+    assert path.stat().st_size < 4096 and json.loads(path.read_text())["item"] is None
+
+
+def test_an_outcome_written_with_its_plan_before_the_actions_file_still_reads_in_the_ledger(tmp_path: Path) -> None:
+    """The 12-29 run's outcome held its 3 issue texts: a reader limited to 4 KB would fail every ledger publication."""
+    runs = tmp_path / "lead-runs"
+    runs.mkdir()
+    _file(runs, "done-" + "c" * 16 + ".json", {"fire": "c" * 16, "track": "acme/widgets#7"})
+    _file(runs, "outcome-" + "c" * 16 + ".json", {"fire": "c" * 16, "outcome": "planned", "item": 12,
+                                                    "track": "acme/widgets#7", "actions": ["x" * 20000]})
+    [row] = lead_run.ledger(runs, "gen", time.time())
+    assert (row["step"], row["item"]) == ("review", "acme/widgets#12")

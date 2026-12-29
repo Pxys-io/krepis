@@ -156,6 +156,11 @@ LEDGER_KEEP_S = 7 * 24 * 3600
 LEDGER_FILE = 4 << 10
 #: A bot's refusal reason, as kept beside its action.
 MAX_REASON = 256
+#: Outcome files written before the actions had their own file still hold the plan. They leave the ledger
+#: LEDGER_KEEP_S after their run (the last by 2027-01-05); delete this limit and the `actions` pop below then.
+LEGACY_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
+#: GitHub issue numbers are 32-bit; a larger `#N` names no item.
+MAX_ITEM = 2**31 - 1
 STEP = re.compile(r"(start|claimed|done|outcome)-([0-9a-f]{16})\.json")
 
 
@@ -180,12 +185,14 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 continue
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                body: object = json.loads(_read(fd, name, LEDGER_FILE))
+                limit = LEGACY_OUTCOME if match.group(1) == "outcome" else LEDGER_FILE
+                body: object = json.loads(_read(fd, name, limit))
             except (Refused, OSError, ValueError):
                 body, info = None, None
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
+            fields.pop("actions", None)
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
         raise Refused("lead_ledger_unreadable") from None
@@ -314,7 +321,8 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
     named = _ITEM.search(stopped)
     numbers = [r["number"] for r in requests if type(r.get("number")) is int]
     item = int(named.group(1)) if named else (cast(int, numbers[-1]) if numbers else None)
-    return repo, item, requests
+    # The item goes into the outcome Agens reads, one short line: a number no issue can have names none.
+    return repo, item if item is not None and 0 < item <= MAX_ITEM else None, requests
 
 
 def finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
@@ -341,6 +349,8 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
                 refused.detail.update(fire=fire, planned=0, applied=0, refused=0, run_id=fire)
             else:
                 _actions(fd, fire, refused.detail.pop("actions"))
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(f"{fire}.json", dir_fd=fd)
                 outcome.update(item=refused.detail["item"], track=refused.detail["track"])
             _outcome(fd, fire, outcome)
             raise
