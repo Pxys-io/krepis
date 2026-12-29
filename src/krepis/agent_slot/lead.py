@@ -36,9 +36,8 @@ if TYPE_CHECKING:
 
 #: Where the lead's credential files appear in its container (and only there).
 LEAD_MOUNT = "/run/agent-lead-secrets"
-#: `check`, `fire-<track issue number>`, or `run-<fire>` (an API lead run, `lead_run`): the unit instance names
-#: this module accepts.
-OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
+#: `check`, `fire-<track issue number>`, or `run-<id>` (an API lead run or approved write).
+OP = re.compile(rf"check|fire-([1-9][0-9]{{0,8}})|run-({lead_run.FIRE.pattern}|{lead_run.PROPOSAL.pattern})")
 #: A fire answers once its session exists; a check reads a few pages of comments per running fire.
 RUN_TIMEOUT_S = 4 * 60
 #: Per track, the newest open item time and fired_at at the track's last fire, under the agent's state folder.
@@ -148,21 +147,28 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if leads is None:
         return failed("leads_not_configured")
     args = lead_args(op)
-    live = live_container(settings, deployment, command)
-    if live is None:
-        return failed("container_not_running")
-    image, command_line, mounts_seen = live
     state_dir = str(Path(deployment.state).parent)
-    sources = {destination: source for destination, (source, _) in mounts_seen.items()}
-    state_root = Path(sources[state_dir])
+    if args[0] == "run" and lead_run.PROPOSAL.fullmatch(args[2]) is not None:
+        # The live unit binds this state directory at the same path on the host and in the container.
+        state_root = Path(state_dir)
+        image, command_line = "", []
+        config_source = Path(deployment.config_target)  # approved writes have no container config to read
+    else:
+        live = live_container(settings, deployment, command)
+        if live is None:
+            return failed("container_not_running")
+        image, command_line, mounts_seen = live
+        sources = {destination: source for destination, (source, _) in mounts_seen.items()}
+        state_root = Path(sources[state_dir])
+        config_source = Path(sources[deployment.config_target])
     runs = state_root / lead_run.RUNS
     if args[0] == "run":
-        # An API lead runs in the live container itself, whose sandbox holds no write credential.
+        # Only an API lead runs in the live container itself, whose sandbox holds no write credential.
         try:
             done = lead_run.finish(
                 agent=agent, fire=args[2], command=command, podman=settings.podman,
                 container=deployment.container_name, entrypoint=command_line,
-                config_target=deployment.config_target, config_source=Path(sources[deployment.config_target]),
+                config_target=deployment.config_target, config_source=config_source,
                 folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
                 ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot),
                 apply=leads.apply)
@@ -191,8 +197,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 f"--network={network.BRIDGE}", "--read-only",
                 "--cap-drop=all", "--security-opt=no-new-privileges",
                 f"--userns=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1",
-                f"--volume={sources[state_dir]}:{state_dir}:rw",
-                f"--volume={sources[deployment.config_target]}:{deployment.config_target}:ro",
+                f"--volume={state_root}:{state_dir}:rw",
+                f"--volume={config_source}:{deployment.config_target}:ro",
                 f"--volume={directory}:{LEAD_MOUNT}:ro",
                 # As the live Quadlet does: each credential is found only through its NAME_FILE variable.
                 *(f"--env={k}={v}" for k, v in secret_files.file_bindings(list(leads.secrets), LEAD_MOUNT).items()),
