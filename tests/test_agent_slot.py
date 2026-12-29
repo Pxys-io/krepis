@@ -2356,3 +2356,197 @@ def test_check_agents_refuses_a_malformed_folder_and_names_the_field(
     err = capsys.readouterr().err
     assert field in err
     assert AGENT in err
+
+
+def test_render_refuses_a_run_when_check_id_outside_the_argument_pattern(tmp_path, settings, deployment, capsys):
+    from krepis.agent_slot.__main__ import main
+
+    manifest = (
+        f"name: {AGENT}\nimage:\n  policies: [host/policies.md]\n"
+        f"slot:\n  config: host/{AGENT}/agens-config.json\n"
+        "  prompts: [{case: hello, kind: talk, text: Hello}]\n"
+        "live:\n  jobs:\n    report:\n      prompt: p.md\n      calendar: Mon..Fri 13:00 UTC\n"
+        "      run_when: {check: --help, has_findings: true}\n")
+    config = _agens_folder(tmp_path, settings, deployment, manifest=manifest)
+    with pytest.raises(SystemExit) as error:
+        main(["deploy", "--render", str(tmp_path / "units"), "--config", str(config)])
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    assert "live.jobs run_when check id refused" in err
+    assert "--help" not in err
+
+
+def test_render_emits_exec_condition_only_for_jobs_with_run_when(tmp_path, settings, deployment):
+    from krepis.agent_slot.__main__ import main
+
+    manifest = (
+        f"name: {AGENT}\nimage:\n  policies: [host/policies.md]\n"
+        f"slot:\n  config: host/{AGENT}/agens-config.json\n"
+        "  prompts: [{case: hello, kind: talk, text: Hello}]\n"
+        "live:\n  jobs:\n    report:\n      prompt: p.md\n      calendar: Mon..Fri 13:00 UTC\n"
+        "      run_when: {check: review, has_findings: true}\n"
+        "    plain:\n      prompt: p.md\n      calendar: Mon..Fri 13:00 UTC\n")
+    config = _agens_folder(tmp_path, settings, deployment, manifest=manifest)
+    output = tmp_path / "units"
+    assert main(["deploy", "--render", str(output), "--config", str(config)]) == 0
+    template = (output / f"agent-job-{AGENT}@.service").read_text()
+    assert "ExecCondition=" not in template
+    assert not (output / f"agent-job-{AGENT}@plain.service").exists()
+    conditioned = (output / f"agent-job-{AGENT}@report.service").read_text()
+    assert "ExecCondition=" in conditioned and "krepis.agent_slot job-condition --check review" in conditioned
+    assert conditioned.count("ExecStart=") == 1 and conditioned.count("ExecCondition=") == 1
+
+
+def test_run_when_refuses_false_has_findings_and_option_like_check_ids():
+    with pytest.raises(ValueError, match="has_findings must be true"):
+        context.live_jobs({"live": {"jobs": {"report": {
+            "prompt": "p.md", "calendar": "Mon..Fri 13:00 UTC",
+            "run_when": {"check": "review", "has_findings": False}}}}})
+    for check in ("-review", "--help", "a/b", "a b"):
+        with pytest.raises(ValueError, match="run_when check id refused"):
+            context.live_jobs({"live": {"jobs": {"report": {
+                "prompt": "p.md", "calendar": "Mon..Fri 13:00 UTC",
+                "run_when": {"check": check, "has_findings": True}}}}})
+    from krepis.agent_slot.settings import AgentManifest
+    with pytest.raises(ValueError, match="has_findings must be true"):
+        AgentManifest.model_validate({
+            "name": AGENT, "slot": {"config": "c.json", "prompts": []},
+            "live": {"jobs": {"report": {
+                "prompt": "p.md", "calendar": "Mon..Fri 13:00 UTC",
+                "run_when": {"check": "review", "has_findings": False}}}}})
+
+
+def test_job_service_staging_adds_exec_condition_only_for_run_when_jobs(tmp_path, settings, deployment):
+    from krepis.agent_slot import job, render
+    from krepis.unit_memory import Memory
+
+    timers = tmp_path / "systemd"
+    timers.mkdir()
+    template = Path(__file__).parent / "fixtures/agent_slot_units/agent-job-assistant@.service"
+    installed = timers / "agent-job-assistant@.service"
+    installed.write_text(template.read_text())
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    jobs = context.live_jobs({"live": {"jobs": {
+        "report": {"prompt": "p.md", "calendar": "Mon..Fri 13:00 UTC",
+                   "run_when": {"check": "review", "has_findings": True}},
+        "plain": {"prompt": "p.md", "calendar": "Mon..Fri 13:00 UTC"}}}})
+
+    def run(argv, *, timeout):
+        return subprocess.CompletedProcess(argv, 0, ANALYZED, "")
+
+    runtime = live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
+    image_dir = tmp_path / "image"
+    image_dir.mkdir()
+    runtime._stage_timers(image_dir, jobs)
+    folder = image_dir / "jobs"
+    assert (folder / job.timer_name(AGENT, "report")).is_file()
+    assert (folder / job.timer_name(AGENT, "plain")).is_file()
+    assert not (folder / job.service_name(AGENT, "plain")).exists()
+    conditioned = (folder / job.service_name(AGENT, "report")).read_text()
+    assert "ExecCondition=" in conditioned and "krepis.agent_slot job-condition --check review" in conditioned
+    assert "ExecCondition=" not in installed.read_text()
+    assert "ExecCondition=" not in render.job_service(
+        AGENT, deployment, python="/usr/bin/python3", config="--config /etc/agent.yaml",
+        path="PATH=/usr/bin", failure_page="/usr/bin/failure_page", registry="/srv/registry",
+        limits=Memory(high="96M", max="128M"))
+    # A nonempty template without the expected ExecStart is refused, never shipped unconditioned.
+    installed.write_text("[Service]\nType=oneshot\n")
+    with pytest.raises(swap.Refused, match="job service template needs one ExecStart"):
+        runtime._stage_timers(image_dir, jobs)
+    installed.unlink()
+    with pytest.raises(swap.Refused, match="job service template is not installed"):
+        runtime._stage_timers(image_dir, jobs)
+
+
+def test_job_condition_skips_only_a_clean_fresh_own_check_and_publishes_skipped_freshness(
+        tmp_path, settings, deployment, capsys):
+    from krepis.agent_slot import job
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    timers = tmp_path / "systemd"
+    timers.mkdir()
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    config = tmp_path / "agent.yaml"
+    config.write_text(yaml.safe_dump(config_document(settings, deployment)))
+    timer = timers / job.timer_name(AGENT, "report")
+    timer.write_text(job.timer(AGENT, "report", context.LiveJob("p.md", "Mon..Fri 13:00 UTC", None)))
+    check_key = (settings.bucket, settings.check_path("review/latest.json"))
+    job_key = (settings.bucket, settings.check_path(f"{job.check_id(AGENT, 'report')}/latest.json"))
+
+    class Store:
+        def __init__(self):
+            self.objects = {}
+
+        def put_object(self, *, Bucket, Key, Body, ContentType):
+            self.objects[Bucket, Key] = Body
+
+        def get_object(self, *, Bucket, Key):
+            if (Bucket, Key) not in self.objects:
+                raise KeyError("missing")
+            return {"Body": io.BytesIO(self.objects[Bucket, Key])}
+
+    store = Store()
+
+    def command(argv, *, timeout):
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED, "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def build(**kwargs):
+        return {"schema_version": 1, "check_id": kwargs["check_id"], "label": kwargs["label"],
+                "status": kwargs["status"], "summary": kwargs["summary"],
+                "cadence_minutes": kwargs["cadence_minutes"], "findings": kwargs["findings"],
+                "ran_at": kwargs["now"].isoformat()}
+
+    def condition(value):
+        store.objects.clear()
+        if value is not None:
+            store.objects[check_key] = value if isinstance(value, bytes) else json.dumps(value).encode()
+        _ = capsys.readouterr()
+        return job.condition_main(["--config", str(config), "--agent", AGENT, "--job", "report",
+                                   "--check", "review"], s3=store, build=build, command=command, now=now)
+
+    assert condition({"check_id": "review", "status": "ok", "findings": []}) == 1
+    assert json.loads(capsys.readouterr().out.strip()) == {
+        "event": "agent_job", "outcome": "skipped", "reason": "no_findings"}
+    published = json.loads(store.objects[job_key])
+    assert (published["status"], published["findings"], published["skipped"], published["cadence_minutes"]) == (
+        "ok", [], True, 60)
+    for value in (
+        {"check_id": "review", "status": "attention", "findings": [{"key": "x"}]},
+        {"status": "attention", "findings": []},
+        {"status": "error", "findings": [{"key": "x"}]},
+        {"status": "unknown", "findings": []},
+        {"status": "ok", "findings": [{"key": "x"}]},
+    ):
+        assert condition(value) == 0
+        assert job_key not in store.objects
+        assert "skipped" not in capsys.readouterr().out
+    for unreadable in (
+        {"check_id": "review", "status": "ok", "findings": [],
+         "valid_until": "2026-12-24T11:00:00+00:00"},
+        {"check_id": "other", "status": "ok", "findings": []},
+        b'{"status": "ok", "status": "ok", "findings": []}',
+        b'{"status": "ok", "findings": [], "x": NaN}',
+        None,
+    ):
+        assert condition(unreadable) == 0
+        assert job_key not in store.objects
+        assert json.loads(capsys.readouterr().out.strip())["reason"] == "condition_unreadable"
+    # A missing timer is not a healthy skip: no envelope is invented with a made-up cadence.
+    timer.unlink()
+    assert condition({"status": "ok", "findings": []}) == 0
+    assert job_key not in store.objects
+    assert json.loads(capsys.readouterr().out.strip())["reason"] == "job_timer_missing"
+    timer.write_text(job.timer(AGENT, "report", context.LiveJob("p.md", "Mon..Fri 13:00 UTC", None)))
+
+    # Builder and publication failures run the job and never print exception text.
+    def broken_build(**kwargs):
+        raise RuntimeError("secret detail")
+
+    store.objects[check_key] = b'{"status": "ok", "findings": []}'
+    assert job.condition_main(["--config", str(config), "--agent", AGENT, "--job", "report",
+                               "--check", "review"], s3=store, build=broken_build, command=command, now=now) == 0
+    out = capsys.readouterr().out
+    assert "secret detail" not in out and json.loads(out.strip())["reason"] == "skip_publish_failed"
+    assert job_key not in store.objects

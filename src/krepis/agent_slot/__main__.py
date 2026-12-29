@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -56,9 +57,18 @@ def check_agents(config: Path, deployment: Deployment) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "job-condition":
+        from .job import condition_main
+
+        return condition_main(arguments[1:])
     parser = host_cli.arguments("krepis.agent_slot", __doc__, commands=("check-agents",))
     args = parser.parse_args(argv)
-    deployment = host_cli.deployment(parser, args, Deployment, render)
+
+    def render_checked(loaded: Deployment, directory: Path) -> None:
+        render(loaded, directory, config=args.config)
+
+    deployment = host_cli.deployment(parser, args, Deployment, render_checked)
     if deployment is not None and args.command == "config" and (refusals := agent_config_refusals(args.config,
                                                                                                     deployment)):
         parser.refuse("; ".join(refusals))

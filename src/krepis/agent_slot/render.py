@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
 from . import job, lead, lead_run, network, wiki
+from .context import CHECK, LiveJob
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -42,7 +44,41 @@ def state_directory(value: str) -> PurePosixPath:
 HEALTH_PUBLISH_S = 90
 
 
-def render(deployment: Deployment, directory: Path) -> None:
+def release_jobs(deployment: Deployment, config: Path) -> dict[str, dict[str, LiveJob]]:
+    """The live jobs of each agent manifest in the release config, refusing an invalid `run_when`."""
+    from .context import live_jobs, read_manifest
+    from .deployment import agent_path, release_defaults
+
+    try:
+        defaults = release_defaults(config, deployment)
+    except ValueError as error:
+        raise RenderRefused(str(error)) from None
+    except (OSError, RuntimeError) as error:
+        raise RenderRefused(f"could not resolve release config ({type(error).__name__})") from None
+    jobs: dict[str, dict[str, LiveJob]] = {}
+    for name in sorted(deployment.live):
+        try:
+            manifest_path = agent_path(config, deployment, deployment.layout.manifest(name))
+        except ValueError:
+            continue
+        if not manifest_path.is_file() or manifest_path.resolve() == config.resolve():
+            continue
+        try:
+            manifest = read_manifest(manifest_path.read_bytes(), name, deployment.layout, defaults)
+            jobs[name] = live_jobs(manifest)
+        except OSError as error:
+            raise RenderRefused(f"an agent manifest could not be read ({type(error).__name__})") from None
+        except ValueError as error:
+            raise RenderRefused(str(error)) from None
+    return jobs
+
+
+def validate_jobs(deployment: Deployment, config: Path) -> None:
+    """Refuse a live job's `run_when` check id in the release's agent manifests before rendering."""
+    _ = release_jobs(deployment, config)
+
+
+def render(deployment: Deployment, directory: Path, *, config: Path | None = None) -> None:
     # The shared host CLI imports RenderRefused without the agent-slot-host extra.
     from nousergon_lib.host_release import BUSY, Deployer
 
@@ -51,10 +87,9 @@ def render(deployment: Deployment, directory: Path) -> None:
     release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
     staged_config = None
     if directory.name == "systemd" and directory.parent.name.endswith(".new"):
-        from .deployment import release_defaults
-
         staged_config = directory.parent / "config" / release.source.config.name
-        _ = release_defaults(staged_config, deployment)
+    manifest_config = staged_config if staged_config is not None else config
+    jobs = release_jobs(deployment, manifest_config) if manifest_config is not None else {}
     home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
@@ -233,7 +268,8 @@ WantedBy=timers.target
 
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-                             registry=unit.failure_registry, limits=unit.health_memory)
+                             registry=unit.failure_registry, limits=unit.health_memory,
+                             jobs=jobs.get(name))
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -243,7 +279,8 @@ WantedBy=timers.target
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
+                failure_page: str, registry: str, limits: Memory,
+                jobs: dict[str, LiveJob] | None = None) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
@@ -280,23 +317,14 @@ Unit={health_service_name}
 WantedBy=timers.target
 """
     # Started by the live release's own timers (agent.yaml `live.jobs`, installed on activation).
-    job_service = f"""[Unit]
-Description=Agent {name}: scheduled job %i in the live container
-After={agent.unit}
-
-[Service]
-Type=oneshot
-ExecStart={python} -m krepis.agent_slot.job {config} --agent {name} --job %i
-Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
-Environment={path}
-ExecStopPost=-{failure_page} job {config} --agent {name} --job %i
-TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
-{memory(limits)}
-StandardOutput=journal
-StandardError=journal
-"""
+    template = job_service(name, agent, python=python, config=config, path=path,
+                           failure_page=failure_page, registry=registry, limits=limits)
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
-             (f"agent-job-{name}@.service", job_service)]
+             (f"agent-job-{name}@.service", template)]
+    for job_name, entry in (jobs or {}).items():
+        if entry.run_when is not None:
+            units.append((job.service_name(name, job_name),
+                          conditioned_job_service(template, agent=name, check=entry.run_when.check)))
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
@@ -310,6 +338,59 @@ StandardError=journal
         units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
                              registry=registry, limits=limits)
     return units
+
+
+def job_service(name: str, agent: LiveSettings, *, python: str, config: str, path: str, failure_page: str,
+                registry: str, limits: Memory, condition: str | None = None) -> str:
+    """The job service template; a job with a `run_when` gets an explicit instance whose condition line
+    is inserted by `conditioned_job_service`."""
+    condition_line = f"ExecCondition={condition}\n" if condition else ""
+    return f"""[Unit]
+Description=Agent {name}: scheduled job %i in the live container
+After={agent.unit}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.job {config} --agent {name} --job %i
+{condition_line}Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{failure_page} job {config} --agent {name} --job %i
+TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+
+
+#: The rendered job service template's start command, with the interpreter and config path it was rendered for.
+JOB_EXEC_START = re.compile(
+    r"ExecStart=(?P<python>.+?) -m krepis\.agent_slot\.job (?P<config>--config \S+) "
+    r"--agent (?P<agent>\S+) --job %i")
+
+
+def condition_command(*, python: str, config: str, agent: str, check: str) -> str:
+    """The `ExecCondition=` command for one job's `run_when` check."""
+    if not CHECK.fullmatch(check):
+        raise RenderRefused("live.jobs run_when check id refused")
+    return f"{python} -m krepis.agent_slot job-condition --check {check} {config} --agent {agent} --job %i"
+
+
+def conditioned_job_service(template: str, *, agent: str, check: str) -> str:
+    """The job template with its `ExecCondition=` line, verified against the rendered `ExecStart=`.
+    A template without exactly the expected start command is refused rather than shipping an
+    unconditioned instance."""
+    starts = [line for line in template.splitlines() if line.startswith("ExecStart=")]
+    if len(starts) != 1:
+        raise RenderRefused("job service template needs one ExecStart")
+    match = JOB_EXEC_START.fullmatch(starts[0])
+    if match is None or match["agent"] != agent:
+        raise RenderRefused("job service template has no expected ExecStart")
+    if any(line.startswith("ExecCondition=") for line in template.splitlines()):
+        raise RenderRefused("job service template already has ExecCondition")
+    condition = condition_command(python=match["python"], config=match["config"], agent=agent, check=check)
+    lines = template.splitlines()
+    lines.insert(lines.index(starts[0]), f"ExecCondition={condition}")
+    return "\n".join(lines) + ("\n" if template.endswith("\n") else "")
 
 
 def input_units(inputs: InputSettings, *, agent: str, python: str, config: str, failure_page: str, registry: str,

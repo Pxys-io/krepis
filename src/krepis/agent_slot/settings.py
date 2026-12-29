@@ -10,8 +10,8 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt,
 from krepis.strict_config import yaml_document
 
 from .agent_folder import INPUT_NAME, JOB_ENDINGS
-from .context import (AGENT, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules, wiki_files,
-                      with_defaults)
+from .context import (AGENT, CHECK, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules,
+                      wiki_files, with_defaults)
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
@@ -431,10 +431,23 @@ class AgentImage(StrictModel):
         return value
 
 
+class AgentLiveRunWhen(StrictModel):
+    check: str
+    has_findings: Literal[True]
+
+    @field_validator("check")
+    @classmethod
+    def _check(cls, value: str) -> str:
+        if not CHECK.fullmatch(value):
+            raise ValueError("live.jobs run_when check id refused")
+        return value
+
+
 class AgentLiveJob(StrictModel):
     prompt: str
     calendar: str
     rows: str | None = None
+    run_when: AgentLiveRunWhen | None = None
 
 
 class AgentLiveWiki(StrictModel):

@@ -24,6 +24,9 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
 #: A scheduled job's name: also its systemd instance name and its agens job name.
 JOB = AGENT
+#: A check id a job's `run_when` may name: a single S3 path segment, and never an option-like
+#: argument to the condition command (the first character is not `-`).
+CHECK = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 #: systemd `OnCalendar=` text: letters, digits and the calendar syntax's punctuation, so it cannot
 #: end the unit line or add a directive (systemd.time(7)).
 CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+_-]{1,80}")
@@ -252,6 +255,13 @@ def policies_paths(doc: dict[str, object]) -> list[str]:
     return [str(path) for path in paths]
 
 
+class RunWhen(NamedTuple):
+    #: The check whose latest result gates this job.
+    check: str
+    #: The job runs only when that check has findings.
+    has_findings: bool
+
+
 class LiveJob(NamedTuple):
     #: A path in the same commit.
     prompt: str
@@ -259,23 +269,37 @@ class LiveJob(NamedTuple):
     calendar: str
     #: The file in the agent's inputs folder whose new rows are what the job runs for, or None: it runs at every start.
     rows: str | None
+    #: Skip the job when its named check has no findings, or None: run at every start.
+    run_when: RunWhen | None = None
 
 
 def live_jobs(doc: dict[str, object]) -> dict[str, LiveJob]:
-    """agent.yaml `live.jobs`: each job's `prompt` and `calendar`, and optionally `rows` (`krepis.agent_slot.job`)."""
+    """agent.yaml `live.jobs`: each job's `prompt` and `calendar`, optionally `rows`
+    (`krepis.agent_slot.job`) and `run_when` (a check whose no-findings result skips the job)."""
     live = mapping(doc.get("live") or {}, "live")
     jobs: dict[str, LiveJob] = {}
     for name, raw in mapping(live.get("jobs") or {}, "live.jobs").items():
         row = mapping(raw, "live.jobs entry")
-        if not JOB.fullmatch(name) or set(row) - {"rows"} != {"prompt", "calendar"}:
-            raise ValueError("live.jobs entries need a job name, prompt and calendar, and may have rows")
+        if not JOB.fullmatch(name) or set(row) - {"rows", "run_when"} != {"prompt", "calendar"}:
+            raise ValueError("live.jobs entries need a job name, prompt and calendar, and may have rows and run_when")
         calendar = text(row, "calendar", "live.jobs entry")
         if not CALENDAR.fullmatch(calendar):
             raise ValueError("live.jobs calendar refused")
         rows = text(row, "rows", "live.jobs entry") if "rows" in row else None
         if rows is not None and not is_rows(rows):
             raise ValueError("live.jobs rows must be the name of a .json file")
-        jobs[name] = LiveJob(text(row, "prompt", "live.jobs entry"), calendar, rows)
+        run_when = None
+        if "run_when" in row:
+            rule = mapping(row["run_when"], "live.jobs run_when")
+            if set(rule) != {"check", "has_findings"}:
+                raise ValueError("live.jobs run_when needs exactly check and has_findings")
+            check = text(rule, "check", "live.jobs run_when")
+            if not CHECK.fullmatch(check):
+                raise ValueError("live.jobs run_when check id refused")
+            if rule["has_findings"] is not True:
+                raise ValueError("live.jobs run_when has_findings must be true")
+            run_when = RunWhen(check, True)
+        jobs[name] = LiveJob(text(row, "prompt", "live.jobs entry"), calendar, rows, run_when)
     return jobs
 
 

@@ -16,7 +16,7 @@ from typing import cast
 
 from krepis.strict_config import json_document
 
-from . import context, job, lead_run, network, secret_files, slot, swap
+from . import context, job, lead_run, network, render, secret_files, slot, swap
 from . import image as signed
 from .image import Release, present
 from .settings import ImagePin, Settings
@@ -291,16 +291,30 @@ class BoxRuntime:
         self._back_up(image_dir, first)
 
     def _stage_timers(self, image_dir: Path, jobs: dict[str, context.LiveJob]) -> None:
-        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
+        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes.
+        A job with `run_when` also gets its explicit service instance, conditioned from the installed template."""
         timers = image_dir / "jobs"
         if timers.exists():
             shutil.rmtree(timers)
         timers.mkdir()
+        installed = Path(self.deployment.job_timer_dir)
         for name, entry in jobs.items():
             # Checked here, before the live unit stops: activation's `enable` would refuse it after.
             if refusal := job.calendar_refusal(self.run, entry.calendar, daily=entry.rows is None):
                 raise swap.Refused(refusal)
             atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, entry))
+            if entry.run_when is None:
+                continue
+            template = installed / f"agent-job-{self.agent}@.service"
+            try:
+                body = template.read_text()
+            except OSError:
+                raise swap.Refused("job service template is not installed") from None
+            try:
+                conditioned = render.conditioned_job_service(body, agent=self.agent, check=entry.run_when.check)
+            except render.RenderRefused as error:
+                raise swap.Refused(str(error)) from None
+            atomic_text(timers / job.service_name(self.agent, name), conditioned)
 
     def _limits(self, first: bool) -> tuple[int, int]:
         """The declared limits, or those read from the running unit; a first install with neither is refused."""
@@ -355,11 +369,12 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
-        # The retained bundle has no jobs; a release's timers are those it staged.
-        timers = {} if release is None else {
-            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
+        # The retained bundle has no jobs; a release's timers and conditioned services are those it staged.
+        staged = {} if release is None else {
+            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").iterdir()
+            if path.name.endswith((".timer", ".service"))}
         installed = Path(self.deployment.job_timer_dir)
-        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
+        stale = sorted(path for path in self._installed_job_units() if path.name not in staged)
         if stale:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
         for path in stale:
@@ -371,12 +386,13 @@ class BoxRuntime:
         else:
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
-        for name, text in timers.items():
+        for name, text in staged.items():
             atomic_text(installed / name, text)
         _checked(self.run, ["systemctl", "daemon-reload"])
         self._start()
+        timers = sorted(name for name in staged if name.endswith(".timer"))
         if timers:
-            _checked(self.run, ["systemctl", "enable", "--now", *sorted(timers)])
+            _checked(self.run, ["systemctl", "enable", "--now", *timers])
 
     def _stop(self) -> None:
         # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
@@ -385,12 +401,20 @@ class BoxRuntime:
         if proc.returncode not in (0, 5):
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 
-    def _remove(self) -> None:
+    def _installed_job_units(self) -> list[Path]:
         installed = Path(self.deployment.job_timer_dir)
-        timers = sorted(installed.glob(job.timer_name(self.agent, "*")))
-        if timers:
-            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in timers)])
-        for path in timers:
+        if not installed.is_dir():
+            return []
+        prefix = f"agent-job-{self.agent}@"
+        return sorted(path for path in installed.iterdir()
+                      if (path.name.startswith(prefix) and path.name.endswith(".timer"))
+                      or job.is_job_service(self.agent, path.name))
+
+    def _remove(self) -> None:
+        units = self._installed_job_units()
+        if units:
+            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in units)])
+        for path in units:
             path.unlink()
         self._stop()
         Path(self.deployment.quadlet_path).unlink(missing_ok=True)

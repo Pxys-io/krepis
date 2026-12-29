@@ -32,9 +32,10 @@ from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from krepis.safe_arguments import ArgumentParser
+from krepis.strict_config import json_document
 
 from . import agent_folder
-from .context import JOB, LiveJob
+from .context import CHECK, JOB, LiveJob
 
 if TYPE_CHECKING:
     from . import slot
@@ -116,6 +117,18 @@ def label(agent: str, job: str) -> str:
 def timer_name(agent: str, job: str) -> str:
     """The timer of one agent.yaml `live.jobs` entry: an instance of the rendered job service template."""
     return f"agent-job-{agent}@{job}.timer"
+
+
+def service_name(agent: str, job: str) -> str:
+    """The explicit service instance of a job with a `run_when` condition."""
+    return f"agent-job-{agent}@{job}.service"
+
+
+def is_job_service(agent: str, name: str) -> bool:
+    """Whether `name` is one of this agent's explicit job service instances (not the template)."""
+    prefix = f"agent-job-{agent}@"
+    return (name.startswith(prefix) and name.endswith(".service")
+            and JOB.fullmatch(name[len(prefix):-len(".service")]) is not None)
 
 
 def timer(agent: str, job: str, entry: LiveJob) -> str:
@@ -334,6 +347,123 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     except OSError as error:
         return failed("rows_not_recorded", error_type=type(error).__name__)
     return done(f"run {run_id} done" + (f", {len(rows.new)} new, {rows.later} later" if rows is not None else ""))
+
+
+def condition_decision(document: object, *, check: str, now: datetime) -> bool | None:
+    """Whether a job's `run_when` check says to skip: True for `ok` with no findings, False to run,
+    None when the record is unreadable or stale and must never silently skip."""
+    if not isinstance(document, dict):
+        return None
+    row = cast(dict[str, object], document)
+    if "check_id" in row and row["check_id"] != check:
+        return None
+    if "valid_until" in row:
+        value = row["valid_until"]
+        if not isinstance(value, str):
+            return None
+        try:
+            until = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if until.tzinfo is None:
+            return None
+        if now > until:
+            return None
+    status = row.get("status")
+    if not isinstance(status, str):
+        return None
+    if status == "unknown":
+        return False
+    if status not in ("ok", "attention", "error"):
+        return None
+    findings = row.get("findings")
+    if not isinstance(findings, list):
+        return None
+    if status == "ok":
+        return len(cast(list[object], findings)) == 0
+    return False
+
+
+def read_condition(s3: slot.ObjectStore, settings: Settings, check: str, now: datetime) -> bool | None:
+    """Read the check's `latest.json`; None for any failure, malformed record or stale/foreign record."""
+    try:
+        response = s3.get_object(Bucket=settings.bucket, Key=settings.check_path(f"{check}/latest.json"))
+        body = response["Body"]
+        try:
+            document = json_document(body.read().decode())
+        finally:
+            body.close()
+    except Exception:  # noqa: BLE001 - unreadable never silently skips; the caller logs the fixed reason
+        return None
+    return condition_decision(document, check=check, now=now)
+
+
+def condition(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, check: str,
+              s3: slot.ObjectStore, build: BuildEnvelope, command: Runner,
+              now: datetime) -> tuple[int, dict[str, object]]:
+    """One `job-condition` decision: exit 1 when the check has no findings (after refreshing the job's
+    freshness envelope with `skipped: true`), else 0 so the job runs. Every internal failure returns 0
+    and logs a fixed reason rather than systemd's skip exit status."""
+    event: dict[str, object] = {"event": "agent_job", "outcome": "error"}
+    decision = read_condition(s3, settings, check, now)
+    if decision is None:
+        return 0, {**event, "reason": "condition_unreadable"}
+    if not decision:
+        return 0, {}
+    calendar, _ = installed(deployment, agent, job)
+    upcoming = starts(command, calendar, 1) if calendar is not None else None
+    if calendar is None or not upcoming:
+        return 0, {**event, "reason": "job_timer_missing"}
+    cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
+    identity = check_id(agent, job)
+    try:
+        from .publish_agens_health import publish_envelope
+
+        envelope = build(check_id=identity, label=label(agent, job), status="ok",
+                         summary=f"{label(agent, job)}: skipped, {check} had no findings",
+                         cadence_minutes=cadence, findings=[], now=now)
+        if not isinstance(envelope, dict):
+            raise ValueError("envelope builder returned no mapping")
+        envelope["skipped"] = True
+        publish_envelope(s3, settings, identity, envelope)
+    except Exception as error:  # noqa: BLE001 - fixed error class only; fall through to run the job
+        return 0, {**event, "reason": "skip_publish_failed", "error_type": type(error).__name__}
+    return 1, {"event": "agent_job", "outcome": "skipped", "reason": "no_findings"}
+
+
+def condition_main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None,
+                   build: BuildEnvelope | None = None, command: Runner | None = None,
+                   now: datetime | None = None) -> int:
+    """`python -m krepis.agent_slot job-condition --check <id> ...`: the job unit's ExecCondition."""
+    from . import slot
+    from .publish_agens_health import load_builder
+    from .settings import Settings
+
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--agent", required=True)
+    parser.add_argument("--job", required=True)
+    parser.add_argument("--check", required=True)
+    args = parser.parse_args(argv)
+    if not CHECK.fullmatch(args.check):
+        parser.refuse("a job condition check id is required")
+    try:
+        settings, agents = Settings.load(args.config)
+        deployment = agents.get(args.agent)
+        if deployment is None or not JOB.fullmatch(args.job):
+            raise ValueError("a live agent and a job name are required")
+        store = s3 if s3 is not None else slot.s3_client(settings.region)
+        builder = build if build is not None else load_builder()
+        clock = now if now is not None else datetime.now(timezone.utc)
+        status, line = condition(settings=settings, agent=args.agent, job=args.job, deployment=deployment,
+                                 check=args.check, s3=store, build=builder,
+                                 command=command if command is not None else slot.run_command, now=clock)
+    except Exception:  # noqa: BLE001 - never exit 1 (systemd's skip) or print exception text
+        print(json.dumps({"event": "agent_job", "outcome": "error", "reason": "condition_unreadable"}, sort_keys=True))
+        return 0
+    if line:
+        print(json.dumps(line, sort_keys=True))
+    return status
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
