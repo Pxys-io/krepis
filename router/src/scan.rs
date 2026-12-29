@@ -4,7 +4,7 @@ use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use regex::Regex;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::de::IgnoredAny;
 use std::{
     collections::BTreeSet,
     rc::Rc,
@@ -81,25 +81,15 @@ fn too_slow() -> Fault {
     Fault::new("a request that takes too long to scan")
 }
 
-/// What isn't scanned. `krepis.session_dlp` reads the same file.
+/// An image or a model's encrypted thoughts. General rules take it for a secret, and it takes most of a scan's time.
+const BLOB: &str = r"[A-Za-z0-9+/_-]{2000,}={0,2}";
+/// The id of a session, for example.
+const UUID: &str = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b";
+/// What isn't scanned: the same as in today's scan, which goes with LiteLLM. A test compares the two.
 static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let all = left_out(include_str!("../../src/krepis/dlp_config/left-out.toml"));
-    all.unwrap_or_else(|| end("left-out.toml"))
+    let all = Regex::new(&format!("{BLOB}|{UUID}"));
+    all.unwrap_or_else(|_| end("what isn't scanned"))
 });
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LeftOut {
-    blob: String,
-    uuid: String,
-}
-
-/// None if one of them is missing or wrong. One that fits an empty text would tear each secret apart.
-fn left_out(file: &str) -> Option<Regex> {
-    let LeftOut { blob, uuid } = toml::from_str(file).ok()?;
-    let all = Regex::new(&format!("{blob}|{uuid}")).ok()?;
-    (!all.is_match("")).then_some(all)
-}
 
 /// What is scanned of a request.
 #[derive(Default)]
@@ -300,14 +290,10 @@ pub mod tests {
     }
 
     #[test]
-    fn a_file_of_exceptions_that_would_hide_secrets_or_misses_one_is_refused() {
-        for file in [
-            "",
-            "blob = 'a'",
-            "blob = 'a'\nuuid = ''",
-            "blob = 'a'\nuuid = 'b'\nmore = 'c'",
-        ] {
-            assert!(left_out(file).is_none(), "{file}");
+    fn what_is_left_out_here_and_in_today_s_scan_does_not_drift_apart() {
+        let today = include_str!("../../src/krepis/session_dlp.py");
+        for expression in [BLOB, UUID] {
+            assert!(today.contains(expression), "{expression}");
         }
     }
 }

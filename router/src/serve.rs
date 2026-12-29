@@ -27,6 +27,9 @@ const READING: Duration = Duration::from_secs(10);
 /// Codex compresses what it sends on a ChatGPT plan. No JSON begins like this.
 const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
+/// How a refusal for a secret begins.
+const FOUND: &str = "a secret, found by";
+
 /// Two requests at a time are read and scanned. Nothing is read of the others until then.
 pub fn app(scan: Arc<Scan>) -> Router {
     let two = GlobalConcurrencyLimitLayer::new(2);
@@ -55,11 +58,13 @@ pub async fn check(app: &Router) {
     // In parts, so that the repository's own secret scan sees no key here.
     let secret = concat!("sk-ant-", "api03-", "plantedplantedplanted");
     let body = json!({"input": format!("key {secret}")}).to_string();
-    let answer = time::timeout(
-        Duration::from_secs(300),
-        app.clone().oneshot(Request::new(Body::from(body))),
-    );
-    if !matches!(answer.await, Ok(Ok(answer)) if answer.status() == StatusCode::BAD_REQUEST) {
+    let answer = async {
+        let answer = app.clone().oneshot(Request::new(Body::from(body))).await.ok()?;
+        to_bytes(answer.into_body(), LARGEST_REQUEST).await.ok()
+    };
+    let answer = time::timeout(Duration::from_secs(300), answer).await.ok().flatten();
+    // A request that can't be scanned is refused as well, but not for a secret.
+    if !answer.is_some_and(|text| String::from_utf8_lossy(&text).contains(FOUND)) {
         end("the scan of a made-up secret");
     }
 }
@@ -85,7 +90,7 @@ fn refusal(scan: &Scan, body: &[u8]) -> Option<String> {
     }
     match rules(scan, body) {
         Ok(rules) if rules.is_empty() => None,
-        Ok(rules) => Some(format!("a secret, found by {}", Vec::from_iter(rules).join(", "))),
+        Ok(rules) => Some(format!("{FOUND} {}", Vec::from_iter(rules).join(", "))),
         Err(why) => Some(why.to_string()),
     }
 }
