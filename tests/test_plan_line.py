@@ -14,6 +14,7 @@ from krepis.router_host.plan_line import PlanLine
 from krepis.router_host.settings import PlanUsage
 
 START = datetime(2030, 1, 7, 4, tzinfo=timezone.utc)
+UNREADABLE = {"open": None, "reason": "unreadable"}  # a person must repair it; an old record is for the meter's own check
 LIMITS = "write = ['a']\n[x-usage-line]\npercent = 98\nhours = 153\n"
 
 
@@ -72,20 +73,19 @@ def test_new_work_waits_until_the_line_reaches_the_use(tmp_path: Path, used: flo
 
 @pytest.mark.parametrize(("body", "limits"), [
     (None, LIMITS), (b"{", LIMITS), (_record(None, written=START), LIMITS),
-    (_record(0, written=START - timedelta(hours=5)), LIMITS),
     (_record(0, written=START + timedelta(hours=1)), None),
     (_record(0, written=START + timedelta(hours=1)), "write = ['a']"),
     (_record(0, written=START + timedelta(hours=1)), LIMITS.replace("98", "980")),
-], ids=["no record", "half a record", "a meter that failed", "an old record", "no limits file", "no line in it", "a wrong line"])
+], ids=["no record", "half a record", "a meter that failed", "no limits file", "no line in it", "a wrong line"])
 def test_no_work_starts_when_the_use_or_the_line_is_unknown(tmp_path: Path, body: bytes | None, limits: str | None) -> None:
-    assert _said(_line(tmp_path, Store(body), START + timedelta(hours=2), limits)) == {"open": None}
+    assert _said(_line(tmp_path, Store(body), START + timedelta(hours=2), limits)) == UNREADABLE
 
 
 @pytest.mark.parametrize("meter", [None, "check_id: plan", "record: plan/current.json"], ids=["no settings", "no record", "no object"])
 def test_no_work_starts_when_the_meter_does_not_say_where_it_writes(tmp_path: Path, meter: str | None) -> None:
     now = START + timedelta(hours=2)
     store = Store(_record(0, written=now))
-    assert (_said(_line(tmp_path, store, now, meter=meter)), store.asked) == ({"open": None}, 0)
+    assert (_said(_line(tmp_path, store, now, meter=meter)), store.asked) == (UNREADABLE, 0)
 
 
 def test_a_record_that_its_meter_moves_is_read_at_its_new_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,7 +94,7 @@ def test_a_record_that_its_meter_moves_is_read_at_its_new_place(tmp_path: Path, 
     store = Store(_record(0, written=now))
     line = _line(tmp_path, store, now, meter=METER.replace("plan/current", "old/current"))
     monkeypatch.setattr(store, "get_object", lambda **at: Store.get_object(store, **at) if at["Key"].startswith("plan") else {})
-    assert _said(line) == {"open": None}
+    assert _said(line) == UNREADABLE
     (tmp_path / "plan.yaml").write_text(METER, encoding="utf-8")
     clock[0] += 31
     assert _said(line) == {"open": True}
@@ -120,7 +120,7 @@ def test_what_is_wrong_is_logged_once_for_each_read_and_not_for_each_request(
     monkeypatch.setattr("krepis.router_host.plan_line.time.monotonic", lambda: clock[0])
     line = _line(tmp_path, Store(_record(0, written=START + timedelta(hours=written))), START + timedelta(hours=hours), limits)
     for clock[0] in (1000.0, 1001.0, 1029.0, 1301.0):
-        assert _said(line) == {"open": None}
+        assert _said(line) == (UNREADABLE if outcome == "failed" else {"open": None})
     assert [json.loads(row)["outcome"] for row in capsys.readouterr().err.splitlines()] == [outcome] * 2
 
 

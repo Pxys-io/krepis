@@ -708,6 +708,28 @@ def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_
     assert [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]  # beta's empty account, not the group
 
 
+@pytest.mark.parametrize(("said", "verdicts", "told"), [
+    (['{"a-plan": {"open": true}, "b-plan": {"open": false}, "c-plan": {"open": null}}'], {}, None),
+    (['{"a-plan": {"open": null, "reason": "unreadable"}}', '{"a-plan": {"open": true}}'], {}, None),
+    (['{"a-plan": {"open": null, "reason": "unreadable"}, "b-plan": {"open": true}}'] * 2, {}, ("WARNING", "plan:a-plan")),
+    (['{"a-plan": {"open": null, "reason": "unreadable"}}'] * 2, dict.fromkeys(["alpha", "beta"], "unauthorized"),
+     ("CRITICAL", "low,plan:a-plan")),
+    ([None], {}, None), (["{"], {}, None)],
+    ids=["it can tell", "only for a moment", "one plan", "beside a group", "a router without plans", "half an answer"])
+def test_a_plan_lies_idle_because_the_router_cannot_read_its_use_and_nobody_is_told(tmp_path, monkeypatch, said, verdicts, told):
+    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=lambda _: None, monotonic=fd.time.monotonic))
+    answers = iter(said)
+    monkeypatch.setattr("krepis.http_retry.request_with_retry", lambda *_a, **_k: SimpleNamespace(
+        raise_for_status=lambda: None, headers={} if (a := next(answers)) is None else {"krepis-plan-usage": a}))
+    rec, settings = Recorder(), RouterProbeSettings.load(_settings(tmp_path))
+    router = dataclasses.replace(_router(["alpha", "beta"], verdicts), plans=fd.live_router(settings, "k").plans)
+    record, _ = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
+    alerts_ = [(kw["severity"], kw["condition"].split(":", 2)[2]) for _, kw in rec.alerts]
+    assert alerts_ == ([told] if told else [])
+    assert all("the router can't read the use of a-plan" in text and "plan_usage failed" in kw["action"] for text, kw in rec.alerts)
+    assert ("plans" in record["coverage"]["unmeasured"]) == (said == ["{"])
+
+
 def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):
     _, _, rec = _funded(tmp_path, ["laptop-only"], {"laptop-only": "unfunded"}, exec_context="laptop")
     assert rec.checks[0]["check_id"] == "router-funded-depth-laptop"
@@ -752,7 +774,7 @@ def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_pat
     router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta"))
     record, code = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
     assert (record["status"], code, rec.alerts) == ("error", 2, [])
-    assert set(record["coverage"]["unmeasured"]) == {"alpha", "beta", "chaos", "group:low"}
+    assert set(record["coverage"]["unmeasured"]) == {"alpha", "beta", "chaos", "group:low", "plans"}
     assert keys == {"k"}
     assert fd.main(["--config", str(cfg)], io=rec.io()) == 2  # nor is an offer that never came
 

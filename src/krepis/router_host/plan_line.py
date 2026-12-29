@@ -6,7 +6,8 @@ begun goes on: the router says how things stand and refuses nothing for it.
 
 The gate puts the answer on the model list, which a program reads before it starts, as the header `krepis-plan-usage`:
 one JSON object by the plan's mode, `{"open": true}`, `{"open": false, "resets_at": …}`, or `{"open": null}` if the use
-or the line can't be told. Then nothing may start either.
+or the line can't be told. Then nothing may start either. The last has `"reason": "unreadable"` if the router can't read the
+line or the record: only a person can repair that, and the hourly probe (router_probes.funded_depth) tells one.
 """
 from __future__ import annotations
 
@@ -24,9 +25,8 @@ from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
 from .serve import log
-from .settings import PlanUsage
+from .settings import PLAN_USAGE_HEADER, UNREADABLE, PlanUsage
 
-HEADER = b"krepis-plan-usage"
 #: The table of the limits file that holds the line.
 TABLE = "x-usage-line"
 #: A record older than this says nothing about now.
@@ -106,12 +106,12 @@ class PlanLine:
         self._line, self._records = _Kept[Line](), {mode: _Kept[Record]() for mode in usage.meters}
 
     def header(self) -> tuple[bytes, bytes]:
-        return HEADER, json.dumps({mode: self._plan(mode) for mode in self._usage.meters}).encode()
+        return PLAN_USAGE_HEADER.encode(), json.dumps({mode: self._plan(mode) for mode in self._usage.meters}).encode()
 
     def _plan(self, mode: str) -> dict[str, object]:
         line = self._line.get("limits", self._read_line)
         record = self._records[mode].get(mode, lambda: self._read_record(mode))
-        return standing(record, line, self._clock()) if line and record else {"open": None}
+        return standing(record, line, self._clock()) if line and record else {"open": None, "reason": UNREADABLE}
 
     def _read_line(self) -> Line:
         limits = tomllib.loads(Path(self._usage.limits).read_text(encoding="utf-8"))
