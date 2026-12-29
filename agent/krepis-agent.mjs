@@ -249,10 +249,12 @@ function mayStart(usage, mode) {
 
 async function discover(router) {
   const { rows: listed, usage } = await read(router, '/v1/models');
-  const { mode } = listed?.find((row) => row.id === model) ?? {};
+  const { mode, model: named } = listed?.find((row) => row.id === model) ?? {};
   if (!Object.hasOwn(plans, mode)) throw -32602;
   plan = plans[mode];
   mayStart(usage, mode);
+  // agentgateway's list names the version. LiteLLM's can't, and answers a question of its own: that goes with LiteLLM.
+  if (named) return named;
   const { rows: info } = await read(router, '/v1/model/info');
   const versions = new Set(info?.filter((row) => row.model_name === model)
     .map((row) => row.litellm_params?.model));

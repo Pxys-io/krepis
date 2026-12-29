@@ -61,7 +61,7 @@ const chatgpt = (name) => {
   return { id_token: token, access_token: token, refresh_token: 'invented-refresh-' + name, account_id: 'example' };
 };
 const codex = {
-  runs: 'gpt-6.2-sol', mode: 'chatgpt-plan', entry: 'openai/chatgpt-plan/gpt-6.2-sol', family: 'openai',
+  runs: 'gpt-6.2-sol', mode: 'chatgpt-plan', family: 'openai',
   path: '/backend-api/codex/responses',
   /** `tool` is a line of JavaScript: this model reaches all its tools through one that runs it. */
   answer(body, tool) {
@@ -102,9 +102,10 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (usage !== undefined) response.setHeader('krepis-plan-usage', typeof usage === 'string' ? usage : JSON.stringify(usage));
-    if (request.url === '/v1/models') return json({ data: [{ id: model, mode: plan?.mode ?? 'claude-plan' }] });
-    if (request.url === '/v1/model/info') {
-      return json({ data: [{ model_name: model, litellm_params: { model: plan?.entry ?? 'anthropic/claude-plan/' + runs } }] });
+    // For Codex as agentgateway answers, for Claude as LiteLLM does.
+    if (request.url === '/v1/models') return json({ data: [{ id: model, mode: 'claude-plan', ...(plan && { mode: plan.mode, model: plan.runs }) }] });
+    if (request.url === '/v1/model/info' && !plan) {
+      return json({ data: [{ model_name: model, litellm_params: { model: 'anthropic/claude-plan/' + runs } }] });
     }
     if (request.url === '/renew') return renewed === 200 ? json(chatgpt('second')) : response.writeHead(renewed).end('{}');
     if (request.url?.startsWith(plan?.path ?? '/anthropic/v1/messages')) {
