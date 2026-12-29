@@ -441,6 +441,45 @@ def _real_publisher(monkeypatch, boto3, chat, tier):
                         lambda *a, **k: alerts.alert_tiers.TierDecision(tier=tier(), reason="r"))
 
 
+@pytest.mark.send_gate
+@pytest.mark.parametrize(("send", "event_up", "code"), [
+    ("stored", True, EXIT_FINDING),
+    ("stored", False, 2),
+    ("page", True, EXIT_FINDING),
+])
+def test_a_stored_alert_fails_the_job_even_when_recorded(
+        tmp_path, monkeypatch, fake_boto3_with_s3, send, event_up, code):  # noqa: F811
+    source = "probe"
+    index = tmp_path / "alert_send.json"
+    index.write_text(json.dumps({"schema_version": 1, "kinds": {source: {"send": send}}}), encoding="utf-8")
+    monkeypatch.setenv(alerts.alert_send.INDEX_ENV, str(index))
+    fake, _, sns, _, _ = fake_boto3_with_s3
+    sent, events = [], []
+    _real_publisher(monkeypatch, fake,
+                    lambda text, **_: sent.append(text) or alerts.ChannelResult(ok=True),
+                    lambda: "page" if send == "stored" else "tracked-only")
+
+    def emit(**event):
+        if event_up:
+            events.append(event)
+        return event_up
+
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", emit)
+    account = Account(logging.getLogger("t"), "r", ["x"])
+    account.find("x", "bad", failing=True)
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    rec = Recorder()
+    io = dataclasses.replace(rec.io(), alert=live_io(settings, "x").alert)
+    assert account.finish(io, check_id=source, label="Probe", notice=_common.Notice("i", "a", "f")) == code
+    assert len(sent) == (send == "page")
+    assert [c.kwargs["TopicArn"] == "muted" for c in sns.publish.call_args_list] == [send == "stored"]
+    if event_up:
+        assert len(events) == 1 and events[0]["source"] == source and events[0]["send"] == send
+        assert (events[0]["dedup_key"] is None) == (send == "stored")
+    else:
+        assert not events and "the alert log did not take the alert" in rec.checks[0]["summary"]
+
+
 @pytest.mark.no_action_gate
 def test_a_long_alert_still_tells_its_reader_what_to_do(tmp_path, monkeypatch, fake_boto3_with_s3):  # noqa: F811
     """Through the real publisher, which cuts a chat message that links to a page."""
