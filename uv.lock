@@ -1374,6 +1374,7 @@ openai = [
     { name = "openai" },
 ]
 router-tools = [
+    { name = "boto3" },
     { name = "nousergon-lib" },
     { name = "psutil" },
 ]
@@ -1385,6 +1386,7 @@ webpush = [
 requires-dist = [
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = "==0.112.0" },
     { name = "boto3", specifier = ">=1.35.70" },
+    { name = "boto3", marker = "extra == 'router-tools'", specifier = ">=1.41" },
     { name = "exchange-calendars", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "flow-doctor", marker = "extra == 'flow-doctor'", specifier = ">=0.16.0" },
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.0" },

@@ -36,6 +36,7 @@ class Deploy(_Deploy):
     root: UnitPath
     source: Source
     health: Health = Health()
+    enable: tuple[str, ...] = ()
     #: With it ``nousergon_lib.host_deploy`` writes the deploy pair, so the product states no ``deploy_memory``.
     deploy_unit: dict[str, object] | None = None
 

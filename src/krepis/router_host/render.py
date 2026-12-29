@@ -4,12 +4,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from krepis.host_units import Units
+from krepis.unit_memory import Memory
 
-from .settings import Deployment
+from .settings import IDENTITY, IDENTITY_UNIT, Deployment
 
 PROXY_UNIT = "litellm-proxy.service"
 #: systemd creates it empty for each start and removes it at each stop.
 RUNTIME = "litellm-proxy"
+IDENTITY_MEMORY = Memory(high="320M", max="384M")  # litellm alone takes 258 MiB
 #: Someone waits for every answer, so on a busy host the router goes before the jobs, which have 100 or less.
 CPU_WEIGHT = 1000
 
@@ -32,7 +34,9 @@ def render(deployment: Deployment, directory: Path) -> None:
     router, unit = deployment.router, deployment.systemd
     command = f"{router.venv}/bin/python -I -m krepis.router_host"
     config = f"--config {unit.config_path}"
-    needs = " ".join(("network-online.target", *([router.local_database.unit] if router.local_database else ())))
+    # The sign-in comes first, but the router starts without it too: Wants, not Requires, and the unit has its own time limit.
+    needs = " ".join(("network-online.target", *([router.local_database.unit] if router.local_database else ()),
+                      *([f"{IDENTITY_UNIT}.service"] if router.federated else ())))
     # No start limit: after an outage of the secret store the router comes back without anyone acting.
     # A crash loop still shows, because the deployer reports a worker that does not stay up.
     # KillMode=mixed: at a stop litellm writes the spend it holds, through its database engine, a child process. systemd
@@ -62,5 +66,12 @@ WantedBy=multi-user.target
 """
     units = Units(deployment.deploy, router.path)
     units.files[PROXY_UNIT] = proxy
+    if router.federated:
+        # Anthropic's sign-in lives twice as long as its proof, 30 minutes: two runs in a row may fail. The folder outlives
+        # each run, and litellm uses it only if nobody else can enter it.
+        units.service(IDENTITY_UNIT, "Sign the router in with the identity of this host", "krepis.router_host.identity",
+                      f"RuntimeDirectory={Path(IDENTITY).parent.name}", "RuntimeDirectoryMode=0700", "RuntimeDirectoryPreserve=yes",
+                      user=router.user, limit_s=60, memory=IDENTITY_MEMORY)
+        units.timer(IDENTITY_UNIT, "Renew the router's sign-in", "OnActiveSec=1min", "OnUnitInactiveSec=9min")
     units.deployer(unit.deploy_memory)
     units.write(directory)

@@ -53,7 +53,15 @@ from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, PLAN_MODEL, PLAN_USAGE, PLANS, UPSTREAM_KEY, Router
+from .settings import (
+    IDENTITY,
+    PLAN_CALLERS,
+    PLAN_MODEL,
+    PLAN_USAGE,
+    PLANS,
+    UPSTREAM_KEY,
+    Router,
+)
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -264,11 +272,18 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
         folder / inputs.registry, git_sha="", registry_source="release",
         upstreams={host: (upstream.address, None if host in without else upstream_key_name(host))
                    for host, upstream in router.upstreams.items()})
-    keys = {f"os.environ/{name}" for name in (*_litellm_environment(router), *map(upstream_key_name, router.upstreams))}
+    keys = {f"os.environ/{name}" for name in (*litellm_environment(router), *map(upstream_key_name, router.upstreams))}
     deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
+    if (host := router.federated) and (federation := router.upstreams[host].federation):
+        for params in (deployment["litellm_params"] for deployment in deployments):
+            if params["api_key"] == f"os.environ/{upstream_key_name(host)}":
+                if not str(params["model"]).startswith("anthropic/"):
+                    raise Refused("a model of the upstream with a federation does not speak Anthropic's API, so it can't use that")
+                del params["api_key"]  # litellm would take it first
+                params.update(federation.litellm_params())
     served = cast("list[dict[str, object]]", config["model_list"])
     offered = _name_models(folder / inputs.registry, served, router.plan_callers)
     aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
@@ -280,13 +295,16 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
-def _litellm_environment(router: Router) -> dict[str, str]:
+def litellm_environment(router: Router) -> dict[str, str]:
     """litellm's environment, apart from its secrets."""
     return {
         model_registry.EGRESS_PLACEHOLDER_ENV: model_registry.EGRESS_PLACEHOLDER_DEFAULT,
         **router.environment,
         **base_environment(router.path),
         "AWS_DEFAULT_REGION": router.region,
+        # litellm reads a proof only from a folder named here, and keeps the sign-in that it got for one in the other.
+        **(dict.fromkeys(("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", "LITELLM_TOKEN_EXCHANGE_CACHE_DIR"), str(Path(IDENTITY).parent))
+           if router.federated else {}),
         **({PLAN_CALLERS: json.dumps(router.plan_callers)} if router.plan_callers else {}),
         **({PLAN_USAGE: router.plan_usage.model_dump_json()} if router.plan_usage else {}),
     }
@@ -298,7 +316,7 @@ def qualify(router: Router, folder: Path, *, fetch: Callable[[str], str] | None 
     keys, missing = resolve_upstream_keys(router, fetch or partial(ssm_secret, region=router.region))
     if missing:
         raise Refused(f"no key for {', '.join(missing)}: this release would not serve its models")
-    env, python = _litellm_environment(router), str(VENV / "bin" / "python")
+    env, python = litellm_environment(router), str(VENV / "bin" / "python")
     _run("check_litellm", [str(VENV / "bin" / "litellm"), "--version"], env)
     _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], {**env, **keys}, given=config)
     _run("check_proxy_config", [python, "-I", "-c", PROXY_LOADS], {**env, **keys}, given=config)
@@ -331,6 +349,8 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for host, upstream in router.upstreams.items():
+        if upstream.key is None:
+            continue
         try:
             value, reason = fetch(upstream.key).strip(), "empty"
         except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
@@ -354,7 +374,7 @@ def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> Non
     # litellm copies its migrations here: it may have to add one, and its own package is read-only.
     with tempfile.TemporaryDirectory() as folder:
         _run("migrate_key_store", [str(VENV / "bin" / "litellm"), "--skip_server_startup"],
-             {**_litellm_environment(router), "LITELLM_MIGRATION_DIR": folder,
+             {**litellm_environment(router), "LITELLM_MIGRATION_DIR": folder,
               "USE_V2_MIGRATION_RESOLVER": "true", **secrets})
 
 
@@ -368,7 +388,7 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
     _ = config.write_text(proxy_config(router, folder, without=missing), encoding="utf-8")
     log("generate_config", str(config), "ok")
     env = {
-        **_litellm_environment(router),
+        **litellm_environment(router),
         "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
         FOLDER: str(folder),
         "INVOCATION_ID": RUN_ID,  # request_scan logs from inside litellm
@@ -428,7 +448,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
     if not answer.json()["data"]:
         raise Refused("the router offers no model")
-    if missing := [host for host in router.upstreams if upstream_key_name(host) not in environment]:
+    if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}
