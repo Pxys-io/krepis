@@ -5,11 +5,18 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from threading import Lock
-from typing import TypedDict, Unpack
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 from krepis.safe_errors import failure
 
 from .serve import log
+
+if TYPE_CHECKING:
+    from krepis.alerts import PublishResult
+
+
+class _Unread(RuntimeError):
+    """The chat did not take the alert."""
 
 
 class _Alert(TypedDict):
@@ -23,7 +30,7 @@ class _Alert(TypedDict):
 class Told:
     """Deduplicate queued and delivered findings for each UTC day."""
 
-    def __init__(self, publish: Callable[..., object] | None = None,
+    def __init__(self, publish: Callable[..., PublishResult] | None = None,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         self._publish = publish
         self._clock = clock
@@ -45,16 +52,20 @@ class Told:
         )
 
     def use_unknown(self, plan: str) -> None:
+        # The day is part of the name, so a fault that lasts is told again on the next day, however late it was today.
         self._once(
-            f"plan-usage:{plan}", f"The router can't tell how much of the {plan} is used.",
-            source="router-plan-usage", dedup_window_min=20 * 60,
+            f"plan-usage:{plan}:{self._today()}", f"The router can't tell how much of the {plan} is used.",
+            source="router-plan-usage", dedup_window_min=24 * 60,
             impact="No program starts new work on that plan, so it lies idle.",
             action="Read plan_usage in the router's journal and repair what it names: the limits file, or the plan's meter with its record.",
             auto_fix="The router looks again each time its model list is read.",
         )
 
+    def _today(self) -> date:
+        return self._clock().astimezone(timezone.utc).date()
+
     def _once(self, identity: str, message: str, **fields: Unpack[_Alert]) -> None:
-        key = (identity, self._clock().astimezone(timezone.utc).date())
+        key = (identity, self._today())
         with self._lock:
             if key in self._told:
                 return
@@ -69,7 +80,10 @@ class Told:
             publish = self._publish
             if publish is None:
                 from krepis.alerts import publish
-            publish(message, severity="warning", dedup_key=key[0], identity_key=key[0], **fields)
+            sent = publish(message, severity="warning", dedup_key=key[0], identity_key=key[0], chat_cooldown="key", **fields)
+            # With this key the library calls it a repeat only once the chat has it. The topic and the event log have no reader.
+            if not (sent.telegram.ok or sent.dedup_skipped):
+                raise _Unread
         except Exception as error:  # noqa: BLE001 - exception text can contain secrets
             self._failed(key, error)
 

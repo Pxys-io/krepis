@@ -6,7 +6,11 @@ from datetime import datetime, timedelta, timezone
 from threading import Event
 from unittest.mock import Mock
 
+import pytest
+
+from krepis import alerts
 from krepis.router_host.scan_alert import Told
+from tests.test_alerts import fake_boto3_with_s3  # noqa: F401 - the alert library's own fake of its stores
 
 
 def test_a_caller_that_repeats_a_secret_is_told_once_not_per_request():
@@ -68,18 +72,30 @@ def test_an_alert_names_the_caller_and_rule_only():
     assert "rotate" in fields["action"]
 
 
-def test_an_unknown_use_is_told_once_a_day_with_what_to_do():
-    now = datetime(2026, 1, 1, 3, tzinfo=timezone.utc)
-    publish = Mock()
-    told = Told(publish, clock=lambda: now)
-    for hour in (3, 4, 27, 28):
-        now = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(hours=hour)
+@pytest.mark.chat_cooldown
+def test_a_plan_that_stays_idle_is_forgotten_after_one_message_or_a_failed_one(monkeypatch, fake_boto3_with_s3):  # noqa: F811
+    """Through the library's own memory of what it sent."""
+    class Clock(datetime):
+        now_at = datetime(2026, 1, 1, 15, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.now_at.astimezone(tz)
+
+    chat = Mock(side_effect=[alerts.ChannelResult(ok=ok) for ok in (False, True, True)])
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3_with_s3[0])
+    monkeypatch.setattr(alerts._dedup, "datetime", Clock)
+    monkeypatch.setattr(alerts, "_publish_telegram", chat)
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    told, sent = Told(clock=Clock.now), []
+    for hours in (0, 1, 2, 8, 9, 10, 23):  # from 15:00: the first message fails, and the day ends after nine hours
+        Clock.now_at = datetime(2026, 1, 1, 15, tzinfo=timezone.utc) + timedelta(hours=hours)
         told.use_unknown("claude-plan")
+        told._worker.submit(lambda: None).result(timeout=5)
+        sent.append(chat.call_count)
     told._worker.shutdown(wait=True)
-    assert publish.call_count == 2
-    fields = publish.call_args.kwargs
-    assert "claude-plan" in publish.call_args.args[0] and fields["dedup_key"] == fields["identity_key"] == "plan-usage:claude-plan"
-    assert fields["source"] == "router-plan-usage" and fields["dedup_window_min"] < 24 * 60 and "plan_usage" in fields["action"]
+    assert sent == [1, 2, 2, 2, 3, 3, 3]
+    assert "claude-plan" in chat.call_args.args[0] and "plan_usage" in chat.call_args.args[0]
 
 
 def test_a_slow_alert_does_not_hold_up_a_request():
