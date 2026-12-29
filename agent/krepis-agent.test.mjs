@@ -136,6 +136,7 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
+  const renew = shared?.renew ?? 'http://127.0.0.1:' + server.address().port + '/renew';
   const child = spawn(process.execPath, ['krepis-agent.mjs', model], {
     env: {
       PATH: process.env.PATH, TMPDIR: process.env.TMPDIR,
@@ -143,7 +144,8 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
       KREPIS_ROUTER_KEY: key, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
       CODEX_HOME: relative(process.cwd(), codexHome), OPENAI_API_KEY: plan ? 'unwanted-key' : 'its-own', CODEX_ACCESS_TOKEN: plan ? 'unwanted-token' : 'its-own',
-      CODEX_REFRESH_TOKEN_URL_OVERRIDE: shared?.renew ?? 'http://127.0.0.1:' + server.address().port + '/renew',
+      // The connector lets no CODEX_ variable through. So this one is set in the adapter's own process, as it starts.
+      ...(plan ? { NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent('process.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE = ' + JSON.stringify(renew)) } : {}),
       DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
       HTTP_PROXY: 'http://127.0.0.1:1', http_proxy: 'http://127.0.0.1:1',
       // Codex shows its sign-in to chatgpt.com as a session starts. An invented one must stay here, where nothing refuses it.
@@ -366,7 +368,7 @@ test("Codex answers one prompt of a process, to write with the product's own too
   assert.equal((await prompt()).error?.code, -32602);
 });
 
-for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], [503, -32005, 3], [400, -32602, 1]]) {
+for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], [403, -32000, 1], [503, -32005, 3], [400, -32602, 1]]) {
   test('maps HTTP ' + status + ' to ACP ' + expected + ' for Codex too', async (t) => {
     const { prompt, requests } = await fixture(t, { plan: codex, statuses: [status] });
     const { error } = await prompt();

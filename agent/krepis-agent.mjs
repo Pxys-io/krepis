@@ -98,7 +98,7 @@ const plans = {
     // For now a process answers one prompt, with only the product's own tools. Codex can't be without apply_patch: in this
     // mode it asks for each change, and only the product's tools get a yes.
     onePrompt: true,
-    steers: /^(CODEX_(?!REFRESH_TOKEN_URL_OVERRIDE$)|OPENAI_)/, // The tests set where Codex renews its sign-in.
+    steers: /^(CODEX_|OPENAI_)/,
     modes: { write: 'external-sandbox' },
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is, and this
     // program never reads out what is in it. The product's sandbox keeps the product's tools from it. Of several Codex
@@ -309,14 +309,15 @@ function relay(router, version, terminal) {
       const answer = await (work ? patiently(once, signal) : once());
       const code = codes[answer.statusCode] ?? (isDown(answer.statusCode) ? -32005 : undefined);
       if (work && code) note('refused', { status: answer.statusCode });
-      if (work && code && prompt !== undefined && !(plan.renews && code === -32000)) {
+      const renewing = plan.renews && answer.statusCode === 401;
+      if (work && code && prompt !== undefined && !renewing) {
         const resetsAt = code === -32003 ? resetTime(answer.headers) : undefined;
         answer.destroy();
         outgoing.writeHead(answer.statusCode).end();
         terminal(prompt, code, resetsAt);
         return;
       }
-      if (work && code) turnsLeft++; // It asks again with a new sign-in.
+      if (work && renewing) turnsLeft++; // It asks again with a new sign-in.
       outgoing.writeHead(answer.statusCode, answer.headers);
       answer.once('error', () => { if (!signal.aborted) note('answer lost', {}); }); // The program asks again.
       await pipeline(answer, outgoing);
