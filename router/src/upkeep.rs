@@ -373,7 +373,7 @@ sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}
         has(folder.path(), &["leaves"]);
         let mut upkeep = start(folder.path(), "-").unwrap();
         let settings = read("settings.json");
-        assert_eq!(settings.matches("keyHash").count(), 1);
+        assert_eq!(settings.matches("keyHash").count(), 2); // one caller, for the models and for their list
         fs::write(folder.path().join("list.yaml"), "{models: []}").unwrap();
         let expected = [
             "no parameter leaves",

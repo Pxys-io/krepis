@@ -22,6 +22,9 @@ pub const USAGE_HEADER: &str = "krepis-plan-usage";
 pub const CALLER_HEADER: &str = "krepis-caller";
 pub const PLAN_HEADER: &str = "krepis-plan";
 
+/// What a keyword's name ends with when a plan serves it.
+const PLAN_MODEL: &str = "-plan";
+
 /// The part of the model list that the gateway needs.
 #[derive(Deserialize)]
 pub struct List {
@@ -33,6 +36,7 @@ pub struct List {
 #[derive(Deserialize)]
 struct Row {
     id: String,
+    name: String,
     model: String,
     status: String,
     upstream_host: Option<String>,
@@ -73,6 +77,7 @@ struct Keyword {
 #[derive(Deserialize)]
 struct Version {
     model: String,
+    offered_as: String,
     until: Option<Value>,
 }
 
@@ -84,10 +89,19 @@ impl List {
         serde_json::from_value(list).told("the model list has a field that is missing or of another kind")
     }
 
-    /// The version of a keyword that runs now, as its maker names it.
-    fn version(&self, keyword: &str) -> Option<&str> {
-        let mut versions = self.keywords.get(keyword)?.versions.iter();
-        versions.find(|v| v.until.is_none()).map(|v| maker_name(&v.model))
+    /// The version of a keyword that runs now.
+    fn version(&self, keyword: &str) -> Option<&Version> {
+        self.keywords.get(keyword)?.versions.iter().find(|v| v.until.is_none())
+    }
+
+    /// What a program reads of a model in the router's list. A name that stays while the version changes is one that a person
+    /// may choose, so only that has a description, which is the version.
+    fn offer(&self, id: &str, name: &str, mode: &str) -> Value {
+        let mut out = json!({"id": id, "object": "model", "display_name": name, "mode": mode});
+        if let Some(version) = self.version(id.strip_suffix(PLAN_MODEL).unwrap_or(id)) {
+            out["description"] = version.offered_as.rsplit('/').next().into();
+        }
+        out
     }
 }
 
@@ -124,7 +138,7 @@ pub fn token_file(directory: &Path, host: &str) -> String {
 
 /// `secrets` by the name of their parameter. A caller without one is not let in, and a provider without one serves nothing.
 pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) -> Result<Value> {
-    let (mut models, offered) = plan_models(config, list)?;
+    let (mut models, mut offered) = plan_models(config, list)?;
     let mut prices = Map::new();
     let mut served = BTreeSet::new();
     let mut active = BTreeSet::new();
@@ -145,6 +159,13 @@ pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) 
             continue;
         };
         models.push(model_by_key(config, row, host, provider, secret));
+        // Some of OpenAI's models use tools only over its Responses API, so a program has to know.
+        let mode = if maker_name(&row.model) == row.model {
+            "chat"
+        } else {
+            "responses"
+        };
+        offered.push(list.offer(&row.id, &row.name, mode));
         served.insert(&row.id);
         let of_kind = prices
             .entry(catalog(provider.kind))
@@ -164,6 +185,7 @@ pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) 
             .collect();
         if !targets.is_empty() {
             groups.push(json!({"name": name, "routing": {"failover": {"targets": targets}}}));
+            offered.push(list.offer(name, name, "chat"));
         }
     }
     let mut out: Value = serde_json::to_value(&config.agentgateway).told("agentgateway")?;
@@ -190,27 +212,28 @@ pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) 
             "includeRequestHeaders": told,
             "includeRequestBody": {"maxRequestBytes": LARGEST_REQUEST}, "policies": {"http": {"requestTimeout": "5m"}},
             "failureMode": {"denyWithStatus": 503}},
-        "transformations": {"response": {"set": {
-            USAGE_HEADER: on_the_list(&format!(r#"request.headers["{USAGE_HEADER}"]"#)),
-            "krepis-plan-models": on_the_list(&Value::from(Value::Object(offered).to_string()).to_string()),
-        }}},
     });
     let plans = config.plans.values().filter(|plan| plan.kind == Kind::Openai);
-    let lists: Result<Vec<_>> = plans.map(|plan| codex_list(plan, &policies)).collect();
-    object.insert("routes".into(), lists?.into());
+    let mut lists: Vec<_> = plans.map(|plan| codex_list(plan, &policies)).collect::<Result<_>>()?;
+    lists.push(own_list(offered, &policies));
+    object.insert("routes".into(), lists.into());
     let llm = json!({"models": models, "virtualModels": groups, "policies": policies});
     object.insert("llm".into(), llm);
     Ok(out)
 }
 
-/// A header on the model list only, which a program reads before it starts.
-fn on_the_list(value: &str) -> String {
-    format!(r#"request.path.endsWith("/v1/models") ? {value} : null"#)
+/// The list that a program reads before it starts. agentgateway's own has only ids, and none of a plan's models.
+fn own_list(offered: Vec<Value>, policies: &Value) -> Value {
+    json!({"gateways": ["default"], "matches": [{"path": {"exact": "/v1/models"}, "method": "GET"}],
+        "policies": {"apiKey": policies["apiKey"], "extAuthz": policies["extAuthz"],
+            "directResponse": {"status": 200, "body": json!({"object": "list", "data": offered}).to_string()},
+            "transformations": {"response": {"set": {"content-type": r#""application/json""#,
+                USAGE_HEADER: format!(r#"request.headers["{USAGE_HEADER}"]"#)}}}}})
 }
 
-/// The models of the plans, and what each plan has by keyword.
-fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Map<String, Value>)> {
-    let (mut models, mut offered) = (Vec::new(), Map::new());
+/// The models of the plans, and what the list says of each. A plan's program asks for a model by its maker's name.
+fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Vec<Value>)> {
+    let (mut models, mut offered) = (Vec::new(), Vec::new());
     for (name, plan) in &config.plans {
         if !plan
             .sign_in
@@ -222,10 +245,18 @@ fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Map<String, 
             ));
         }
         for keyword in &plan.keywords {
-            let model = list
+            let version = list
                 .version(keyword)
                 .told("a plan has a keyword that the model list doesn't")?;
-            offered.insert(format!("{keyword}-plan"), json!({"mode": name, "model": model}));
+            let row = list.models.iter().find(|row| row.id == *keyword);
+            let title = row.map_or(keyword.as_str(), |row| row.name.split(" (").next().unwrap_or(&row.name));
+            let mut offer = list.offer(
+                &format!("{keyword}{PLAN_MODEL}"),
+                &format!("{title} (subscription)"),
+                name,
+            );
+            offer["model"] = maker_name(&version.model).into();
+            offered.push(offer);
         }
         // Each maker's program calls models of its own choice too, so a plan has all of them.
         models.push(plan_model(plan));
@@ -383,11 +414,11 @@ mod tests {
 defaults: &defaults {status: active, params: {store: false}}
 openai: &openai {<<: *defaults, upstream_host: api.openai.com, cost_per_1m_input: 1, cost_per_1m_output: 2}
 models:
-- {<<: *openai, id: gpt-old-name, model: responses/gpt-sol-1}
-- {<<: *openai, id: gpt-sol-1, model: responses/gpt-sol-1}
-- {<<: *openai, id: gpt-gone, model: responses/gpt-gone, status: retired}
+- {<<: *openai, id: gpt-old-name, name: Old, model: responses/gpt-sol-1}
+- {<<: *openai, id: gpt-sol, name: GPT Sol (by key), model: responses/gpt-sol-1}
+- {<<: *openai, id: gpt-gone, name: Gone, model: responses/gpt-gone, status: retired}
 keywords:
-  gpt-sol: {versions: [{model: responses/gpt-sol-0, until: 2028-01-01}, {model: responses/gpt-sol-1}]}
+  gpt-sol: {versions: [{model: responses/gpt-sol-0, offered_as: maker/gpt-sol.0, until: 2028-01-01}, {model: responses/gpt-sol-1, offered_as: maker/gpt-sol.1}]}
 model_groups: {low: [gpt-gone, gpt-old-name]}
 "#;
     const CONFIG: &str = r#"
@@ -436,7 +467,7 @@ sign_in = "ey"
         assert!(require.starts_with(
             r#"["codex","@example/codex-starter/"].exists(name, request.headers["user-agent"].startsWith(name))"#
         ));
-        for model in [named(&settings, "gpt-sol-1")[0], named(&settings, "gpt-old-name")[0]] {
+        for model in [named(&settings, "gpt-sol")[0], named(&settings, "gpt-old-name")[0]] {
             assert_eq!(
                 model["authorization"]["rules"][0]["deny"],
                 r#""x-litellm-api-key" in request.headers && "authorization" in request.headers"#
@@ -455,6 +486,25 @@ sign_in = "ey"
             json!([KEY_HEADER, USAGE_HEADER])
         );
         assert_eq!(list["backends"][0]["host"], "plan.example:443");
+    }
+
+    #[test]
+    fn a_program_learns_from_the_list_how_to_reach_each_model() {
+        let settings = all();
+        let route = &settings["routes"][1];
+        assert_eq!(route["policies"]["apiKey"], settings["llm"]["policies"]["apiKey"]);
+        let list: Value = serde_json::from_str(route["policies"]["directResponse"]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            list["data"],
+            json!([
+                {"id": "gpt-sol-plan", "object": "model", "display_name": "GPT Sol (subscription)", "description": "gpt-sol.1",
+                    "mode": "a-plan", "model": "gpt-sol-1"},
+                {"id": "gpt-old-name", "object": "model", "display_name": "Old", "mode": "responses"},
+                {"id": "gpt-sol", "object": "model", "display_name": "GPT Sol (by key)", "description": "gpt-sol.1",
+                    "mode": "responses"},
+                {"id": "low", "object": "model", "display_name": "low", "mode": "chat"},
+            ])
+        );
     }
 
     #[test]
@@ -490,7 +540,7 @@ sign_in = "ey"
             ("[gpt-gone, gpt-old-name]", "[gpt-planted, gpt-old-name]"),
             ("[gpt-gone, gpt-old-name]", "[gpt-gone]"),
             ("api.openai.com, cost", "planted, cost"),
-            ("id: gpt-old-name", "id: gpt-sol-1"),
+            ("id: gpt-old-name", "id: gpt-sol"),
         ] {
             let told = rendered(&LIST.replace(right, wrong), &["openai"])
                 .err()

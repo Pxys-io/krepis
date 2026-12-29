@@ -8,7 +8,7 @@ What [agentgateway](https://agentgateway.dev) lacks for our next model router. I
 | `src/rules.rs` | the rules for it: those of [Kingfisher](https://github.com/mongodb/kingfisher), of gitleaks and ours |
 | `src/serve.rs` | answers agentgateway over HTTP |
 | `src/alert.rs` | tells whoever runs the router which program sent a secret, once for each program and rule, through `krepis.alerts` |
-| `src/plan.rs` | says of each subscription whether new work may start on it, and refuses it while it may not, for every caller alike. It says so too in the header `krepis-plan-usage` of `/v1/models`. `krepis-plan-models` beside it names what each has. The rule is in the config; `Usage` in `src/config.rs` explains it |
+| `src/plan.rs` | says of each subscription whether new work may start on it, and refuses it while it may not, for every caller alike. It says so too in the header `krepis-plan-usage` of `/v1/models`. The list itself names each model that a plan has, as its maker calls it. The rule is in the config; `Usage` in `src/config.rs` explains it |
 | `src/settings.rs`, `src/config.rs` | writes agentgateway's settings from the model list, the callers, the providers and the plans |
 | `src/upkeep.rs` | reads the keys once from AWS's parameter store. Every minute it reads the model list again, and gets a new token in time where a provider takes a proof of the server's role instead of a key. It reads the plans' use every five minutes |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
