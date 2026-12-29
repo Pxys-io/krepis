@@ -79,7 +79,7 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns } = {}) {
+async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns, usage } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -101,6 +101,7 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
   }));
   const server = createServer(async (request, response) => {
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    if (usage !== undefined) response.setHeader('krepis-plan-usage', typeof usage === 'string' ? usage : JSON.stringify(usage));
     if (request.url === '/v1/models') return json({ data: [{ id: model, mode: plan?.mode ?? 'claude-plan' }] });
     if (request.url === '/v1/model/info') {
       return json({ data: [{ model_name: model, litellm_params: { model: plan?.entry ?? 'anthropic/claude-plan/' + runs } }] });
@@ -186,6 +187,7 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
     withoutSecrets(seen.join('\n') + stderr + JSON.stringify(requests.map(({ body }) => body)));
   });
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  if (hello.error) return { hello, requests };
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
   const session = await call('session/new', {
     cwd, _meta: { krepis: { mode, externalTools, maxTurns }, ...meta },
@@ -388,3 +390,22 @@ test('keeps the sign-in that Codex renews, and says so when it cannot be renewed
   const ended = await fixture(t, { plan: codex, statuses: [401], renewed: 401 });
   assert.equal((await ended.prompt()).error?.code, -32000);
 });
+
+for (const [says, plan, usage, code, until] of [
+  ['the use is below the line', codex, { 'chatgpt-plan': { open: true } }],
+  ['the line is reached', codex, { 'chatgpt-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003, '2100-01-01T00:00:00.000Z'],
+  ['the line is reached on a Claude plan', undefined, { 'claude-plan': { open: false, resets_at: '2100-01-01T00:00:00Z' } }, -32003, '2100-01-01T00:00:00.000Z'],
+  ['the line is reached, until nobody knows when', codex, { 'chatgpt-plan': { open: false, resets_at: null } }, -32003],
+  ['the use is unknown', codex, { 'chatgpt-plan': { open: null } }, -32005],
+  ['the answer is not a yes', codex, { 'chatgpt-plan': { open: 'false' } }, -32005],
+  ['the answer is empty', codex, null, -32005],
+  ['the answer is cut off', codex, '{"chatgpt-plan": {"open": tr', -32005],
+  ['it has a line, but not for this plan', codex, { 'claude-plan': { open: true } }, -32005],
+]) {
+  test('starts only as the router allows: ' + says, async (t) => {
+    const { hello, requests } = await fixture(t, { plan, usage });
+    assert.equal(hello?.error.code, code);
+    assert.equal(hello?.error.data.resetsAt, until);
+    assert.deepEqual(requests, []);
+  });
+}

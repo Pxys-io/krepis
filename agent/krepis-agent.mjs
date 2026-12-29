@@ -183,13 +183,15 @@ function fail(id, code, resetsAt) {
   });
 }
 
+const isoTime = (time) => (Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined);
+
 function resetTime(headers) {
   const reset = headers['anthropic-ratelimit-unified-reset'] ?? headers['anthropic-ratelimit-requests-reset'];
   const retry = headers['retry-after'];
   const time = reset
     ? (/^\d+$/.test(reset) ? Number(reset) * 1000 : Date.parse(reset))
     : (/^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry));
-  return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : undefined;
+  return isoTime(time);
 }
 
 const isDown = (status) => status === 408 || status >= 500;
@@ -219,18 +221,32 @@ async function read(router, path) {
     }));
     // The table of codes is for a model's answers. A router without this list is a wrong address.
     if (!response.ok) throw codes[response.status] ?? (isDown(response.status) ? -32005 : -32000);
-    return (await response.json()).data;
+    return { rows: (await response.json()).data, usage: response.headers.get('krepis-plan-usage') };
   } catch (error) {
     throw typeof error === 'number' ? error : error instanceof SyntaxError ? -32000 : -32005;
   }
 }
 
+/** Whether a new task may start on a plan, from the router's header. A router without a line for its plans has no header. */
+function mayStart(usage, mode) {
+  if (usage === null) return;
+  let said;
+  try {
+    said = JSON.parse(usage)?.[mode];
+  } catch {
+    // Unknown, like a plan that it does not name.
+  }
+  if (said?.open === true) return;
+  throw said?.open === false ? { code: -32003, resetsAt: isoTime(Date.parse(said.resets_at)) } : -32005;
+}
+
 async function discover(router) {
-  const listed = await read(router, '/v1/models');
+  const { rows: listed, usage } = await read(router, '/v1/models');
   const { mode } = listed?.find((row) => row.id === model) ?? {};
   if (!Object.hasOwn(plans, mode)) throw -32602;
   plan = plans[mode];
-  const info = await read(router, '/v1/model/info');
+  mayStart(usage, mode);
+  const { rows: info } = await read(router, '/v1/model/info');
   const versions = new Set(info?.filter((row) => row.model_name === model)
     .map((row) => row.litellm_params?.model));
   const [entry] = versions;
@@ -417,7 +433,7 @@ async function connect(router, version) {
           const reset = Date.parse(message.error.data?.resetsAt);
           fail(message.id, Object.hasOwn(messages, code) ? code : code === -32600 ? -32602
             : plan.errors(message.error.data) ?? -32000,
-            Number.isFinite(reset) ? new Date(reset).toISOString() : undefined);
+            isoTime(reset));
           return;
         }
         if (message.result) {
@@ -531,12 +547,12 @@ try {
   if (!plan.signedIn()) throw -32000;
   setup = { router, version };
 } catch (error) {
-  const code = typeof error === 'number' ? error : -32000;
+  const { code, resetsAt } = typeof error === 'number' ? { code: error } : error.code < 0 ? error : { code: -32000 };
   // A client must be able to distinguish a failed setup from a crashed transport.
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     try {
       const { id } = JSON.parse(line);
-      if (id !== undefined) fail(id, code);
+      if (id !== undefined) fail(id, code, resetsAt);
     } catch {
       fail(null, -32602);
     }
