@@ -270,14 +270,19 @@ test('Claude Code tells new work from a helper, a subagent and a shortened conve
     externalTools: false,
     tool(request) {
       if (of(request) !== 'main' || ++main > 2) return events;
-      if (main === 1) return uses({ name: 'Agent', input: { description: 'Look', prompt: 'Look', subagent_type: 'general-purpose' } });
+      if (main === 1) return uses({ name: 'Agent', input: { description: 'Look', prompt: 'Task of the subagent', subagent_type: 'general-purpose' } });
       // So long that Claude Code shortens the conversation before it goes on.
       return JSON.parse(JSON.stringify(uses({ name: 'Read', input: { file_path: '/etc/hostname' } }))
         .replaceAll('"input_tokens":12', '"input_tokens":990000').replace('toolu_example', 'toolu_second'));
     },
   });
   assert.equal((await prompt()).result?.stopReason, 'end_turn');
-  assert.deepEqual([...new Set(requests.map(of))].sort(), ['auxiliary', 'compaction', 'main', 'subagent']);
+  // What each request is, by what stands in it.
+  const kind = ({ body }) => body.model !== version ? 'auxiliary'
+    : /<summary>/.test(JSON.stringify(body.messages.at(-1))) ? 'compaction'
+    : JSON.stringify(body.messages[0]).includes('Task of the subagent') ? 'subagent' : 'main';
+  assert.deepEqual(requests.map(of), requests.map(kind));
+  assert.deepEqual([...new Set(requests.map(kind))].sort(), ['auxiliary', 'compaction', 'main', 'subagent']);
   // A shortened conversation can start without an answer of the model's, as new work does.
   const starts = requests.filter((request) => of(request) === 'main' && request.body.messages.every(({ role }) => role !== 'assistant'));
   assert.deepEqual(starts.map(({ headers }) => headers['x-claude-code-context-compacted']), [undefined, 'auto']);
