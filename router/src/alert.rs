@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const AGAIN: Duration = Duration::from_secs(24 * 3600);
+const AGAIN: Duration = Duration::from_secs(3600);
 /// The same news goes out once in seven days. `krepis.alerts` keeps count, so that a restart doesn't repeat it.
 const QUIET_MINUTES: &str = "10080";
 
