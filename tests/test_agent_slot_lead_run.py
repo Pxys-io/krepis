@@ -100,7 +100,7 @@ def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder: Path) ->
     started, failed = lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: calls.append(argv) or done(argv),
                                       swap_root=folder.parent / "swap")
     assert (started, failed) == ([FIRE], ["start_name_refused"])
-    assert calls == [["systemctl", "start", "--no-block", f"agent-lead-run-{FIRE}@{AGENT}.service"]]
+    assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{FIRE}.service"]]
     assert (folder / f"claimed-{FIRE}.json").exists()
     assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv), swap_root=folder.parent / "swap") == ([], ["start_name_refused"])
 

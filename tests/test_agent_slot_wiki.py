@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from krepis.agent_slot import context, lead, live, render, secret_files, wiki
-from krepis.agent_slot.settings import Settings, WikiSettings
+from krepis.agent_slot.settings import OwnPageSettings, Settings, WikiSettings
 from krepis.unit_memory import Memory
 
 AGENT = "assistant"
@@ -40,7 +40,7 @@ def setup(tmp_path, monkeypatch):
     return settings, deployment, config, mounts
 
 
-def runner(config, mounts, codes=None, finished=None, errors=None):
+def runner(config, mounts, codes=None, finished=None, errors=None, pushed=""):
     """A podman stand-in: the live container's mounts, then each step's exit code; it records what each step saw."""
     binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
                         {"Destination": "/etc/agent/config.json", "Source": str(config), "RW": False},
@@ -62,7 +62,8 @@ def runner(config, mounts, codes=None, finished=None, errors=None):
         seen[name] = sorted(os.listdir(directory))
         code = (codes or {}).get(name, 0)
         out = {"consolidate": json.dumps(line) + "\n",
-               "publish": json.dumps({"event": "reports_publish_finished", "published": 2}) + "\n"}.get(name, "")
+               "publish": json.dumps({"event": "reports_publish_finished", "published": 2}) + "\n",
+               "push": pushed}.get(name, "")
         return subprocess.CompletedProcess(argv, code, out, (errors or {}).get(name, ""))
     return calls, seen, command
 
@@ -100,9 +101,9 @@ def test_the_deploy_key_reaches_only_the_git_steps_never_the_step_that_calls_the
     calls, seen, command = runner(config, mounts)
     status, line, published = go(setup, command)
     assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
-    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "consolidate": ["ROUTER_KEY"],
+    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "refresh": [], "consolidate": ["ROUTER_KEY"],
                     "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
-    sync, merge, push = runs(calls)
+    sync, _, merge, push = runs(calls)
     assert sync[sync.index("sha256:abc") + 3:] == ["sync", wiki.KEY_REPO_MOUNT, WIKI.remote]
     assert merge[-6:] == ["wiki", "consolidate", "--config", "/etc/agent/config.json", "--run-id",
                           "2026-12-27T09:23:00Z"]
@@ -146,7 +147,7 @@ def test_a_failed_consolidation_still_pushes_what_the_mirror_already_holds(setup
     calls, _, command = runner(config, mounts, codes={"consolidate": 1}, finished={"status": "failed"})
     status, line, _ = go(setup, command)
     assert (status, line["reason"], line["agens"]["status"]) == (1, "wiki_consolidate_failed", "failed")
-    assert len(runs(calls)) == 3
+    assert len(runs(calls)) == 4
 
 
 def test_notes_waiting_past_the_limit_turn_the_record_to_attention_and_page(setup):
@@ -168,33 +169,103 @@ def test_a_working_copy_or_inbox_outside_the_state_folder_or_in_the_mirror_is_re
         wiki.wiki_paths({"wiki": paths}, "/var/lib/agent")
 
 
-def test_reports_publish_every_hour_with_no_credentials_and_an_hour_with_nothing_to_do_starts_no_container(setup):
+def test_reports_publish_every_hour_with_no_credentials(setup):
     """Reports linked in Slack must resolve within the hour; the publish step never holds the router or deploy key."""
     _, _, config, mounts = setup
-    calls, _, command = runner(config, mounts)
-    assert go(setup, command, hour=10)[:2] == (0, {"event": "agent_wiki", "agent": AGENT,
-                                                   "check_id": wiki.check_id(AGENT), "outcome": "skipped"})
-    assert runs(calls) == []
     config.write_text(json.dumps({"wiki": {"repo_path": "/var/lib/agent/wiki", "inbox_path": "/var/lib/agent/notes"},
                                   "reports": {"outbox_path": "/var/lib/agent/reports-outbox"}}))
     calls, seen, command = runner(config, mounts)
     status, line, published = go(setup, command, hour=10)
-    assert (status, line["mode"], line["published"], published) == (0, "reports", 2, [])
-    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "publish": [], "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
-    assert runs(calls)[1][-6:-2] == ["wiki", "publish-reports", "--config", "/etc/agent/config.json"]
+    assert (status, line["mode"], line["published"], published) == (0, "hourly", 2, [])
+    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "refresh": [], "publish": [],
+                    "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
+    assert runs(calls)[2][-6:-2] == ["wiki", "publish-reports", "--config", "/etc/agent/config.json"]
     # In the consolidation hour both run, publish first; a failed publish still lets the push carry what is ready.
     calls, seen, command = runner(config, mounts, codes={"publish": 1})
     status, line, _ = go(setup, command)
-    assert (status, line["reason"], list(seen)) == (1, "wiki_publish_failed", ["sync", "publish", "consolidate", "push"])
+    assert (status, line["reason"], list(seen)) == (
+        1, "wiki_publish_failed", ["sync", "refresh", "publish", "consolidate", "push"])
+
+
+@pytest.fixture
+def paged(setup):
+    """An agent that keeps a page of its own."""
+    settings, deployment, config, mounts = setup
+    config.write_text(json.dumps({"wiki": {"repo_path": "/var/lib/agent/wiki", "inbox_path": "/var/lib/agent/notes",
+                                           "secret_scan_config": "/etc/agent/role/rules.toml"},
+                                  "bash": {"workdir": "/var/lib/agent/work"}}))
+    own = deployment.wiki.model_copy(update={"own_page": OwnPageSettings(stale_after_days=8)})
+    return settings, deployment.model_copy(update={"wiki": own}), config, mounts
+
+
+def test_an_own_page_is_published_without_a_credential_and_a_refused_one_pages_by_its_own_name(paged):
+    calls, seen, command = runner(*paged[2:], codes={"page": 1})
+    status, line, _ = go(paged, command, hour=10)
+    assert (status, line["reason"], seen["page"]) == (1, "wiki_page_refused", [])
+    page = next(argv for argv in runs(calls) if "publish-expert" in argv)
+    assert page[page.index(wiki.SEND) + 2] == f"/var/lib/agent/work/{wiki.PAGE}"
+
+
+@pytest.mark.parametrize("step", ["refresh", "page"])
+def test_a_step_that_hangs_still_lets_the_push_send_what_an_earlier_run_left_behind(paged, step):
+    calls, _, inner = runner(*paged[2:])
+
+    def command(argv, *, timeout):
+        done = inner(argv, timeout=timeout)
+        if f"--name=agent-wiki-{AGENT}-{step}" in argv:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return done
+    status, line, _ = go(paged, command, hour=10)
+    assert (status, line["reason"], line["exit_code"]) == (
+        1, {"refresh": "wiki_refresh_failed", "page": "wiki_page_refused"}[step], 124)
+    assert wiki.PUSH in runs(calls)[-1]
+
+
+@pytest.mark.parametrize(("pushed", "fresh"), [
+    ("", False), ("2026-12-19\n", True), ("2026-12-18\n", False), ("2027-06-01\n", False), ("2026-12-28\n", True)])
+def test_an_own_page_not_refreshed_in_time_turns_the_night_s_record_to_attention(paged, pushed, fresh):
+    """A job that runs well but leaves no page would otherwise read as healthy for ever."""
+    _, _, command = runner(*paged[2:], pushed=pushed)
+    status, line, stored = go(paged, command)
+    assert (status, line.get("reason"), stored) == (
+        int(not fresh), None if fresh else "wiki_page_stale", [{"status": "ok" if fresh else "attention"}])
+
+
+def test_an_own_page_is_published_until_the_wiki_has_it_and_never_over_a_person_s_edit(tmp_path):
+    """Real git: published again every hour, an old file would undo a person's edit of the page."""
+    page, repo, own = tmp_path / "index.md", tmp_path / "wiki", "experts/gen/index.md"
+
+    def git(*argv):
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x@example.com", *argv], check=True)
+
+    def send(text, script="exit 7"):
+        page.write_text(text)
+        return subprocess.run(["sh", "-c", wiki.SEND, "page", str(page), str(repo / ".git"), own, "sh", "-c", script,
+                               "agens"], check=False).returncode
+
+    (repo / own).parent.mkdir(parents=True)
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "one")
+    assert subprocess.run(["sh", "-c", wiki.SEND, "page", str(page), str(repo / ".git"), own, "false"],
+                          check=False).returncode == 0  # no page waits
+    first = "# Gen\nLast checked: 2026-12-29\n"
+    assert [send(first), send(first), send("")] == [7, 7, 7]  # refused, or lost before the push, it is tried again
+    (repo / own).write_text(first + "A person's edit\n")
+    git("add", ".")
+    git("commit", "-qm", "two")
+    assert send(first) == 0
+    assert send("# Gen\nNo date\n") == 7  # Agens refuses it, so the run fails
+    # Agens gets the text that was compared, whatever the agent writes meanwhile.
+    assert send("# Gen\nLast checked: 2027-01-01\n", f'printf old > {page}; grep -q 2027-01-01 "$2"') == 0
 
 
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
     units = dict(render.wiki_units(53, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
                                    path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
                                    limits=Memory(high="96M", max="128M")))
-    service, timer = units["agent-wiki@.service"], units["agent-wiki@.timer"]
-    assert "-m krepis.agent_slot.wiki --config /etc/x.yaml --agent %i --cleanup" in service
-    assert "/usr/bin/page wiki --config /etc/x.yaml --agent %i" in service
+    service, timer = units[f"agent-wiki-{AGENT}.service"], units[f"agent-wiki-{AGENT}.timer"]
+    assert f"-m krepis.agent_slot.wiki --config /etc/x.yaml --agent {AGENT} --cleanup" in service
+    assert f"/usr/bin/page wiki --config /etc/x.yaml --agent {AGENT}" in service
     assert f"TimeoutStartSec={wiki.UNIT_LIMIT_S}" in service and "OnCalendar=*-*-* *:53:00 UTC" in timer
 
 
@@ -237,7 +308,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     for hook in ("pre-push", "reference-transaction", "post-update"):
         (mirror / "hooks" / hook).write_text(f"#!/bin/sh\ntouch {marker}\n")
         (mirror / "hooks" / hook).chmod(0o755)
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "experts/gen/index.md") == 0
     assert git("--git-dir", str(remote), "log", "--format=%s", "main").split() == ["two", "one"]
     assert not marker.exists()
     # Another agent pushes to the same wiki between this agent's sync and push: the push merges the two and goes out,
@@ -251,12 +322,22 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     git("-C", str(work), "add", ".")
     git("-C", str(work), *who, "commit", "-qm", "mine")
     git("-C", str(work), "push", "-q", "origin", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "experts/gen/index.md") == 0
     assert set(git("--git-dir", str(remote), "log", "--format=%s", "main").splitlines()) == {
         "Merge the wiki's main", "mine", "other", "two", "one"}
     assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     assert git("--git-dir", str(mirror), "rev-parse", "main") == git("--git-dir", str(remote), "rev-parse", "main")
+    # The push says how old the agent's own page in the wiki is.
+    git("-C", str(seed), "pull", "-q")
+    (seed / "experts" / "gen").mkdir(parents=True)
+    (seed / "experts" / "gen" / "index.md").write_text("# Gen\nLast checked: 2026-12-29\n")
+    git("-C", str(seed), "add", ".")
+    git("-C", str(seed), *who, "commit", "-qm", "page")
+    git("-C", str(seed), "push", "-q", "origin", "main")
+    done = subprocess.run(["sh", "-c", wiki.PUSH, "push", str(key), str(mirror), str(remote), "experts/gen/index.md"],
+                          check=True, capture_output=True, text=True)
+    assert done.stdout == "2026-12-29\n"
     # Edits on nearby lines, and the same item added once nested and once top level: both edits are kept, and a rerun
     # with the same tips changes nothing (a patch replay would drop one or fail the next run).
     git("-C", str(seed), "pull", "-q")
@@ -274,10 +355,10 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     (work / "list.md").write_text("a\nb\nc\n  - x\nd\n")
     git("-C", str(work), *who, "commit", "-qam", "ours near")
     git("-C", str(work), "push", "-q", "origin", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "experts/gen/index.md") == 0
     assert git("--git-dir", str(remote), "show", "main:list.md") == "a\n- x\nb\nc\n  - x\nd"
     tip = git("--git-dir", str(remote), "rev-parse", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "experts/gen/index.md") == 0
     assert git("--git-dir", str(remote), "rev-parse", "main") == tip
     assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
@@ -291,7 +372,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     (work / "index.md").write_text("ours\n")
     git("-C", str(work), *who, "commit", "-qam", "ours")
     git("-C", str(work), "push", "-q", "origin", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == wiki.DIVERGED
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "experts/gen/index.md") == wiki.DIVERGED
 
 
 @pytest.mark.parametrize("finished", [{"oldest_pending_seconds": "soon"}, {"oldest_pending_seconds": ...}])
