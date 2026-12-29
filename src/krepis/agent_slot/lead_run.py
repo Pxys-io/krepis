@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -188,6 +189,8 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
+            if match.group(1) == "outcome" and "proposal" in fields:
+                continue
             fields.pop("actions", None)
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
@@ -424,6 +427,304 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
         os.unlink(f"{fire}.json", dir_fd=folder)
     os.rename(f"claimed-{fire}.json", f"done-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
     return done
+
+
+#: An approved issue write the agent left in the run folder: `write-<proposal>.json`.
+WRITE = re.compile(r"write-([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\.json")
+#: Its claim, an atomic rename before the bot is asked, and a leftover to recover after a crash.
+CLAIM = re.compile(r"claimed-write-([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\.json")
+#: A write whose claim could not be taken, so the check fails instead of silently skipping it.
+WRITE_CLAIM_FAILED = "lead_write_claim_failed"
+
+
+def _write_tracks(config_source: Path | None) -> list[dict[str, object]]:
+    """The agent's listed tracks from its Agens config; unreadable or malformed config leaves writes pending."""
+    if config_source is None:
+        raise Refused("lead_config_refused")
+    try:
+        loaded = cast(object, json.loads(config_source.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        raise Refused("lead_config_refused") from None
+    if not isinstance(loaded, dict):
+        raise Refused("lead_config_refused")
+    leads = loaded.get("leads")
+    if not isinstance(leads, dict):
+        raise Refused("lead_config_refused")
+    raw = cast(dict[str, object], leads).get("tracks")
+    if not isinstance(raw, list):
+        raise Refused("lead_config_refused")
+    tracks: list[dict[str, object]] = []
+    for row in cast(list[object], raw):
+        if not isinstance(row, dict):
+            raise Refused("lead_config_refused")
+        tracks.append(cast(dict[str, object], row))
+    return tracks
+
+
+def _write_allowed(bot: LeadBot, tracks: list[dict[str, object]]) -> set[str]:
+    """The bot's lead repositories: every API track repository under its owner, matched by owner and name."""
+    allowed: set[str] = set()
+    for row in tracks:
+        if row.get("runner") != "api":
+            continue
+        raw = row.get("repo")
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        owner, sep, repo = name.partition("/")
+        if sep and owner == bot.owner and repo and "/" not in repo:
+            allowed.add(name)
+    return allowed
+
+
+def _checked_repo(raw: object, bot: LeadBot, allowed: set[str]) -> tuple[str, str]:
+    """The full repository name and the short name the bot takes; refuses anything outside the allowlist."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise Refused("lead_result_refused")
+    name = raw.strip()
+    if "/" in name:
+        if name.count("/") != 1:
+            raise Refused("lead_repo_refused")
+        owner, repo = name.split("/", 1)
+        if not owner or not repo or owner != bot.owner:
+            raise Refused("lead_repo_refused")
+        full = name
+    else:
+        repo = name
+        full = f"{bot.owner}/{repo}"
+    if full not in allowed:
+        raise Refused("lead_repo_refused")
+    return full, repo
+
+
+def _write_action(body: dict[str, object]) -> tuple[str, dict[str, object], object]:
+    """The bot command, its fields and any repository inside the write's one action object."""
+    raw_action = body.get("action")
+    if not isinstance(raw_action, dict):
+        raise Refused("lead_result_refused")
+    action = cast(dict[str, object], raw_action)
+    raw_name = action.get("action", action.get("kind"))
+    if not isinstance(raw_name, str):
+        raise Refused("lead_result_refused")
+    command = ACTIONS.get(raw_name, raw_name)
+    if command not in FIELDS:
+        raise Refused("lead_result_refused")
+    fields = {field: action[field] for field in FIELDS[command] if field in action}
+    return command, fields, action.get("repo")
+
+
+def _run_id(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    return str(value) if type(value) is int else ""
+
+
+def _answer_url(answer: dict[str, object], repo: str, request: dict[str, object]) -> str | None:
+    for key in ("url", "html_url"):
+        raw = answer.get(key)
+        if isinstance(raw, str) and raw:
+            return raw
+    raw_number = answer.get("number")
+    number = raw_number if type(raw_number) is int and raw_number > 0 else request.get("number")
+    if type(number) is int and number > 0:
+        return f"https://github.com/{repo}/issues/{number}"
+    return None
+
+
+def _write_outcome(folder: int, name: str, proposal: str, body: dict[str, object]) -> None:
+    agent_folder.write(folder, name, (json.dumps({"proposal": proposal, **body}) + "\n").encode())
+
+
+def _exists(folder: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise Refused("runs_folder_refused") from None
+    return True
+
+
+def _write_outcome_name(folder: int, proposal: str) -> str:
+    """The write's outcome file; a 16-hex proposal never overwrites a run's own outcome file."""
+    name = f"outcome-{proposal}.json"
+    if FIRE.fullmatch(proposal) is None or not _exists(folder, name):
+        return name
+    try:
+        existing = _object(folder, name, "lead_result_refused")
+    except Refused:
+        existing = {}
+    return name if existing.get("proposal") == proposal else f"outcome-~{proposal}.json"
+
+
+def _discard(folder: int, name: str) -> bool:
+    try:
+        os.unlink(name, dir_fd=folder)
+        return True
+    except FileNotFoundError:
+        return False
+    except IsADirectoryError:
+        try:
+            os.rmdir(name, dir_fd=folder)
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
+def _log_write(agent: str, proposal: str, repo: str, outcome: str, run_id: str,
+               reason: str | None = None) -> dict[str, object]:
+    record: dict[str, object] = {
+        "event": "agent_write", "agent": agent, "proposal": proposal, "repo": repo,
+        "outcome": outcome, "run_id": run_id,
+    }
+    if reason is not None:
+        record["reason"] = reason
+    print(json.dumps(record, sort_keys=True), flush=True)
+    return record
+
+
+def apply_writes(folder: Path, agent: str, config_source: Path | None = None, bot: LeadBot | None = None,
+                 ask: Ask | None = None, apply: str = "record") -> list[dict[str, object]]:
+    """Take each approved issue write file the agent left in the run folder, check its repository against the
+    agent's listed tracks, send its one action through the bot when `apply` is `apply`, and write
+    `outcome-<proposal>.json` for Agens. Returns one structured record per write."""
+    fd = opened(folder)
+    if fd is None:
+        return []
+    records: list[dict[str, object]] = []
+    try:
+        try:
+            names = sorted(os.listdir(fd))
+        except OSError:
+            raise Refused("runs_folder_refused") from None
+        claims: dict[str, str] = {}
+        pending: dict[str, str] = {}
+        for name in names:
+            match = CLAIM.fullmatch(name)
+            if match is not None:
+                claims[match.group(1)] = name
+                continue
+            match = WRITE.fullmatch(name)
+            if match is not None:
+                pending[match.group(1)] = name
+        if not claims and not pending:
+            return records
+        if apply not in ("record", "apply"):
+            raise Refused("lead_apply_refused")
+        if bot is None:
+            raise Refused("lead_bot_not_configured")
+        allowed = _write_allowed(bot, _write_tracks(config_source))
+        for proposal in sorted(set(claims) | set(pending)):
+            claim_name = claims.get(proposal)
+            pending_name = pending.get(proposal)
+            outcome_file = _write_outcome_name(fd, proposal)
+            if _exists(fd, outcome_file):
+                for name in (claim_name, pending_name):
+                    if name is not None:
+                        _discard(fd, name)
+                continue
+            if claim_name is not None and pending_name is not None:
+                try:
+                    mode = os.stat(claim_name, dir_fd=fd, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    claim_name = None
+                except OSError:
+                    records.append(_log_write(agent, proposal, "", "failed", "", WRITE_CLAIM_FAILED))
+                    continue
+                else:
+                    if not stat.S_ISREG(mode):
+                        records.append(_log_write(agent, proposal, "", "failed", "", WRITE_CLAIM_FAILED))
+                        continue
+            if claim_name is None:
+                assert pending_name is not None
+                claim_name = f"claimed-{pending_name}"
+                try:
+                    os.rename(pending_name, claim_name, src_dir_fd=fd, dst_dir_fd=fd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    records.append(_log_write(agent, proposal, "", "failed", "", WRITE_CLAIM_FAILED))
+                    continue
+            repo_log = ""
+            run_id = ""
+            outcome_name = "failed"
+            reason: str | None = None
+            url: str | None = None
+            try:
+                body = _object(fd, claim_name, "lead_result_refused")
+                raw_proposal = body.get("proposal")
+                if raw_proposal is not None and raw_proposal != proposal:
+                    raise Refused("lead_result_refused")
+                run_id = _run_id(body.get("run_id"))
+                command, fields, payload_repo = _write_action(body)
+                top_repo = body.get("repo")
+                raw_repo = top_repo if top_repo is not None else payload_repo
+                if isinstance(raw_repo, str) and raw_repo.strip():
+                    named = raw_repo.strip()
+                    repo_log = named if "/" in named else f"{bot.owner}/{named}"
+                if top_repo is not None and payload_repo is not None:
+                    full_a, short_a = _checked_repo(top_repo, bot, allowed)
+                    full_b, _ = _checked_repo(payload_repo, bot, allowed)
+                    if full_a != full_b:
+                        raise Refused("lead_repo_refused")
+                    full_repo, repo_short = full_a, short_a
+                else:
+                    full_repo, repo_short = _checked_repo(raw_repo, bot, allowed)
+                repo_log = full_repo
+                request: dict[str, object] = {"action": command, "repo": repo_short, **fields}
+                if apply == "record":
+                    outcome_name = "planned"
+                elif ask is None:
+                    raise Refused("lead_bot_not_configured")
+                else:
+                    try:
+                        raw_answer = cast(object, ask(request))
+                    except Exception:  # noqa: BLE001 - STS, Lambda and transport errors are one failure
+                        reason = f"bot_{command}_unanswered"
+                    else:
+                        if not isinstance(raw_answer, dict):
+                            reason = f"bot_{command}_refused"
+                        else:
+                            answer = cast(dict[str, object], raw_answer)
+                            if not run_id:
+                                run_id = _run_id(answer.get("run_id"))
+                            if answer.get("outcome") == "ok":
+                                url = _answer_url(answer, full_repo, request)
+                                if url is None:
+                                    reason = f"bot_{command}_no_url"
+                                else:
+                                    outcome_name = "done"
+                            else:
+                                raw_reason = answer.get("reason")
+                                reason = (raw_reason[:MAX_REASON] if isinstance(raw_reason, str) and raw_reason
+                                          else f"bot_{command}_refused")
+            except Refused as refused:
+                outcome_name = "failed"
+                reason = refused.code
+            except (OSError, ValueError):
+                outcome_name = "failed"
+                reason = "lead_result_refused"
+            outcome: dict[str, object] = {"outcome": outcome_name}
+            if outcome_name == "done":
+                assert url is not None
+                outcome["url"] = url
+            elif outcome_name == "failed":
+                reason = reason or "write_refused"
+                outcome["reason"] = reason
+            try:
+                _write_outcome(fd, outcome_file, proposal, outcome)
+            except OSError:
+                records.append(_log_write(agent, proposal, repo_log, "failed", run_id, "lead_outcome_write_failed"))
+                raise Refused("lead_outcome_write_failed", proposal=proposal) from None
+            _discard(fd, claim_name)
+            if pending_name is not None and pending_name != claim_name:
+                _discard(fd, pending_name)
+            records.append(_log_write(agent, proposal, repo_log, outcome_name, run_id, reason))
+    finally:
+        os.close(fd)
+    return records
 
 
 def bot_ask(bot: LeadBot, region: str, agent: str) -> Ask:

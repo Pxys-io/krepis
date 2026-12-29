@@ -216,6 +216,18 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         # exit: a failed read of a track never holds back an approved run.
         started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root))
         fields = {"runs_started": started}
+        # Approved issue writes the agent left are applied through the same bot path as a run's plan.
+        write_records: list[dict[str, object]] = []
+        write_error: lead_run.Refused | None = None
+        try:
+            write_records = lead_run.apply_writes(
+                runs, agent, config_source=Path(sources[deployment.config_target]), bot=leads.bot,
+                ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot),
+                apply=leads.apply)
+        except lead_run.Refused as refused:
+            write_error = refused
+        if write_records:
+            fields["writes"] = write_records
         # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
         try:
             published_runs(s3, settings, agent, leads.check_minutes, runs, now)
@@ -223,11 +235,19 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
             return failed(refused.code, **refused.detail, runs_started=started)
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             return failed("lead_ledger_publish_failed", error_type=type(error).__name__, runs_started=started)
+        if write_error is not None:
+            return failed(write_error.code, **write_error.detail, exit_code=result.returncode,
+                          agens=agens_line(result.stdout), agens_warnings=agens_warnings(result.stdout), **fields)
         if unstarted:
             # The check's own exit and Agens's lines stay on the line: a failed dispatch never hides why the check failed.
-            return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started,
+            return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200],
                           exit_code=result.returncode, agens=agens_line(result.stdout),
-                          agens_warnings=agens_warnings(result.stdout))
+                          agens_warnings=agens_warnings(result.stdout), **fields)
+        claim_failed = [r for r in write_records if r.get("reason") == lead_run.WRITE_CLAIM_FAILED]
+        if claim_failed:
+            return failed(lead_run.WRITE_CLAIM_FAILED,
+                          detail="; ".join(str(r.get("proposal")) for r in claim_failed)[:200],
+                          runs_started=started, writes=write_records)
     if result.returncode != 0:
         return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout), **fields)
