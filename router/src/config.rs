@@ -10,8 +10,6 @@ use ureq::http::Uri;
 pub struct Config {
     /// Where agentgateway asks for the scan of a request.
     pub scan: SocketAddr,
-    /// Where `krepis.scan_server` runs, which does that scan.
-    pub scan_server: SocketAddr,
     /// The model list.
     pub models: PathBuf,
     /// For settings.json, which holds the keys, and the tokens that it names. Nobody but agentgateway may read it.

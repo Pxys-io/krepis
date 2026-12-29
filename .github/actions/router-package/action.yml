@@ -5,7 +5,7 @@ inputs:
     description: The version it gets, without the v
     required: true
   lock:
-    description: The jobs-host.lock of that release, which has krepis and the installer. Without it, as in a pull request, only the program is locked.
+    description: The jobs-host.lock of that release, which has the installer. Without it, as in a pull request, only the program is locked.
     default: ""
 outputs:
   folder:

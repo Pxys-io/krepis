@@ -17,8 +17,8 @@ for wait in 45 45 45 45 45 45 stop; do
     if "$out/venv/bin/pip" install --quiet --no-deps --require-hashes -r "$out/here.lock"; then break; fi
     sleep "$wait"  # PyPI's servers show a new version at different times
 done
-if [ "$lock" != /dev/null ]; then "$out/venv/bin/python" -c 'import krepis.scan_server'; fi
-# Without a caller, a provider or a model to serve it asks for no key, so it runs here.
+# Without a caller, a provider or a model to serve it asks for no key, so it runs here. It is ready once it has
+# found a made-up secret.
 cat > "$out/models.yaml" <<EOF
 models: [{id: a, name: A, model: a, status: active, chaos_probe: true, cost_per_1m_input: 1, cost_per_1m_output: 1}]
 keywords: {}
@@ -26,12 +26,15 @@ model_groups: {low: [a]}
 EOF
 cat > "$out/check.toml" <<EOF
 scan = "127.0.0.1:0"
-scan_server = "127.0.0.1:1"
 models = "models.yaml"
 directory = "."
 agentgateway = {}
 callers = {}
 providers = {}
 EOF
-timeout 10 "$out/venv/bin/krepis-router" "$out/check.toml" > "$out/check.log" || true
-grep '"ready"' "$out/check.log"
+timeout 180 "$out/venv/bin/krepis-router" "$out/check.toml" > "$out/check.log" &
+until grep -F '"step":"ready"' "$out/check.log"; do
+    kill -0 $!  # it ended
+    sleep 1
+done
+kill $!
