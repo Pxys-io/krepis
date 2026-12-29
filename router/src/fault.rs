@@ -53,6 +53,14 @@ fn kind<E: Error + 'static>(error: &E) -> String {
         format!("YAML, line {}", e.location().map_or(0, |at| at.line()))
     } else if let Some(e) = any.downcast_ref::<toml::de::Error>() {
         format!("TOML, byte {}", e.span().map_or(0, |at| at.start))
+    } else if let Some(e) = any.downcast_ref::<ureq::Error>() {
+        match e {
+            ureq::Error::StatusCode(status) => format!("HTTP {status}"),
+            ureq::Error::Io(e) => kind(e),
+            ureq::Error::Json(e) => kind(e),
+            ureq::Error::Timeout(_) => "too slow".into(),
+            _ => "no connection".into(),
+        }
     } else {
         type_name::<E>().into()
     }

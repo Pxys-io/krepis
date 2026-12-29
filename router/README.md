@@ -8,7 +8,7 @@ What [agentgateway](https://agentgateway.dev) lacks for our next model router. I
 | `src/rules.rs` | the rules for it: those of [Kingfisher](https://github.com/mongodb/kingfisher), of gitleaks and ours |
 | `src/serve.rs` | answers agentgateway over Envoy's external processing protocol |
 | `src/settings.rs`, `src/config.rs` | writes agentgateway's settings from the model list, the callers, the providers and the plans |
-| `src/upkeep.rs` | reads the keys once from AWS's parameter store. Every minute it reads the model list again |
+| `src/upkeep.rs` | reads the keys once from AWS's parameter store. Every minute it reads the model list again, and gets a new token in time where a provider takes a proof of the server's role instead of a key |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
 
 A request in which no rule finds a secret goes on as it came. Any other is refused with 400, and the message names the rules. So is one whose body isn't JSON, one with too much to scan, or one whose scan takes longer than two minutes. The program never changes a request: a secret has to be taken out where it came from.

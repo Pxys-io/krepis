@@ -8,7 +8,10 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// A caller whose Authorization holds a plan's sign-in presents its key here. Anyone else presents it in Authorization.
 const KEY_HEADER: &str = "x-litellm-api-key";
@@ -108,6 +111,11 @@ fn merged(value: Value) -> Value {
     }
 }
 
+/// The file with the token of a provider that takes a sign-in instead of a key. It is renewed while the gateway runs.
+pub fn token_file(directory: &Path, host: &str) -> String {
+    directory.join(format!("{host}.token")).to_string_lossy().into_owned()
+}
+
 /// `secrets` by the name of their parameter. A caller without one is not let in, and a provider without one serves nothing.
 pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) -> Result<Value> {
     let (mut models, offered) = plan_models(config, list)?;
@@ -127,10 +135,10 @@ pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) 
         }
         let host = row.upstream_host.as_ref().ok_or_else(|| fault("no upstream_host"))?;
         let provider = config.providers.get(host).ok_or_else(|| fault("no provider"))?;
-        let Some(secret) = secrets.get(&provider.key) else {
+        let Some(secret) = provider.parameter().and_then(|name| secrets.get(name)) else {
             continue;
         };
-        models.push(model_by_key(row, provider, secret));
+        models.push(model_by_key(config, row, host, provider, secret));
         served.insert(&row.id);
         let of_kind = prices
             .entry(catalog(provider.kind))
@@ -256,13 +264,22 @@ fn no_other_key() -> Value {
     json!({"deny": r#""x-api-key" in request.headers"#})
 }
 
-fn model_by_key(row: &Row, provider: &Provider, secret: &str) -> Value {
+fn model_by_key(config: &Config, row: &Row, host: &str, provider: &Provider, secret: &str) -> Value {
     // With two credentials one is a plan's sign-in, whatever it looks like. That is never billed to a key of ours.
     let no_plan =
         json!({"deny": format!(r#""{KEY_HEADER}" in request.headers && "authorization" in request.headers"#)});
     let mut out = json!({"name": row.id, "provider": kind(provider.kind), "authorization": {"rules": [no_plan, no_other_key()]},
         "requestTransformation": {"remove": [KEY_HEADER]},
-        "params": {"model": maker_name(&row.model), "baseUrl": provider.address, "apiKey": secret}, "defaults": defaults(row, provider.kind)});
+        "params": {"model": maker_name(&row.model), "baseUrl": provider.address}, "defaults": defaults(row, provider.kind)});
+    if provider.sign_in.is_some() {
+        let file = json!({"file": token_file(&config.directory, host)});
+        out["auth"] =
+            json!({"key": {"value": file, "location": {"header": {"name": "authorization", "prefix": "Bearer "}}}});
+        out["requestTransformation"]["set"] = json!({"anthropic-beta":
+            r#""anthropic-beta" in request.headers ? request.headers["anthropic-beta"] + ",oauth-2025-04-20" : "oauth-2025-04-20""#});
+    } else {
+        out["params"]["apiKey"] = secret.into();
+    }
     if provider.kind == Kind::Anthropic {
         // Anthropic caches only what a request marks.
         out["promptCaching"] = json!({"cacheSystem": true, "cacheMessages": true});
