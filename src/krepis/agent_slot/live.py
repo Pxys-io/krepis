@@ -314,8 +314,10 @@ class BoxRuntime:
             raise swap.Refused("pinned Quadlet generator is not installed")
         first = self.first_install()
         image = str(record["image"])
-        ensure_image(record, self.run, settings=self.settings, ref=image)
         context.require_release(self.repo, str(record["ops_sha"]), self.settings.config_folder, release.id)
+        defaults = context.shared_defaults(self.settings.layout, self.settings.config_folder,
+                                           directory=release.directory, source=(self.repo, release.id))
+        ensure_image(record, self.run, settings=self.settings, ref=image)
         image_dir = swap.release_dir(self.root, f"rel:{record['inputs_sha256']}")
         image_dir.mkdir(exist_ok=True)
         staged = image_dir / "ctx"
@@ -323,14 +325,14 @@ class BoxRuntime:
             if old.exists():
                 shutil.rmtree(old)
         inputs = context.stage(self.repo, str(record["ops_sha"]), self.agent, staged, self.settings.layout,
-                               role=release.role, digest=str(record["image_digest"]))
+                               role=release.role, digest=str(record["image_digest"]), defaults=defaults)
         if inputs["agent_inputs_sha256"] != record["inputs_sha256"]:
             raise swap.Refused("slot inputs differ from the candidate source")
+        config = context.config_document((staged / "config.json").read_bytes())
         role = image_dir / "role"
         os.replace(staged / "role", role)
         shutil.rmtree(staged)
-        manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
-        config = cast(dict[str, object], json_document(context.show(self.repo, str(record["ops_sha"]), manifest.config).decode()))
+        manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout, defaults)
         if not isinstance(config.get("health_path"), str):
             raise swap.Refused("candidate config has no health_path")
         self.health_path = Path(cast(str, config["health_path"]))

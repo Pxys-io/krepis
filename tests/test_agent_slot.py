@@ -1332,7 +1332,7 @@ def test_proc_unmask_reaches_the_bench_and_the_live_unit_and_admits_only_podmans
                         image_spec=tmp_path / "image.json", proc_unmask=manifest.proc_unmask)
     assert "\nUnmask=/proc/acpi:/proc/sys\n" in unit
     # Without the key, both keep every default mask.
-    plain = slot.Slot(config="c", env={})
+    plain = slot.Slot(env={})
     assert not any(arg.startswith("--security-opt=unmask") for arg in slot.run_argv(PIN.reference, plain, tmp_path, agent=AGENT,
                                                             cgroup="/test", settings=settings))
     assert "Unmask=" not in live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1,

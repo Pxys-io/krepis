@@ -5,14 +5,17 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple, cast
 
+import yaml
 from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from krepis.strict_config import yaml_document
+from krepis.strict_config import json_document, yaml_document
 
 from .agent_folder import is_rows
 
@@ -60,7 +63,13 @@ def named(value: object, agent: str) -> object:
         return (value.replace("{agent}", agent).replace("{Agent}", agent.replace("-", " ").title())
                 .replace("{AGENT}", agent.replace("-", "_").upper()))
     if isinstance(value, dict):
-        return {named(key, agent): named(item, agent) for key, item in cast(dict[object, object], value).items()}
+        filled: dict[object, object] = {}
+        for key, item in cast(dict[object, object], value).items():
+            name = named(key, agent)
+            if name in filled:
+                raise ValueError("a mapping repeats a key after filling in the agent name")
+            filled[name] = named(item, agent)
+        return filled
     if isinstance(value, list):
         return [named(item, agent) for item in cast(list[object], value)]
     return value
@@ -75,10 +84,20 @@ def _merged(shared: object, own: object) -> object:
     return own
 
 
-def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str) -> dict[str, object]:
+def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str, *,
+                  manifest: bool = False) -> dict[str, object]:
     """One agent's settings: `shared` with its name filled in, then its `own`. Mappings merge, a list follows
     the shared list, and any other own value replaces the shared one."""
-    return cast(dict[str, object], _merged(named(shared, agent), own))
+    try:
+        filled = mapping(named(shared, agent), "defaults")
+        if manifest:
+            for section in ("slot", "live"):
+                block = filled.get(section)
+                if isinstance(block, dict) and "secrets" in block:
+                    raise ValueError("shared manifest defaults cannot supply slot.secrets or live.secrets")
+        return cast(dict[str, object], _merged(filled, own))
+    except RecursionError:
+        raise ValueError("defaults could not be expanded or merged (RecursionError)") from None
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -120,6 +139,75 @@ def show(repo: Path, commit: str, path: str) -> bytes:
     return body
 
 
+@dataclass(frozen=True)
+class Defaults:
+    manifest: dict[str, object] = field(default_factory=dict)
+    config: dict[str, object] = field(default_factory=dict)
+
+
+def config_document(body: bytes) -> dict[str, object]:
+    return _document(body, "agent config", json_format=True)
+
+
+def _document(body: bytes, where: str, *, json_format: bool = False) -> dict[str, object]:
+    try:
+        return mapping((json_document if json_format else yaml_document)(body.decode()), where)
+    except (ValueError, yaml.YAMLError, TypeError, AttributeError, RecursionError) as error:
+        raise ValueError(f"{where} could not be parsed ({type(error).__name__})") from None
+
+
+def _committed_default(repo: Path, tree: str, path: str) -> bytes | None:
+    try:
+        entry = git(repo, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", tree, "--", path)
+        if not entry:
+            return None
+        mode, kind, oid = entry.split(b"\t", 1)[0].split()
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            raise ValueError("expected a regular Git blob")
+        if int(git(repo, "cat-file", "-s", oid.decode())) > MAX_SOURCE:
+            raise ValueError("shared defaults exceed the source bound")
+        return git(repo, "cat-file", "blob", oid.decode())
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise ValueError(f"committed shared defaults could not be read ({type(error).__name__})") from None
+
+
+def shared_defaults(layout: Layout, product: str, *, directory: Path | None = None,
+                    source: tuple[Path, str] | None = None) -> Defaults | None:
+    """Beside the agents folder, or at the product root if that is the agents folder. Never search
+    outside the product or beside an individual agent's config. `source` names the product tree,
+    not HEAD; when checking a release copy, require the same files at the same paths."""
+    root = PurePosixPath(product)
+    agents = PurePosixPath(layout.agents_dir)
+    if not agents.is_relative_to(root):
+        return None
+    beside = agents.relative_to(root).parent
+
+    def read(name: str, *, json_format: bool = False) -> dict[str, object]:
+        path = relative((beside / name).as_posix())
+        committed = _committed_default(*source, path) if source is not None else None
+        body = committed
+        if directory is not None:
+            local = directory / path
+            try:
+                if local.resolve() != directory.resolve() / path or not stat.S_ISREG(local.lstat().st_mode):
+                    raise ValueError("expected a regular file inside the product")
+                with local.open("rb") as stream:
+                    body = stream.read(MAX_SOURCE + 1)
+            except FileNotFoundError:
+                body = None
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ValueError(f"{name} could not be read ({type(error).__name__})") from None
+            if source is not None and body != committed:
+                raise ValueError(f"{name} is missing from or differs in the release")
+        if body is None:
+            return {}
+        if len(body) > MAX_SOURCE:
+            raise ValueError(f"{name} exceeds the source bound")
+        return _document(body, name, json_format=json_format)
+
+    return Defaults(manifest=read("agent_defaults.yaml"), config=read("agens-defaults.json", json_format=True))
+
+
 #: The live unit's template (`live.quadlet`). It is part of every release id, so a krepis release that
 #: changes the unit's text is benched and promoted again on its own, with no input changed. Bump it
 #: with any change to that text: `test_live_unit_text_is_pinned_to_its_template_identity` fails until then.
@@ -132,15 +220,21 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
     return hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
-    if not AGENT.fullmatch(agent):
-        raise ValueError(f"agent name {agent!r} refused")
-    path = layout.manifest(agent)
-    raw = show(repo, commit, path)
-    doc = mapping(yaml_document(raw.decode()), path)
+def read_manifest(body: bytes, agent: str, layout: Layout, defaults: Defaults | None) -> dict[str, object]:
+    doc = _document(body, "agent.yaml")
     if doc.get("name") != agent:
-        raise ValueError(f"{path}: name must be {agent!r}")
-    return raw, with_defaults(layout.manifest_defaults, doc, agent)
+        raise ValueError("agent.yaml must name its agent")
+    # Both sets of defaults expand once, before merging, so an own key is never templated.
+    own = with_defaults(layout.manifest_defaults, doc, agent)
+    return with_defaults(defaults.manifest, own, agent, manifest=True) if defaults is not None else own
+
+
+def manifest_document(repo: Path, commit: str, agent: str, layout: Layout,
+                      defaults: Defaults | None = None) -> tuple[bytes, dict[str, object]]:
+    if not AGENT.fullmatch(agent):
+        raise ValueError("agent name refused")
+    raw = show(repo, commit, layout.manifest(agent))
+    return raw, read_manifest(raw, agent, layout, defaults)
 
 
 def policies_paths(doc: dict[str, object]) -> list[str]:
@@ -228,15 +322,31 @@ def report_rules(doc: dict[str, object]) -> str | None:
     return text(row, "rules", "live.reports")
 
 
-def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
+class _ManifestDumper(yaml.SafeDumper):
+    def ignore_aliases(self, data: object) -> bool:
+        # Anchor sharing is a source formatting choice, not an input to the agent.
+        return True
+
+
+def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes,
+             defaults: Defaults | None = None) -> dict[str, bytes]:
     """The bench and live inputs besides the image: the manifest, the committed runtime config and
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    raw, doc = manifest_document(repo, commit, agent, layout)
+    raw, doc = manifest_document(repo, commit, agent, layout, defaults)
     slot = mapping(doc.get("slot"), "slot")
-    own = {"agent.yaml": raw, "config.json": show(repo, commit, text(slot, "config", "slot"))}
-    if layout.manifest_defaults:
+    config = show(repo, commit, text(slot, "config", "slot"))
+    # Product-contained inputs have one representation, whether fully spelled out or factored.
+    # Older layouts whose agents live outside the product cannot use shared files; keep their byte identity.
+    if defaults is not None:
+        try:
+            raw = yaml.dump(doc, Dumper=_ManifestDumper, sort_keys=True).encode()  # noqa: S506 - a SafeDumper
+            config = json.dumps(with_defaults(defaults.config, config_document(config), agent), sort_keys=True).encode()
+        except (TypeError, ValueError, yaml.YAMLError, RecursionError) as error:
+            raise ValueError(f"agent inputs could not be staged ({type(error).__name__})") from None
+    own = {"agent.yaml": raw, "config.json": config}
+    if layout.manifest_defaults and defaults is None:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()
     if not role.strip():
         raise ValueError("the role brief is empty")
@@ -258,10 +368,10 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
 
 
 def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout, *, role: bytes,
-          digest: str) -> dict[str, str]:
+          digest: str, defaults: Defaults | None = None) -> dict[str, str]:
     """Write the inputs under `out` (files 0644, directories 0755, readable by the container's
     mapped user) and return their hash with the image digest: the release id."""
-    own = contexts(repo, commit, agent, layout, role=role)
+    own = contexts(repo, commit, agent, layout, role=role, defaults=defaults)
     out.mkdir(parents=True, exist_ok=True)
     for relative_name, body in own.items():
         target = out / relative_name
