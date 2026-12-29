@@ -145,10 +145,14 @@ def _release_updates(release_dir: Path, unit: str, uid: int, gid: int
     new_image = None
     if image is not None and "account" in image:
         account = image["account"]
-        if not isinstance(account, dict) or not isinstance(account.get("name"), str) or not account["name"]:
+        if not isinstance(account, dict):
             raise swap.Refused("release image.json has an invalid account")
-        if account.get("uid") != uid or account.get("gid") != gid:
-            new_image = {**image, "account": {**account, "uid": uid, "gid": gid}}
+        fields = cast(dict[str, object], account)
+        name = fields.get("name")
+        if not isinstance(name, str) or not name:
+            raise swap.Refused("release image.json has an invalid account")
+        if fields.get("uid") != uid or fields.get("gid") != gid:
+            new_image = {**image, "account": {**fields, "uid": uid, "gid": gid}}
     return new_unit, new_secrets, new_image
 
 
