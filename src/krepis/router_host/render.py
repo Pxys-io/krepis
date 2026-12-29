@@ -62,5 +62,4 @@ WantedBy=multi-user.target
 """
     units = Units(deployment.deploy, router.path)
     units.files[PROXY_UNIT] = proxy
-    units.deployer(unit.deploy_memory)
     units.write(directory)

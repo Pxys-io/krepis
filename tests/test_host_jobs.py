@@ -16,7 +16,6 @@ from krepis.host_jobs import main
 
 UNITS = Path(__file__).with_name("fixtures") / "host_jobs_units"
 Doc = dict[str, Any]
-DEPLOY = {"example-deploy.service", "example-deploy.timer"}
 JOBS = {
     "llm_usage": {"llm-usage-daily"},
     "router_calls": {"router-calls"},
@@ -32,11 +31,10 @@ def memory(high: int) -> dict[str, str]:
 def document() -> Doc:
     return {
         "deploy": {"product": "example", "root": "/srv/example", "source": {"config": "example/config.yaml"},
-                   "enable": ["not read here"],
+                   "enable": ["not read here"], "deploy_unit": {},
                    "health": {"commands": [["/usr/bin/systemctl", "start", "krepis-edge-secrets.service"]]}},
         "systemd": {
             "path": ["/usr/local/bin", "/usr/bin", "/bin"],
-            "deploy_memory": memory(90),
             "jobs": {
                 "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris", "memory": memory(10)},
                 "router-calls": {"user": "metrics", "on_calendar": "*-*-* *:05:00 UTC", "memory": memory(15)},
@@ -134,21 +132,12 @@ def test_the_unit_outlives_the_wait_for_the_router(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("section", JOBS)
-def test_a_folder_with_one_package_gets_its_own_jobs_and_a_deployer(tmp_path: Path, section: str) -> None:
+def test_a_folder_with_one_package_gets_only_its_own_jobs(tmp_path: Path, section: str) -> None:
     """A second product rendering, and so taking over, the units of the first."""
     names = render(tmp_path, only(section)).keys()
     steps = {name for name in names if name.startswith("krepis-model-probe-")}
-    assert names - steps == DEPLOY | {f"krepis-{job}.{kind}" for job in JOBS[section] for kind in ("service", "timer")}
+    assert names - steps == {f"krepis-{job}.{kind}" for job in JOBS[section] for kind in ("service", "timer")}
     assert bool(steps) == (section == "router_probes")
-
-
-def test_the_deploy_units_are_written_twice_when_host_deploy_writes_them(tmp_path: Path) -> None:
-    doc = changed({"every_minutes": 5}, "deploy", "deploy_unit")
-    del doc["systemd"]["deploy_memory"]
-    for folder in ("before", "after"):
-        (tmp_path / folder).mkdir()
-    before, after = render(tmp_path / "before", document()), render(tmp_path / "after", doc)
-    assert after == {name: text for name, text in before.items() if name not in DEPLOY}
 
 
 INJECTED = "x\nExecStartPre=+/bin/LEAKED"
@@ -171,14 +160,13 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
     (changed(None, "systemd", "jobs", "edge-secrets", "memory"), "jobs.<key>.memory: missing"),
     (changed(None, "systemd", "lanes", "cli-one", "memory"), "lanes.<key>.memory: missing"),
-    (changed(None, "systemd", "deploy_memory"), "deployer_not_stated_once"),
-    (changed({}, "deploy", "deploy_unit"), "deployer_not_stated_once"),
-    (changed(None, "systemd", "deploy_memory", "high"), "systemd.deploy_memory.high: missing"),
-    (changed("infinity", "systemd", "deploy_memory", "max"), "systemd.deploy_memory.max"),
-    (changed({"high": "2G", "max": "2047M"}, "systemd", "deploy_memory"), "high_above_max"),
+    (changed(None, "systemd", "jobs", "edge-secrets", "memory", "high"), "memory.high: missing"),
+    (changed("infinity", "systemd", "jobs", "edge-secrets", "memory", "max"), "memory.max"),
+    (changed({"high": "2G", "max": "2047M"}, "systemd", "jobs", "edge-secrets", "memory"), "high_above_max"),
     (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),
     (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
     (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),
+    (changed(None, "deploy", "deploy_unit"), "deploy.deploy_unit"),
     (changed([["/usr/bin/true"]], "deploy", "health", "commands"), "edge_not_started_at_deploy"),
     (changed([["/usr/bin/systemctl", "--no-block", "start", "krepis-edge-secrets.service"]], "deploy", "health", "commands"),
      "edge_not_started_at_deploy"),
@@ -254,9 +242,8 @@ def test_every_rendered_command_is_one_its_program_takes(tmp_path: Path) -> None
     """A package renaming a command that a unit still calls, seen only as a failed unit on the host."""
     commands = [line.split(" -m ")[1].split() for text in render(tmp_path, document()).values()
                 for line in text.splitlines() if line.startswith("ExecStart=")]
-    ours = [argv for argv in commands if argv[0].startswith("krepis.")]
-    assert len(ours) == len(commands) - 1  # the deployer is nousergon-lib's
-    for argv in ours:  # the configuration does not exist here: refused after the command line, not at it
+    assert commands
+    for argv in commands:  # the configuration does not exist here: refused after the command line, not at it
         done = subprocess.run([sys.executable, "-m", *argv], capture_output=True, text=True, check=False)
         assert done.returncode == 2 and "usage:" not in done.stderr, argv
 
@@ -271,5 +258,5 @@ def test_systemd_accepts_every_unit_without_a_warning(tmp_path: Path) -> None:
     units = render(tmp_path, changed(str(root), "deploy", "root"))
     done = subprocess.run(["systemd-analyze", "verify", *(str(tmp_path / "units" / name) for name in units)],
                           capture_output=True, text=True, check=False, env={**os.environ, "SYSTEMD_LOG_LEVEL": "warning"})
-    ours = [line for line in done.stderr.splitlines() if "krepis-" in line or "example-" in line]
+    ours = [line for line in done.stderr.splitlines() if "krepis-" in line]
     assert (done.returncode, ours) == (0, []), done.stderr

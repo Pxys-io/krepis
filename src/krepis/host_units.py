@@ -1,11 +1,10 @@
-"""The text of the systemd units every host product renders: a oneshot, a timer and the product's deploy pair."""
+"""The text of the systemd units every host product renders: a oneshot and its timer."""
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from pydantic_core import PydanticCustomError
 
 from krepis.agent_slot.settings import UnitPath
 from krepis.unit_memory import Memory
@@ -36,12 +35,8 @@ class Deploy(_Deploy):
     root: UnitPath
     source: Source
     health: Health = Health()
-    #: With it ``nousergon_lib.host_deploy`` writes the deploy pair, so the product states no ``deploy_memory``.
-    deploy_unit: dict[str, object] | None = None
-
-    def written_once(self, memory: Memory | None) -> None:
-        if (self.deploy_unit is None) == (memory is None):
-            raise PydanticCustomError("deployer_not_stated_once", "set deploy.deploy_unit or systemd.deploy_memory, not both")
+    #: Required here: without it nothing would deploy the product again.
+    deploy_unit: dict[str, object]
 
 
 class Units:
@@ -71,18 +66,6 @@ class Units:
         self.files[f"{name}.timer"] = "\n".join((
             "[Unit]", f"Description={description}", "", "[Timer]", *settings, "",
             "[Install]", "WantedBy=timers.target", ""))
-
-    def deployer(self, memory: Memory | None) -> None:
-        """What keeps the product at its configuration repository's head after the first, manual deploy."""
-        if memory is None:
-            return
-        name, product = f"{self.deploy.product}-deploy", self.deploy.product
-        self.service(name, f"Reconcile {product} with its configuration repository", "nousergon_lib.host_deploy deploy",
-                     "SuccessExitStatus=75", f"CacheDirectory={name}", f"Environment=HOME=/var/cache/{name}",
-                     *CONFINED, f"ReadWritePaths={self.deploy.root} /etc/systemd/system", user="root", limit_s=7200,
-                     memory=memory)
-        self.timer(name, f"Reconcile {product} every five minutes", "OnBootSec=2min", "OnUnitInactiveSec=5min",
-                   "RandomizedDelaySec=30")
 
     def write(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
