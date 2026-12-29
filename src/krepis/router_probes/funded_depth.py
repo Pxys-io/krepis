@@ -22,7 +22,8 @@ A status of 0 means our own router gave no answer, so the entry is
 unmeasured, not failing. Per group the run reports which members serve and how
 many providers they span: none is ``error``, fewer than ``group_providers``
 is ``attention``, and an unmeasured member leaves the group unmeasured unless
-enough providers serve anyway. A group that serves nothing is asked a second time before that is
+enough providers serve anyway. A model in no group counts as a group of its own that needs one
+provider: nothing else in the router answers for it. A group that serves nothing is asked a second time before that is
 said (:func:`confirm_empty_groups`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
 human must act today (money ran out, or a group can serve nothing).
@@ -151,11 +152,13 @@ def population(registry: Registry, offered: Sequence[str], context: str) -> Popu
             and ("reachable_from" not in row or entry_reachable_from(row, context))}
     owed = sorted(here & set(registry.live_models))
     chaos = frozenset(mid for mid, row in registry.models.items() if row.get("chaos_probe") is True)
+    # Nothing in the router stands in for a model that is in no group, so it is a group of its own.
+    grouped = {m for members in registry.groups.values() for m in members}
     second = set(wire_routes(registry)) - set(registry.models)
     skipped = [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
     return Population(probe=list(dict.fromkeys([*(m for m in offered if m not in second), *owed])), owed=owed,
                       offered=frozenset(offered), skipped=skipped, chaos=chaos,
-                      groups=registry.groups,
+                      groups={**{m: [m] for m in owed if m not in grouped}, **registry.groups},
                       providers={mid: str(row.get("provider") or "") for mid, row in registry.models.items()})
 
 
@@ -210,6 +213,7 @@ def account_groups(account: Account, results: Sequence[Entry], pop: Population, 
     verdicts = {str(r["model"]): str(r["verdict"]) for r in results}
     out: list[dict[str, object]] = []
     for group, members in pop.production_groups.items():
+        required = 1 if members == [group] else needed
         by_member = {m: verdicts.get(m, "not_offered_by_router") for m in members}
         servable = [m for m, v in by_member.items() if v == "servable"]
         providers = sorted({pop.providers[m] for m in servable if pop.providers[m]})
@@ -217,13 +221,13 @@ def account_groups(account: Account, results: Sequence[Entry], pop: Population, 
                     "servable_providers": providers,
                     "non_serving": [{"model": m, "verdict": v} for m, v in by_member.items() if v != "servable"]})
         item, depth = f"group:{group}", f"{len(servable)}/{len(members)} members serve, providers: {', '.join(providers) or 'NONE'}"
-        if len(providers) >= needed:
+        if len(providers) >= required:
             account.ok(item)
         elif "not_probed" in by_member.values():
             account.unmeasured(item, depth, condition=group)
         else:
             non_serving = {v for v in by_member.values() if v != "servable"}
-            account.find(item, f"{depth} ({needed} required)", failing=not servable, condition="" if servable else group,
+            account.find(item, f"{depth} ({required} required)", failing=not servable, condition="" if servable else group,
                          cause="unfunded" if non_serving == {"unfunded"} else "group_depth")
     return out
 

@@ -20,6 +20,7 @@ from typing import Any, NoReturn, cast
 import pytest
 import yaml
 
+from krepis.router_host import identity
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
 from krepis.router_host.settings import PLAN_CALLERS, PLAN_USAGE, Deployment, PlanUsage, Router
@@ -333,6 +334,171 @@ def test_the_real_litellm_gives_each_kind_of_provider_its_key_and_no_header_of_t
     [(sent_to, headers)] = received
     assert (sent_to, headers.get(header)) == (path, value)
     assert "x-upstream-host" not in headers and sum(PROVIDER_KEY in text for text in headers.values()) == 1
+
+
+FEDERATION = {"anthropic_federation_rule_id": "example-rule", "anthropic_organization_id": "example-org",
+              "anthropic_service_account_id": "example-account", "anthropic_federation_workspace_id": "example-workspace"}
+FEDERATED: dict[str, object] = {"address": "https://example.com/v1", "federation": FEDERATION}
+
+
+def _federation(address: str = "https://example.com/v1") -> dict[str, object]:
+    return _upstreams({PROVIDER: {"address": address, "federation": FEDERATION}})
+
+
+def _federated(root: Path) -> Path:
+    config = release(root, _federation())
+    _registry(lambda doc, _: doc["models"][0].update(endpoints={"anthropic": "http://127.0.0.1:9"}))(config.parent)
+    return config
+
+
+def test_a_provider_that_takes_the_hosts_identity_is_served_without_any_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that is left anywhere wins over the identity, and litellm then bills it without a word."""
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    calls: Calls = []
+    config = _federated(tmp_path)
+    with pytest.raises(Exec):
+        host.serve(*loaded(config), fetch=lambda name: MASTER_KEY if name == "/example/router/master-key" else pytest.fail(name),
+                   execve=capture_exec(calls))
+    environment = calls[0][2]
+    [params] = [row["litellm_params"] for row in yaml.safe_load((tmp_path / "litellm_config.yaml").read_text())["model_list"]
+                if row["model_name"] == "alpha"]
+    assert "api_key" not in params and params["api_base"] == "https://example.com/v1" and params["model"].startswith("anthropic/")
+    assert FEDERATION.items() <= params.items() and params["anthropic_identity_token"] == "oidc/aws/https://example.com/v1"
+    assert host.upstream_key_name(PROVIDER) not in environment
+
+
+def test_a_federation_for_models_that_do_not_speak_anthropics_api_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """They would lose their key and get no sign-in."""
+    config = release(tmp_path, _federation())
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert "does not speak Anthropic's API" in capfd.readouterr().err
+
+
+def test_a_second_provider_with_a_federation_stops_the_router(tmp_path: Path) -> None:
+    second = "second.example.invalid"
+    config = release(tmp_path, _upstreams({host_name: {"address": f"https://example.com/{host_name}", "federation": FEDERATION}
+                                           for host_name in (PROVIDER, second)}))
+
+    def two(doc: Any, _: Any) -> None:
+        doc["models"][0].update(endpoints={"anthropic": "http://127.0.0.1:9"})
+        doc["models"].append({**doc["models"][0], "id": "alpha-two", "upstream_host": second})
+
+    _registry(two)(config.parent)
+    rows = {row["model_name"]: row["litellm_params"] for row in yaml.safe_load(host.proxy_config(*loaded(config)))["model_list"]}
+    assert {name: rows[name]["anthropic_identity_token"] for name in ("alpha", "alpha-two")} == {
+        "alpha": f"oidc/aws/https://example.com/{PROVIDER}", "alpha-two": f"oidc/aws/https://example.com/{second}"}
+
+
+@pytest.mark.parametrize("sign_in", [{}, {"key": "/x", "federation": FEDERATION}], ids=["none", "both"])
+def test_an_upstream_with_no_sign_in_or_two_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], sign_in: dict[str, object],
+) -> None:
+    config = release(tmp_path, _upstreams({PROVIDER: {"address": "https://example.com/v1", **sign_in}}))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "not_one_sign_in" in capfd.readouterr().err
+
+
+def test_a_key_that_would_win_over_a_federation_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    doc = _set("router", scan_requests=True, upstreams={PROVIDER: FEDERATED}, environment={"ANTHROPIC_API_KEY": "LEAKED"})
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(release(tmp_path, doc))])
+    err = capfd.readouterr().err
+    assert "claude_plan_and_anthropic" in err and "LEAKED" not in err
+
+
+def test_a_call_signs_in_with_the_aws_role_of_the_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """With the real litellm, and a provider that takes each proof once, only if it is made out for its own address."""
+    import boto3
+    import litellm.llms.base_llm.auth.token_exchange as exchange
+    from botocore.stub import Stubber
+    from litellm.exceptions import AuthenticationError
+    from litellm.llms.anthropic.wif import get_anthropic_wif_token
+
+    now = [1000.0]
+    engine = exchange.default_token_exchange_engine
+    monkeypatch.setattr(engine, "_clock", lambda: now[0])
+    monkeypatch.setattr(engine, "_assertion_reader", engine._assertion_reader)  # puts it back after the test
+    client = boto3.client("sts", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+    monkeypatch.setattr(identity, "_sts", lambda: client)
+    monkeypatch.setenv("LITELLM_ANTHROPIC_WIF_ALLOWED_HOSTS", "127.0.0.1")
+    traded: list[str] = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            taken = (self.path == "/v1/oauth/token" and body["federation_rule_id"] == "example-rule"
+                     and body["assertion"].startswith("good") and body["assertion"] not in traded)
+            traded.append(body["assertion"])
+            answer = json.dumps({"access_token": f"for-{traded[-1]}", "expires_in": 600} if taken else {"error": "invalid_grant"}).encode()
+            self.send_response(200 if taken else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - the base class names it
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server, Stubber(client) as sts:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}"
+        federation = loaded(release(tmp_path, _federation(address)))[0].upstreams[PROVIDER].federation
+        assert federation
+        params = federation.litellm_params(address)
+
+        def aws_gives(*proofs: str) -> None:
+            for proof in proofs:
+                sts.add_response("get_web_identity_token", {"WebIdentityToken": proof}, {
+                    "Audience": [address], "SigningAlgorithm": "RS256", "DurationSeconds": 300})
+
+        def a_call_later(seconds: int) -> str | None:
+            now[0] += seconds
+            return get_anthropic_wif_token(params, address, "")
+
+        with pytest.raises(AuthenticationError, match="Unsupported OIDC provider"):
+            a_call_later(0)
+        identity.install()
+        aws_gives("good-1")
+        assert a_call_later(60) == a_call_later(300) == "for-good-1" and traded == ["good-1"]
+        aws_gives("good-2")
+        assert a_call_later(600) == "for-good-2"
+        aws_gives("revoked", "revoked")
+        with pytest.raises(AuthenticationError):
+            a_call_later(600)
+        sts.add_client_error("get_web_identity_token")
+        with pytest.raises(AuthenticationError):
+            a_call_later(60)
+        aws_gives("good-3")
+        assert a_call_later(60) == "for-good-3"
+        sts.assert_no_pending_responses()
+        server.shutdown()
+    said = "".join(capsys.readouterr())
+    assert "good" not in said and "revoked" not in said and '"step": "prove_identity"' in said
+
+
+def test_other_proofs_are_read_as_litellm_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXAMPLE_PROOF", "of-another-kind")
+    assert identity.proof("oidc/env/EXAMPLE_PROOF") == "of-another-kind"
+
+
+def test_a_host_whose_role_can_not_be_read_for_a_moment_signs_in_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client of AWS that was made without credentials never gets any."""
+    from botocore.credentials import Credentials
+    from botocore.session import Session
+
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    role = Credentials("x", "x")
+    found = iter([None, role])
+    monkeypatch.setattr(Session, "get_credentials", lambda _session: next(found))
+    used: list[object] = [cast(Any, identity._sts())._request_signer._credentials for _ in range(2)]
+    assert used == [None, role]
 
 
 def _key(answer: object) -> Callable[[str], str]:
@@ -970,7 +1136,7 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
 
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
               status: int = 200, answer: str = MODELS, listens: bool = True,
-              upstream_key: str | None = None) -> tuple[int, Path]:
+              upstream_key: str | None = None, upstream: dict[str, object] | None = None) -> tuple[int, Path]:
         env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
                **({host.upstream_key_name(PROVIDER): PROVIDER_KEY} if upstream_key == "held" else {}),
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
@@ -979,7 +1145,9 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
         monkeypatch.setattr(host, "ssm_secret", lambda _name, region: stored)
         while listens and not host._listens(proxy.pid, port):
             time.sleep(0.05)
-        upstreams = {PROVIDER: {"address": "https://example.com/v1", "key": "/x"}} if upstream_key else {}
+        if upstream_key:
+            upstream = {"address": "https://example.com/v1", "key": "/x"}
+        upstreams = {PROVIDER: upstream} if upstream else {}
         return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}, scan_requests=True, upstreams=upstreams))
 
     yield start
@@ -1021,6 +1189,11 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     out, err = capsys.readouterr()
     assert out == "" and reason in err.splitlines()[-1]
     assert "LEAKED" not in err and MASTER_KEY not in err
+
+
+def test_a_router_that_needs_no_key_for_a_provider_is_reported(running: Callable[..., tuple[int, Path]]) -> None:
+    _, config = running(upstream=FEDERATED)
+    assert main(["report", "--config", str(config)]) == 0
 
 
 def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:
