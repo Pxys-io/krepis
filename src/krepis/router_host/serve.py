@@ -48,6 +48,7 @@ from typing import IO, NoReturn, cast
 import yaml
 
 from krepis import generate_litellm_proxy_config, model_registry
+from krepis.alert_send import INDEX_ENV
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
@@ -383,6 +384,8 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
         "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
         FOLDER: str(folder),
         "INVOCATION_ID": RUN_ID,  # request_scan logs from inside litellm
+        # request_scan alerts from inside litellm too: without the host's send index they bypass the send gate.
+        **({INDEX_ENV: os.environ[INDEX_ENV]} if INDEX_ENV in os.environ else {}),
         **keys,
         **secrets,
     }
