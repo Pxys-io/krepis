@@ -1,7 +1,7 @@
 """Publish an agent's saved reports every hour and consolidate its wiki notes once a night (live `wiki`), with the
 push key never beside the model.
 
-The rendered `agent-wiki-<agent>.service` runs this on its hourly timer. Consolidation runs only in the hour
+The rendered `agent-wiki@<agent>.service` runs this on its hourly timer. Consolidation runs only in the hour
 `wiki.hour_utc`; the other hours publish reports, and an hour with neither (no `reports` in the Agens config) starts
 no container. Agens's `wiki consolidate` calls the model, then
 scans, commits and pushes. Two bare repositories stand between it and the wiki's remote:
@@ -139,7 +139,7 @@ def check_id(agent: str) -> str:
 
 
 def unit(agent: str) -> str:
-    return f"agent-wiki-{agent}"
+    return f"agent-wiki@{agent}"
 
 
 def label(agent: str) -> str:

@@ -1,13 +1,13 @@
 [Unit]
-Description=Publish Sample agent health
+Description=Publish agent %i health
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.publish_agens_health --config /srv/example/current/config/agent.yaml --agent assistant
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.publish_agens_health --config /srv/example/current/config/agent.yaml --agent %i
 Environment=UNIT_FAILURE_ALERT_REGISTRY=/srv/example/registry
-ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.failure_page health --config /srv/example/current/config/agent.yaml --agent assistant
+ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.failure_page health --config /srv/example/current/config/agent.yaml --agent %i
 TimeoutStartSec=160
 MemoryHigh=96M
 MemoryMax=128M

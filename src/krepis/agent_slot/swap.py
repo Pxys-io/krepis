@@ -52,6 +52,23 @@ class UnitMissing(Refused):
     """The release to activate has no unit file; the running unit was not touched."""
 
 
+def legacy_units(agent: str) -> tuple[str, ...]:
+    """The old per-agent unit names that `agent-<kind>@<agent>` replaces, in the order they are retired."""
+    return (
+        f"{agent}-health.service",
+        f"{agent}-health.timer",
+        f"{agent}-inputs.service",
+        f"{agent}-inputs.timer",
+        f"{agent}-state-backup.service",
+        f"{agent}-state-backup.timer",
+        f"agent-wiki-{agent}.service",
+        f"agent-wiki-{agent}.timer",
+        f"agent-lead-{agent}-check.timer",
+        f"agent-lead-{agent}@.service",
+        f"agent-job-{agent}@.service",
+    )
+
+
 #: A rollback whose previous release cannot be restored keeps the candidate live instead.
 ROLLBACK_FAILED = "rollback_failed"
 
@@ -246,6 +263,9 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     recovered = recover(root=root, runtime=runtime)
     if recovered is not None:
         return recovered
+    retire = getattr(runtime, "retire_legacy", None)
+    if callable(retire):
+        retire()
     state = read_pointer(root)
     if hold.exists() or hold.is_symlink() or (hold_check is not None and hold_check()):
         return {"outcome": "held", "reason": "hold.json is present"}

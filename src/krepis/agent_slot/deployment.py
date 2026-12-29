@@ -21,16 +21,16 @@ from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
 from .context import Layout, mapping, text, with_defaults
-from .lead import check_timer as lead_timer
-from .wiki import unit as wiki_unit
+from .render import template_bases
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
 
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 #: A unit the render derives for one live agent: `enable` names only host-wide units.
 PER_AGENT_UNIT = re.compile(
-    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-wiki-.+|agent-lead-.+-check|"
-    r".+-(?:health|state-backup|inputs))\.(?:timer|service|path|socket)$")
+    r"^(?:agent-(?:slot|swap)@[^@.]+|"
+    r"agent-(?:health|inputs|state-backup|wiki|lead-check)(?:-[^@.]+)?@[^@.]+|"
+    r"agent-job-.+@[^@.]+)\.(?:timer|service|path|socket)$")
 
 
 class SystemdSettings(StrictModel):
@@ -89,14 +89,15 @@ class Deployment(StrictModel):
                 raise ValueError(f"{timer} in deploy.enable is refused: it is a per-agent unit, and per agent "
                                  "timers are derived from live; enable keeps only units that are not per agent "
                                  "(host-wide units)")
-        for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
-            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
-            for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
-                                    (agent.state_backup, f"{name}-state-backup.timer"),
-                                    (agent.inputs, f"{name}-inputs.timer"),
-                                    (agent.leads, lead_timer(name))):
+        live = cast(dict[str, LiveSettings], info.data.get("live", {}))
+        bases = template_bases(live)
+        for name, agent in sorted(live.items()):
+            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer",
+                      f"{bases['health'][name]}{name}.timer"]
+            for kind, settings in (("wiki", agent.wiki), ("state-backup", agent.state_backup),
+                                   ("inputs", agent.inputs), ("lead-check", agent.leads)):
                 if settings is not None:
-                    timers.append(timer)
+                    timers.append(f"{bases[kind][name]}{name}.timer")
             enabled.extend(timer for timer in timers if timer not in enabled)
         return deploy.model_copy(update={"enable": tuple(enabled)})
 

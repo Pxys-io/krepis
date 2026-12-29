@@ -199,17 +199,17 @@ def test_state_backup_units_render_only_when_configured(
         tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
     assert not any("state-backup" in name for name in rendered(tmp_path / "off", settings, deployment, None))
     units = rendered(tmp_path / "on", settings, deployment, BACKUP)
-    service = units["assistant-state-backup.service"].splitlines()
-    timer = units["assistant-state-backup.timer"].splitlines()
+    service = units["agent-state-backup@.service"].splitlines()
+    timer = units["agent-state-backup@.timer"].splitlines()
     config = "--config /srv/example/current/config/agent.yaml"
     assert (f"ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.backup_state {config} "
-            "--agent assistant") in service
+            "--agent %i") in service
     assert (f"ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.failure_page "
-            f"state-backup {config} --agent assistant") in service
+            f"state-backup {config} --agent %i") in service
     assert "Type=oneshot" in service and "PrivateTmp=yes" in service
     assert sum(line.startswith(("MemoryHigh=", "MemoryMax=")) for line in service) == 2
     assert {"OnCalendar=*-*-* 04:17:00 UTC", "Persistent=true", "X-DeadManStaleness=36h",
-            "Unit=assistant-state-backup.service", "WantedBy=timers.target"} <= set(timer)
+            "Unit=agent-state-backup@%i.service", "WantedBy=timers.target"} <= set(timer)
 
 
 @pytest.mark.parametrize("field", [{"key_prefix": "/rooted"}, {"key_prefix": "a//b"}, {"key_prefix": "a/../b"},
