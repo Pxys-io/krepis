@@ -25,7 +25,7 @@ from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
 from .serve import log
-from .settings import PLAN_USAGE_HEADER, UNREADABLE, PlanUsage
+from .settings import PLAN_USAGE_HEADER, NOT_READABLE, PlanUsage
 
 #: The table of the limits file that holds the line.
 TABLE = "x-usage-line"
@@ -111,7 +111,7 @@ class PlanLine:
     def _plan(self, mode: str) -> dict[str, object]:
         line = self._line.get("limits", self._read_line)
         record = self._records[mode].get(mode, lambda: self._read_record(mode))
-        return standing(record, line, self._clock()) if line and record else {"open": None, "reason": UNREADABLE}
+        return standing(record, line, self._clock()) if line and record else {"open": None, "reason": NOT_READABLE}
 
     def _read_line(self) -> Line:
         limits = tomllib.loads(Path(self._usage.limits).read_text(encoding="utf-8"))

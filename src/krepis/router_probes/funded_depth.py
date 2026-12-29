@@ -46,16 +46,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, cast
 
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, RootModel, StringConstraints, ValidationError
 
 from krepis.model_registry import EXCLUDED_STATUSES, Registry, entry_reachable_from
 from krepis.provider_answer import ask, classify
-from krepis.router_host.settings import PLAN_USAGE_HEADER, UNREADABLE
+from krepis.router_host.settings import PLAN_USAGE_HEADER
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
 from krepis.strict_config import json_document
 
 from ._common import (
+    DEFAULT_NOTICE,
     Account,
     HostIO,
     Notice,
@@ -133,6 +134,24 @@ def offered_ids(payload: object) -> list[str]:
         return [entry.id for entry in _Offer.model_validate(payload).data]
     except ValidationError as exc:
         raise Unmeasured("the router's offer list is empty or has an entry without an id") from exc
+
+
+class _Plan(BaseModel):
+    open: Annotated[bool | None, Field(strict=True)]
+    reason: str | None = None
+
+
+class _Plans(RootModel[Annotated[dict[str, _Plan], Field(min_length=1)]]):
+    pass
+
+
+def readable_plans(payload: object) -> dict[str, bool]:
+    """By plan, whether the router can read its use, or a refusal when it names no plan or an answer has another shape."""
+    try:
+        said = _Plans.model_validate(payload).root
+    except ValidationError as exc:
+        raise Unmeasured("the router's answer about the plans has another shape") from exc
+    return {plan: how.reason is None for plan, how in said.items()}
 
 
 @dataclass(frozen=True)
@@ -219,33 +238,42 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
             account.ok(model)
 
 
-def account_plans(account: Account, plans: Callable[[], Mapping[str, bool]]) -> list[str]:
-    """End each plan as an item, and name those whose use the router can't read, now and after a pause."""
-    try:
-        readable = plans()
-        if not all(readable.values()):
-            time.sleep(CONFIRM_AFTER_S)
-            readable = plans()
-    except Exception as exc:  # noqa: BLE001 - recorded as unmeasured, beside what the models gave
-        account.owe("plans")
-        account.unmeasured("plans", cause(exc))
-        return []
-    for plan, well in readable.items():
-        account.owe(f"plan:{plan}")
-        if well:
-            account.ok(f"plan:{plan}")
+def account_plans(account: Account, plans: Callable[[], Mapping[str, bool]]) -> dict[str, str]:
+    """End each plan as an item. Returns what is wrong by item: each plan whose use the router can't read, or ``plans`` if
+    the router gave no answer about them. Either is asked about a second time after a pause, and ends well only if it is well then."""
+    def look() -> dict[str, str]:
+        try:
+            return {f"plan:{plan}": "" if well else "the router can't read how much of it is used" for plan, well in plans().items()}
+        except Exception as exc:  # noqa: BLE001 - told as unmeasured, beside what the models gave
+            return {"plans": cause(exc)}
+
+    seen = look()
+    wrong = {item: why for item, why in seen.items() if why}
+    if wrong:
+        time.sleep(CONFIRM_AFTER_S)
+        again = look()
+        if "plans" in wrong:  # nothing was seen before, so this look is the first
+            seen, wrong = again, {item: why for item, why in again.items() if why}
         else:
-            account.find(f"plan:{plan}", "the router can't read how much of it is used", failing=True, cause="plan_unreadable")
-    return [plan for plan, well in readable.items() if not well]
+            wrong = {item: why for item, why in wrong.items() if again.get(item, why)}
+    for item in seen:
+        account.owe(item)
+        if item not in wrong:
+            account.ok(item)
+        elif item == "plans":
+            account.unmeasured(item, wrong[item], condition=item)
+        else:
+            account.find(item, wrong[item], failing=True, cause="plan_unreadable")
+    return wrong
 
 
-def with_plans(said: Notice, idle: Sequence[str]) -> Notice:
-    """*said*, or in its place if it names nothing, that no work starts on the plans in *idle*."""
-    if not idle:
-        return said
-    issue = f"the router can't read the use of {', '.join(idle)}, so no new work starts there"
+def with_plans(said: Notice | None, wrong: Mapping[str, str]) -> Notice:
+    """*said*, if the models gave anything to say, and what is *wrong* with the plans."""
+    if not wrong:
+        return said or DEFAULT_NOTICE
+    issue = "the router can't tell whether new work may start: " + ", ".join(f"{item} ({why})" for item, why in wrong.items())
     action = "in the router's journal, read plan_usage failed: it names the file or record; repair that, or the plan's meter"
-    if said.issue == "router: ":
+    if said is None:
         return Notice(issue=issue, impact="that work goes to the next model, which may cost money", action=action)
     return said._replace(issue=f"{said.issue}; {issue}", action=f"{said.action}; {action}")
 
@@ -327,7 +355,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     results = confirm_outages(probe_entries(pop.probe, router.serve), pop, router.serve, run_id)
     account_entries(account, results, pop)
     groups = account_groups(account, results, pop, settings.group_providers)
-    idle = account_plans(account, router.plans)
+    plans = account_plans(account, router.plans)
     prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
     key = f"{prefix}/runs/{run_stamp(ran_at)}.json"
     location = f"s3://{settings.results_bucket}/{key}"
@@ -340,6 +368,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
     unknown = [str(g["group"]) for g in groups if not account.measured(f"group:{g['group']}")]
     alone = {str(r["model"]): str(r["verdict"]) for r in results if r["model"] in pop.alone and r["verdict"] != "servable"}
+    said = notice(unfunded, empty, unknown, groups, alone) if unfunded or empty or unknown or alone else None
     record: dict[str, object] = {}
 
     def store() -> None:
@@ -356,7 +385,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                 account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
 
     return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
-                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=with_plans(notice(unfunded, empty, unknown, groups, alone), idle), record=store)
+                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=with_plans(said, plans), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
@@ -376,8 +405,8 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
         return json_document(offer().content.decode())
 
     def plans() -> dict[str, bool]:
-        said = cast("dict[str, dict[str, object]]", json_document(offer().headers.get(PLAN_USAGE_HEADER, "{}")))
-        return {plan: how.get("reason") != UNREADABLE for plan, how in said.items()}
+        said = offer().headers.get(PLAN_USAGE_HEADER)
+        return {} if said is None else readable_plans(json_document(said))
 
     def serve(model: str) -> tuple[str, int]:
         status, body = ask(settings.router_url, model=model, key=key, timeout=settings.request_timeout_s)

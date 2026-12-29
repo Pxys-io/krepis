@@ -708,26 +708,39 @@ def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_
     assert [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]  # beta's empty account, not the group
 
 
+OPEN, IDLE = {"open": True}, {"open": None, "reason": "unreadable"}
+
+
 @pytest.mark.parametrize(("said", "verdicts", "told"), [
-    (['{"a-plan": {"open": true}, "b-plan": {"open": false}, "c-plan": {"open": null}}'], {}, None),
-    (['{"a-plan": {"open": null, "reason": "unreadable"}}', '{"a-plan": {"open": true}}'], {}, None),
-    (['{"a-plan": {"open": null, "reason": "unreadable"}, "b-plan": {"open": true}}'] * 2, {}, ("WARNING", "plan:a-plan")),
-    (['{"a-plan": {"open": null, "reason": "unreadable"}}'] * 2, dict.fromkeys(["alpha", "beta"], "unauthorized"),
-     ("CRITICAL", "low,plan:a-plan")),
-    ([None], {}, None), (["{"], {}, None)],
-    ids=["it can tell", "only for a moment", "one plan", "beside a group", "a router without plans", "half an answer"])
-def test_a_plan_lies_idle_because_the_router_cannot_read_its_use_and_nobody_is_told(tmp_path, monkeypatch, said, verdicts, told):
+    ([{"a": OPEN, "b": {"open": False, "resets_at": "2030-01-10T08:30:00Z"}, "c": {"open": None}}], {}, None),
+    ([{"a": IDLE}, {"a": OPEN}], {}, None),
+    ([{"a": IDLE, "b": OPEN}, {"a": IDLE, "b": IDLE}], {}, ("WARNING", "plan:a")),
+    ([{"a": IDLE}, None], {}, ("WARNING", "plan:a")),
+    ([{"a": IDLE}] * 2, dict.fromkeys(["alpha", "beta"], "unauthorized"), ("CRITICAL", "low,plan:a")),
+    ([None], {}, None),
+    ([{}, {"a": OPEN}], {}, None),
+    ([{}] * 2, {}, ("WARNING", "plans")),
+    ([{"a": {}}] * 2, {}, ("WARNING", "plans")),
+    ([OSError("down")] * 2, {}, ("WARNING", "plans")),
+], ids=["it can tell", "only for a moment", "one of two, the other only once", "gone at the second look", "beside a group",
+        "a router without plans", "no plan named at first", "no plan named", "another shape", "no answer"])
+def test_a_plan_lies_idle_because_the_router_cannot_tell_its_use_and_nobody_is_told(tmp_path, monkeypatch, said, verdicts, told):
     monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=lambda _: None, monotonic=fd.time.monotonic))
     answers = iter(said)
-    monkeypatch.setattr("krepis.http_retry.request_with_retry", lambda *_a, **_k: SimpleNamespace(
-        raise_for_status=lambda: None, headers={} if (a := next(answers)) is None else {"krepis-plan-usage": a}))
+
+    def offer(*_a, **_k):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(raise_for_status=lambda: None,
+                               headers={} if answer is None else {"krepis-plan-usage": json.dumps(answer)})
+    monkeypatch.setattr("krepis.http_retry.request_with_retry", offer)
     rec, settings = Recorder(), RouterProbeSettings.load(_settings(tmp_path))
     router = dataclasses.replace(_router(["alpha", "beta"], verdicts), plans=fd.live_router(settings, "k").plans)
-    record, _ = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
-    alerts_ = [(kw["severity"], kw["condition"].split(":", 2)[2]) for _, kw in rec.alerts]
-    assert alerts_ == ([told] if told else [])
-    assert all("the router can't read the use of a-plan" in text and "plan_usage failed" in kw["action"] for text, kw in rec.alerts)
-    assert ("plans" in record["coverage"]["unmeasured"]) == (said == ["{"])
+    fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
+    assert [(kw["severity"], kw["condition"].split(":", 2)[2]) for _, kw in rec.alerts] == ([told] if told else [])
+    assert all("can't tell whether new work may start" in text and "plan_usage failed" in kw["action"] for text, kw in rec.alerts)
+    assert [text.startswith("the router can't tell") for text, _ in rec.alerts] == ([not verdicts] if told else [])
 
 
 def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):

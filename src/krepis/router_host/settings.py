@@ -38,7 +38,7 @@ PLAN_CALLERS = "KREPIS_PLAN_CALLERS"
 PLAN_USAGE = "KREPIS_PLAN_USAGE"
 #: The header of the model list that says of each plan whether new work may start, and its `reason` when the router can't read
 #: what it needs to tell. See plan_line.
-PLAN_USAGE_HEADER, UNREADABLE = "krepis-plan-usage", "unreadable"
+PLAN_USAGE_HEADER, NOT_READABLE = "krepis-plan-usage", "unreadable"
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
