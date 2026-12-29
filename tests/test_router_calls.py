@@ -424,10 +424,14 @@ def test_half_a_count_is_kept_as_a_whole_one(router, run, journal):
 
 def test_one_line_that_cannot_be_read_keeps_the_others_out_or_goes_unseen(router, run, journal):
     serve(router, "a")
-    journal(at(GATEWAY[0], duration="long"), at(GATEWAY[0])[:-9], at(GATEWAY[0]))
+    bad = (at(GATEWAY[0], duration="long"), at(GATEWAY[0], duration="1e99ms"), at(GATEWAY[0], call_site=7),
+           at(GATEWAY[0])[:-9], at(GATEWAY[0], **{"gen_ai.response.model": "a\0b"}), at(GATEWAY[0], **{"gen_ai.usage.output_tokens": 10**30}))
+    journal(at(GATEWAY[0]), *bad, at(GATEWAY[0]))
     code, error, _ = run(gateway_unit="gateway.service")
-    assert code == 2 and "2 line(s) of gateway.service could not be read, the first with ValueError" in error
-    assert len(ours(router)) == 2
+    assert code == 2 and "6 call(s) in the lines of gateway.service could not be kept, the first with ValueError" in error
+    assert len(ours(router)) == 3
+    journal(bad[0])  # Not told as a silence.
+    assert "could not be kept" in run(gateway_unit="gateway.service")[1]
 
 
 def test_a_table_from_before_a_column_stops_the_copy(router, run):

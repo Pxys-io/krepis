@@ -69,9 +69,22 @@ def entries(unit: str) -> Iterator[dict[str, object]]:
         raise Unmeasured(f"journalctl ended with {journal.returncode}")
 
 
+def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str]:
+    """Why some of them can't be stored: a caller can write what no column takes, such as a model's name with a NUL in it."""
+    try:
+        cursor.execute(f"INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, %s) ON CONFLICT DO NOTHING",
+                       (json.dumps(rows),))
+        return []
+    except Exception as exc:  # noqa: BLE001 - every error but one about the data goes on
+        if not str(getattr(exc, "pgcode", None)).startswith("22"):
+            raise
+        half = len(rows) // 2
+        return store(cursor, table, rows[:half]) + store(cursor, table, rows[half:]) if half else [failure(exc)]
+
+
 def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
     """How many calls the journal holds. All of them are in our table afterwards, or it raises once the rest are."""
-    calls, newest, unread = 0, now - timedelta(days=DAYS), list[str]()
+    calls, newest, unkept = 0, now - timedelta(days=DAYS), list[str]()
     journal = entries(unit)
     while batch := [*islice(journal, BATCH)]:
         rows = list[dict[str, object]]()
@@ -81,13 +94,12 @@ def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
                     continue
                 newest = max(newest, datetime.fromisoformat(cast(str, line["time"])))
                 rows += [call] if (call := row(entry["__CURSOR"], line)) else []
-            except (KeyError, TypeError, ValueError) as exc:
-                unread.append(failure(exc))
+            except Exception as exc:  # noqa: BLE001 - the others are kept, and the check tells of this one
+                unkept.append(failure(exc))
         calls += len(rows)
-        cursor.execute(f"INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, %s) ON CONFLICT DO NOTHING",
-                       (json.dumps(rows),))
+        unkept += store(cursor, table, rows)
+    if unkept:
+        raise Unmeasured(f"{len(unkept)} call(s) in the lines of {unit} could not be kept, the first with {unkept[0]}")
     if now - newest > SILENCE:
         raise Unmeasured(f"the journal shows no request to {unit} since {newest:%Y-%m-%d %H:%M} UTC")
-    if unread:
-        raise Unmeasured(f"{len(unread)} line(s) of {unit} could not be read, the first with {unread[0]}")
     return calls
