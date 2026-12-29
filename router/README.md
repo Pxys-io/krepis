@@ -26,4 +26,4 @@ The scan's server proves about a made-up secret, every minute, that it finds one
 
 It reads plain JSON and zstd, which Codex sends on a ChatGPT plan. Requests of 64 MB together are read and scanned at a time. Up to 64 connections may be open, and of a request that waits for room no more than 64 KB is taken in; the rest stays in agentgateway. A connection has ten seconds to say what it wants, and a body ten seconds to come once it is its turn.
 
-Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
+Every krepis release has the program as a wheel, and `gateway-host.lock` to install it from, together with krepis itself for the scan's server. Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
