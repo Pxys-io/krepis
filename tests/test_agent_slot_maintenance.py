@@ -5,9 +5,11 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from krepis import alerts
 from krepis.agent_slot import (
     failure_page,
     live,
@@ -258,6 +260,17 @@ def test_slot_failure_pages_with_operator_text(tmp_path: Path, settings: Setting
         (TEXT, "agent-slot-worker")]
     envelope = json.loads(s3.objects[settings.bucket, settings.check_path("agent-slot-worker/latest.json")])
     assert envelope["status"] == "error" and envelope["label"] == slot.label("worker")
+
+
+def test_agent_unit_page_unrouted(monkeypatch: pytest.MonkeyPatch) -> None:
+    publish = Mock()
+    monkeypatch.setattr(alerts, "publish", publish)
+    check_id = slot.check_id("worker")
+
+    failure_page.default_page(TEXT, check_id)
+
+    publish.assert_called_once_with(TEXT, source=f"agent-unit:{check_id}", severity="error",
+                                    dedup_key=f"{check_id}:unit-failure")
 
 
 def test_missing_page_file_logs_and_does_not_page(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
