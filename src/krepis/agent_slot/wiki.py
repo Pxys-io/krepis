@@ -23,7 +23,7 @@ One run makes up to six short-lived containers from the live image, in order:
 3. `consolidate` (only `wiki.secrets`, the router key; the same mounts and the same mirror step): runs
    `agens wiki consolidate`, which pushes to the mirror. Before it, with no credentials at all, `publish` runs
    `agens wiki publish-reports` when the Agens config has `reports`, which commits only reports/<author>/, and `page`
-   runs `agens wiki publish-expert` when `wiki.own_page` is set and the agent left a page at `<bash.workdir>/PAGE`,
+   runs `agens wiki publish-expert` when `wiki.own_page` is set and the agent left a new page at `<bash.workdir>/PAGE`,
    which commits only experts/<agent>/index.md. Both push to the mirror.
 4. `push` (git only, deploy key; key repository read-write, mirror read-only): fast-forwards the key repository to
    the mirror, then pushes its main to the remote with hooks off. It runs whenever step 1 succeeded, so a commit
@@ -34,7 +34,7 @@ written before and removed after each step whatever the outcome. The unit's stop
 run. SSH trusts only the host keys in `wiki.known_hosts`.
 
 A run publishes its record: `ok`, or `attention` when Agens reports notes waiting longer than `wiki.stale_after_s`
-or the agent's own page was last committed longer than `wiki.own_page.stale_after_s` ago, or never. An `attention` run
+or the agent's own page was last published longer than `wiki.own_page.stale_after_s` ago, or never. An `attention` run
 also exits non-zero (`wiki_notes_stale`, `wiki_page_stale`), so it pages like any failure. A failure prints one
 structured line with a fixed reason and exits non-zero, and the unit's `failure_page` stop hook pages.
 Standards considered: a GitHub App token over HTTPS (the wiki's main takes direct pushes only from a deploy key)
@@ -125,29 +125,23 @@ if ! git -C "$work" rev-parse -q --verify HEAD >/dev/null 2>&1; then
 fi
 exec "$@"
 """
-PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3 agent=$4
+PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3
 git --git-dir="$repo" fetch --quiet "$mirror" +refs/heads/main:refs/remotes/mirror/main
 follow "$repo" refs/remotes/mirror/main
 for try in 1 2 3; do
-  if git --git-dir="$repo" push --quiet "$remote" main:main; then
-    # When the agent's own page was last committed by its publisher, never by a person.
-    git --git-dir="$repo" log -1 --format=%ct --author="^$agent-expert <" main -- "experts/$agent/index.md"
-    exit 0
-  fi
+  if git --git-dir="$repo" push --quiet "$remote" main:main; then exit 0; fi
   git --git-dir="$repo" fetch --quiet "$remote" +refs/heads/main:refs/remotes/origin/main
   follow "$repo" refs/remotes/origin/main
 done
 exit 1"""
-#: Publishes the page if there is one. A rename claims it first, so a page that the agent writes meanwhile waits for the
-#: next run. A refused page stays under its claimed name: it is tried again until a newer page takes its place.
-#: A link is no page: it could name a file that the agent itself may not read.
-TAKE = """set -e
-claimed=$1.claimed
-if [ -f "$1" ] && [ ! -L "$1" ]; then mv -f "$1" "$claimed"; fi
-shift
-[ -f "$claimed" ] && [ ! -L "$claimed" ] || exit 0
-"$@" --file "$claimed"
-rm "$claimed\""""
+#: Publishes the page when it differs from the last published text, which Agens keeps in its state: publishing the same
+#: file every hour would undo a person's edit. The agent's file is only read, so no path it leaves can move or lose one.
+SEND = """[ -f "$1" ] || exit 0
+[ "$(cat "$1")" != "$(cat "$2" 2>/dev/null)" ] || exit 0
+shift 2
+exec "$@\""""
+#: When the agent's page was last published, in the key repository's folder: only the host's own steps write there.
+PAGE_PUBLISHED = "page-published"
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
 DIVERGED = 3
@@ -290,7 +284,8 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
             try:
                 return command(argv, timeout=timeout)
             except subprocess.TimeoutExpired:
-                raise Refused("wiki_step_timeout", step=name) from None
+                # As timeout(1) reports it: a failed step like any other, so the steps after it still run.
+                return subprocess.CompletedProcess(argv, 124, "", "")
         finally:
             cleanup = [] if lead.remove_container(command, settings.podman, box) else ["the container was not removed"]
             cleanup += secret_files.remove(directory, mounts=mounts, release=release)
@@ -322,12 +317,16 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         refreshed = agens("refresh", "sync", *configured)
         published = agens("publish", "publish-reports", *configured, "--run-id", run_id) if publishing else None
         rules = str(cast(dict[str, object], config["wiki"]).get("secret_scan_config"))
-        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--scan-config", rules,
-                      "--out", f"{state_dir}/expert", "--run-id", run_id,
-                      within=("/bin/sh", "-c", TAKE, "page", f"{workdir}/{PAGE}")) if wiki.own_page else None
+        page = f"{workdir}/{PAGE}"
+        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--file", page, "--scan-config",
+                      rules, "--out", f"{state_dir}/expert", "--run-id", run_id,
+                      within=("/bin/sh", "-c", SEND, "page", page, f"{state_dir}/expert/{agent}.md")
+                      ) if wiki.own_page else None
+        if paged is not None and paged.returncode == 0 and agens_line(paged.stdout) is not None:
+            _ = (key_repo / PAGE_PUBLISHED).write_text(run_id, encoding="utf-8")
         merged = agens("consolidate", "consolidate", *configured, "--run-id", run_id, secrets=wiki.secrets,
                        timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
-        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote, agent], GIT_TIMEOUT_S,
+        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
@@ -363,9 +362,11 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     late = ["wiki_notes_stale"] if age > wiki.stale_after_s else []
     findings = [{"key": "oldest_pending_seconds", "detail": str(age)}]
     if wiki.own_page is not None:
-        # From the wiki's own history, which the agent can't change: every refresh commits, if only a new check date.
-        committed = pushed.stdout.strip()
-        page_age = int(now.timestamp()) - int(committed) if committed.isdigit() else None
+        try:
+            published_at = datetime.fromisoformat((key_repo / PAGE_PUBLISHED).read_text(encoding="utf-8"))
+            page_age = int((now - published_at).total_seconds())
+        except FileNotFoundError:
+            page_age = None
         findings.append({"key": "page_age_seconds", "detail": "never published" if page_age is None else str(page_age)})
         if page_age is None or page_age > wiki.own_page.stale_after_s:
             late.append("wiki_page_stale")
