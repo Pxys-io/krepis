@@ -374,6 +374,14 @@ def test_an_upstream_with_no_sign_in_or_two_is_refused(
     assert "not_one_sign_in" in capfd.readouterr().err
 
 
+def test_a_second_federation_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    """There is one proof of identity, and its age stands for one provider."""
+    config = release(tmp_path, _upstreams({PROVIDER: FEDERATED, "second.example.com": FEDERATED}))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "two_federations" in capfd.readouterr().err
+
+
 def test_a_new_proof_replaces_the_old_one_and_only_the_router_can_read_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

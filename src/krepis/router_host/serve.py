@@ -282,11 +282,11 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
-    federations = {f"os.environ/{upstream_key_name(host)}": federation for host, federation in router.federations.items()}
-    for params in (deployment["litellm_params"] for deployment in deployments):
-        if federation := federations.get(str(params["api_key"])):
-            del params["api_key"]  # litellm would take it first
-            params.update(federation.model_dump(), anthropic_identity_token_file=IDENTITY)
+    if (host := router.federated) and (federation := router.upstreams[host].federation):
+        for params in (deployment["litellm_params"] for deployment in deployments):
+            if params["api_key"] == f"os.environ/{upstream_key_name(host)}":
+                del params["api_key"]  # litellm would take it first
+                params.update(federation.model_dump(), anthropic_identity_token_file=IDENTITY)
     served = cast("list[dict[str, object]]", config["model_list"])
     offered = _name_models(folder / inputs.registry, served, router.plan_callers)
     aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
@@ -307,7 +307,7 @@ def _litellm_environment(router: Router) -> dict[str, str]:
         "AWS_DEFAULT_REGION": router.region,
         # litellm reads a proof only from a folder named here, and keeps the sign-in that it got for one in the other.
         **(dict.fromkeys(("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", "LITELLM_TOKEN_EXCHANGE_CACHE_DIR"), RUNTIME)
-           if router.federations else {}),
+           if router.federated else {}),
         **({PLAN_CALLERS: json.dumps(router.plan_callers)} if router.plan_callers else {}),
         **({PLAN_USAGE: router.plan_usage.model_dump_json()} if router.plan_usage else {}),
     }
@@ -372,14 +372,16 @@ class _Sts(Protocol):
 
 
 def write_identity(router: Router, folder: Path = Path(RUNTIME)) -> None:
-    """Write a new proof of this host's AWS role, made out to the providers that take it."""
+    """Write a new proof of this host's AWS role, made out to the provider that takes it."""
     import boto3  # pyright: ignore[reportMissingTypeStubs]
 
+    if router.federated is None:
+        raise Refused("no upstream has a federation")
     if not folder.is_dir():
         log("write_identity", IDENTITY, "router_stopped")
         return
     sts = cast(_Sts, boto3.client("sts", region_name=router.region))  # pyright: ignore[reportUnknownMemberType]
-    answer = sts.get_web_identity_token(Audience=[router.upstreams[host].address for host in router.federations],
+    answer = sts.get_web_identity_token(Audience=[router.upstreams[router.federated].address],
                                         SigningAlgorithm="RS256", DurationSeconds=PROOF_S)
     # litellm can read it at any moment. mkstemp lets nobody but this user in.
     descriptor, name = tempfile.mkstemp(dir=folder)
@@ -482,7 +484,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused("the router offers no model")
     if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
-    if router.federations and _proof_age() > PROOF_S:
-        raise Refused(f"the router has no valid proof of identity for {', '.join(router.federations)}: see the unit {IDENTITY_UNIT}")
+    if router.federated and _proof_age() > PROOF_S:
+        raise Refused(f"the router has no valid proof of identity for {router.federated}: see the unit {IDENTITY_UNIT}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}

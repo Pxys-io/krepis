@@ -35,7 +35,7 @@ def render(deployment: Deployment, directory: Path) -> None:
     config = f"--config {unit.config_path}"
     needs = " ".join(("network-online.target", *([router.local_database.unit] if router.local_database else ())))
     # Each start brings a new proof, because a provider takes each one once. `-`: without one the other providers are served.
-    identity = f"ExecStartPre=-{command} identity {config}\n" if router.federations else ""
+    identity = f"ExecStartPre=-{command} identity {config}\n" if router.federated else ""
     # No start limit: after an outage of the secret store the router comes back without anyone acting.
     # A crash loop still shows, because the deployer reports a worker that does not stay up.
     # KillMode=mixed: at a stop litellm writes the spend it holds, through its database engine, a child process. systemd
@@ -65,7 +65,7 @@ WantedBy=multi-user.target
 """
     units = Units(deployment.deploy, router.path)
     units.files[PROXY_UNIT] = proxy
-    if router.federations:
+    if router.federated:
         # A sign-in lives twice as long as its proof still had, so 20 minutes or more. To renew it litellm needs a new proof.
         units.files[f"{IDENTITY_UNIT}.service"] = "\n".join((
             "[Unit]", "Description=Renew the proof of identity that the router signs in with", "", "[Service]", "Type=oneshot",

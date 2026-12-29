@@ -116,7 +116,8 @@ class Upstream(StrictModel):
         description="What litellm calls, with any path that the proxy put before litellm's own.")
     key: Annotated[ParameterName | None, Filled] = Field(default=None, description="SSM name of the provider's key.")
     federation: Annotated[Federation | None, Filled] = Field(
-        default=None, description="In place of key, for Anthropic: the host proves its AWS role, and no key is stored.")
+        default=None, description="In place of key, for Anthropic: the host proves its AWS role, and no key is stored."
+        " One upstream at most.")
     budget: Budget | None = Field(default=None, description="One limit for all models of the host.")
 
     @model_validator(mode="after")
@@ -188,9 +189,9 @@ class Router(StrictModel):
         return {plan: names for plan, names in callers.items() if names}
 
     @property
-    def federations(self) -> dict[str, Federation]:
-        """By host, for each provider that takes this host's identity in place of a key."""
-        return {host: upstream.federation for host, upstream in self.upstreams.items() if upstream.federation}
+    def federated(self) -> str | None:
+        """The one provider, by its host, that takes this host's identity in place of a key."""
+        return next((host for host, upstream in self.upstreams.items() if upstream.federation), None)
 
     @property
     def has_key_store(self) -> bool:
@@ -206,6 +207,12 @@ class Router(StrictModel):
     def _upstreams_are_scanned(self) -> Router:
         if self.upstreams and not self.scan_requests:
             raise PydanticCustomError("upstreams_need_scan_requests", "upstreams needs scan_requests: true")
+        return self
+
+    @model_validator(mode="after")
+    def _one_federation(self) -> Router:
+        if sum(upstream.federation is not None for upstream in self.upstreams.values()) > 1:
+            raise PydanticCustomError("two_federations", "one upstream at most has a federation: there is one proof of identity")
         return self
 
     @model_validator(mode="after")
