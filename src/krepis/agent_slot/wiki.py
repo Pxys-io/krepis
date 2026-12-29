@@ -238,18 +238,20 @@ def wiki_paths(config: dict[str, object], state_dir: str) -> tuple[str, str]:
 
 
 def wiki_page(path: str, text: str) -> dict[str, str]:
-    """One page as the console shows it. Front matter is a YAML mapping, empty or not; text between two rules is the body's."""
-    head: object = None
+    """One page as the console shows it. Front matter is a YAML mapping, empty or not; any other text between two rules
+    is the body's. Values are read as written (`BaseLoader`): a date, a number or `false` is its own text."""
     lines = text.splitlines(keepends=True)
     fences = [number for number, line in enumerate(lines) if line.rstrip() == "---"][:2]
+    front, body = cast(dict[str, object], {}), text
     if len(fences) == 2 and fences[0] == 0:
         try:
-            head = cast(object, yaml.safe_load("".join(lines[1:fences[1]]))) or {}
-        except (yaml.YAMLError, ValueError):  # ValueError: a date that does not exist
-            head = None
-    front = cast(dict[str, object], head) if isinstance(head, dict) else {}
-    return {"path": path, "name": str(front.get("name") or path), "description": str(front.get("description") or ""),
-            "updated": str(front.get("updated") or ""), "body": "".join(lines[fences[1] + 1:]) if isinstance(head, dict) else text}
+            head = cast(object, yaml.load("".join(lines[1:fences[1]]), Loader=yaml.BaseLoader))
+        except yaml.YAMLError:
+            head = text
+        if head is None or isinstance(head, dict):
+            front, body = cast(dict[str, object], head or {}), "".join(lines[fences[1] + 1:])
+    return {"path": path, "name": str(front.get("name", path)), "description": str(front.get("description", "")),
+            "updated": str(front.get("updated", "")), "body": body}
 
 
 def snapshot_document(shown: str, now: datetime) -> dict[str, object]:
