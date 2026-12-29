@@ -1,7 +1,8 @@
 name: Publish to PyPI
 
 # The one release step. A push to main that changed the package since the last release builds it as the next
-# patch version, tags that commit, publishes it and attaches the host locks and agent package. The Git tag is the version's only home
+# patch version, tags that commit, publishes it and attaches the host locks, the agent package
+# and the router program. The Git tag is the version's only home
 # (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
@@ -40,7 +41,7 @@ jobs:
         id: next
         with:
           package: krepis
-          paths: src pyproject.toml locks agent
+          paths: src pyproject.toml locks agent router
 
   tag:
     name: Tag the release
@@ -144,8 +145,84 @@ jobs:
           VERSION: ${{ matrix.version }}
         run: gh release upload "v$VERSION" "$RUNNER_TEMP/krepis-agent.tgz"
 
+  router:
+    name: Pack the router program
+    needs: [build, locks]
+    # Each recent version, as for the locks.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.build.outputs.recent) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read  # it runs what others wrote, so it can't change a release
+    steps:
+      - name: Check for the program
+        id: router
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ matrix.version }}
+        # An upload that broke off leaves its name there, in another state.
+        run: |
+          set -euo pipefail
+          whole="$(gh release view "v$VERSION" --json assets --jq '[.assets[] | select(.state == "uploaded").name
+            | select(. == "gateway-host.lock" or (startswith("krepis_router-") and endswith(".whl")))] | length')"
+          if [ "$whole" != 2 ]; then
+            echo "missing=yes" >> "$GITHUB_OUTPUT"
+            gh release download "v$VERSION" --pattern jobs-host.lock --dir "$RUNNER_TEMP"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.router.outputs.missing
+        with:
+          ref: refs/tags/v${{ matrix.version }}
+          persist-credentials: false
+      # A version from before this step can't be packed.
+      - uses: ./.github/actions/router-package
+        id: package
+        if: steps.router.outputs.missing && hashFiles('.github/actions/router-package/action.yml') != ''
+        with:
+          version: ${{ matrix.version }}
+          lock: ${{ runner.temp }}/jobs-host.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.package.outputs.folder
+        with:
+          name: router-${{ matrix.version }}
+          path: |
+            ${{ steps.package.outputs.folder }}/*.whl
+            ${{ steps.package.outputs.folder }}/gateway-host.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  attach-router:
+    name: Attach the router program to the release
+    needs: [build, router]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.build.outputs.recent) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: router-${{ matrix.version }}  # none if the release has the program or can't have it
+          path: router
+          merge-multiple: true
+      - if: hashFiles('router/gateway-host.lock') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ matrix.version }}
+        run: gh release upload "v$VERSION" router/* --clobber
+
   notify-main-failure:
-    needs: [build, tag, publish, locks]
+    needs: [build, tag, publish, locks, router, attach-router]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
     secrets: inherit
