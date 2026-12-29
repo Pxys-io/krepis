@@ -100,6 +100,21 @@ def test_tool_calls_that_cannot_run_turn_health_red_at_the_limit(tmp_path: Path,
             f"{last if last.isidentifier() else 'other'})"
 
 
+@pytest.mark.parametrize(("listed", "reason"), [
+    (["plan-model"], "model setup broken: plan-model"),
+    (["ok-1", "a b", 7, None, "x" * 200], "model setup broken: ok-1"),
+    ([f"m{n}" for n in range(7)], "model setup broken: m0, m1, m2, m3, m4 and 2 more"),
+    (["a b", 7], ""), ([], ""), ("plan-model", ""), (None, "")])
+def test_a_model_whose_sign_in_broke_turns_health_red_while_the_next_one_answers(tmp_path: Path, listed: object,
+                                                                                 reason: str) -> None:
+    path = tmp_path / "heartbeat.json"
+    path.write_text(json.dumps({"updated": NOW.timestamp(), "connected": True, "inference_available": True,
+                                **({} if listed is None else {"models_setup_failed": listed})}))
+    record = publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
+    assert (record["state"], record["state_reason"]) == ("degraded" if reason else "healthy", reason)
+    assert record["setup_failing"] is publish_agens_health.failing(record) is bool(reason)
+
+
 def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_path: Path,
                                                                         settings: Settings) -> None:
     outbox = tmp_path / "outbox"

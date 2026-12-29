@@ -100,6 +100,17 @@ def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:
     return failed, last if isinstance(last, str) and last.isidentifier() else "other"
 
 
+#: A model name as a configuration may hold it. Any other entry is left out, so no free text reaches the record.
+MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
+
+
+def broken_models(heartbeat: dict[str, object]) -> list[str]:
+    """The models whose last call failed for their sign-in or setup. Agens answered with its next model meanwhile.
+    None where the heartbeat has no such list, as from an Agens that does not write one yet."""
+    names = heartbeat.get("models_setup_failed")
+    return [n for n in cast(list[object], names) if isinstance(n, str) and MODEL.fullmatch(n)] if isinstance(names, list) else []
+
+
 def _stale_detail(age: float | None, started: object, now: float) -> str:
     """Why a beat is stale: a restart that has not beaten yet, or a process up but not beating."""
     if (age is None or isinstance(started, bool) or not isinstance(started, (int, float))
@@ -123,6 +134,7 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
     tools = tool_failures(heartbeat)
     # Past the limit the agent cannot do its work even while it answers: red, like a down agent.
     tools_failing = tools is not None and tool_failure_limit is not None and tools[0] >= tool_failure_limit
+    broken = broken_models(heartbeat)
     updated = heartbeat.get("updated")
     timestamp = now.timestamp()
     # Down: no proof of life for longer than the published record's own stale limit. It pages.
@@ -146,6 +158,9 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
             reasons.append("recovery fenced")
         if tools_failing and tools is not None:
             reasons.append(f"{tools[0]} tool calls could not run in the last hour (last: {tools[1]})")
+        if broken:
+            more = f" and {len(broken) - 5} more" if len(broken) > 5 else ""
+            reasons.append(f"model setup broken: {', '.join(broken[:5])}{more}")
         state = "degraded" if reasons else "healthy"
 
     details = {key: heartbeat[key] for key in ("connected", "inference_available")
@@ -162,6 +177,7 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
                            if type(counters.get(key)) is int}
     if tools is not None:
         details["tool_failures"] = tools[0]
+    details["models_setup_failed"] = broken
     return {
         "schema_version": 1,
         "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -172,6 +188,8 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
         # The guard is gone, or the container reached what it denies: fails the unit, so it pages.
         "breached": bool(isolation.failed),
         "tools_failing": tools_failing,
+        # A person must sign in again or repair the setup: no later call does it.
+        "setup_failing": bool(broken),
         details_key: {**details, "network": isolation.details, "status": state, "reasons": reasons},
     }
 
@@ -192,8 +210,8 @@ def not_installed_record(now: datetime, stale_after: int, details_key: str) -> d
 
 
 def failing(record: dict[str, object]) -> bool:
-    """Down, breached, or unable to run its tools: red, and the unit fails so that it pages."""
-    return bool(record["down"] or record["breached"] or record.get("tools_failing"))
+    """Down, breached, unable to run its tools, or with a model whose setup is broken: red, and the unit fails so that it pages."""
+    return bool(record["down"] or record["breached"] or record.get("tools_failing") or record.get("setup_failing"))
 
 
 def publish(record: dict[str, object], *, now: datetime, settings: Settings,
