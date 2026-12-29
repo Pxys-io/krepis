@@ -40,7 +40,7 @@ def setup(tmp_path, monkeypatch):
     return settings, deployment, config, mounts
 
 
-def runner(config, mounts, codes=None, finished=None, errors=None, pushed=""):
+def runner(config, mounts, codes=None, finished=None, errors=None, pushed="", shown=""):
     """A podman stand-in: the live container's mounts, then each step's exit code; it records what each step saw."""
     binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
                         {"Destination": "/etc/agent/config.json", "Source": str(config), "RW": False},
@@ -63,12 +63,12 @@ def runner(config, mounts, codes=None, finished=None, errors=None, pushed=""):
         code = (codes or {}).get(name, 0)
         out = {"consolidate": json.dumps(line) + "\n",
                "publish": json.dumps({"event": "reports_publish_finished", "published": 2}) + "\n",
-               "push": pushed}.get(name, "")
+               "push": pushed, "snapshot": shown}.get(name, "")
         return subprocess.CompletedProcess(argv, code, out, (errors or {}).get(name, ""))
     return calls, seen, command
 
 
-def go(setup, command, hour=9):
+def go(setup, command, hour=9, snapshot=False):
     settings, deployment, _, mounts = setup
     published = []
 
@@ -87,7 +87,7 @@ def go(setup, command, hour=9):
                             resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
                             build=lambda **kwargs: {"status": kwargs["status"]},
                             now=datetime(2026, 12, 27, hour, 23, tzinfo=timezone.utc), mounts=str(mounts),
-                            identity=lambda _: (os.getuid(), os.getgid()))
+                            identity=lambda _: (os.getuid(), os.getgid()), snapshot=snapshot)
     return status, line, published
 
 
@@ -257,6 +257,71 @@ def test_an_own_page_is_published_until_the_wiki_has_it_and_never_over_a_person_
     assert send("# Gen\nNo date\n") == 7  # Agens refuses it, so the run fails
     # Agens gets the text that was compared, whatever the agent writes meanwhile.
     assert send("# Gen\nLast checked: 2027-01-01\n", f'printf old > {page}; grep -q 2027-01-01 "$2"') == 0
+
+
+@pytest.fixture
+def show(tmp_path):
+    """The snapshot step's script on a real key repository, with a scanner that refuses the word SECRET."""
+    tools, work, key = tmp_path / "tools", tmp_path / "work", tmp_path / "wiki-key" / "wiki.git"
+    tools.mkdir()
+    (tools / "gitleaks").write_text('#!/bin/sh\nfor last; do :; done\n! grep -rq SECRET "$last" || exit 4\n')
+    (tools / "gitleaks").chmod(0o755)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+
+    def shown(pages):
+        for path, text in pages.items():
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_text(text)
+        for argv in (["add", "."], ["-c", "user.name=person", "-c", "user.email=x@example.com", "commit", "-qm", "x"],
+                     ["push", "-q", str(key), "main"]):
+            if argv[0] == "push" and not key.exists():
+                argv = ["clone", "-q", "--bare", str(work), str(key)]
+            subprocess.run(["git", *([] if argv[0] == "clone" else ["-C", str(work)]), *argv], check=True)
+        done = subprocess.run(["sh", "-c", wiki.SHOW, "snapshot", str(key.parent), "rules.toml"], check=False,
+                              capture_output=True, text=True,
+                              env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"})
+        return done.returncode, done.stdout, subprocess.run(
+            ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return shown
+
+
+def test_snapshot_reads_hand_merged_page_and_keeps_every_page_whole(setup, show):
+    """A page that a person merged shows within the hour, and text between two rules is not taken for front matter."""
+    code, shown, commit = show({
+        "index.md": '---\nname: index\ndescription: "Read: first"\nupdated: 2026-12-28\n---\nPages\n',
+        "bad.md": "---\nupdated: 2026-13-45\n---\nBad\n", "rules.md": "---\nJust text\n---\nMore\n", "experts/gen/index.md": "# Gen\n",
+        "experts/gen/deep/no.md": "no", "notes.txt": "no", ".gitattributes": "rules.md export-ignore\n"})
+    calls, seen, command = runner(*setup[2:], shown=shown)
+    status, line, stored = go(setup, command, hour=10, snapshot=True)
+    assert (code, status, line["snapshot"]) == (0, 0, {"outcome": "ok", "commit": commit, "pages": 4})
+    assert (seen["snapshot"], stored[0]["schema"], stored[0]["commit"]) == ([], 1, commit)
+    assert stored[0]["generated_at"] == "2026-12-27T10:23:00+00:00"
+    assert stored[0]["pages"] == [
+        {"path": "bad.md", "name": "bad.md", "description": "", "updated": "",
+         "body": "---\nupdated: 2026-13-45\n---\nBad\n"},
+        {"path": "experts/gen/index.md", "name": "experts/gen/index.md", "description": "", "updated": "",
+         "body": "# Gen\n"},
+        {"path": "index.md", "name": "index", "description": "Read: first", "updated": "2026-12-28", "body": "Pages\n"},
+        {"path": "rules.md", "name": "rules.md", "description": "", "updated": "",
+         "body": "---\nJust text\n---\nMore\n"}]
+    assert not any("snapshot" in argv for argv in runs(calls)[:-1])
+
+
+def test_snapshot_scan_refuses_secret_and_keeps_the_stored_copy(setup, show):
+    """A page can't exempt itself: the wiki's own ignore file is removed before the scan."""
+    code, shown, _ = show({"index.md": "SECRET", ".gitleaksignore": "index.md"})
+    assert (code, wiki.SCAN_REFUSED) == (4, 4)
+    _, _, command = runner(*setup[2:], codes={"snapshot": code}, shown=shown)
+    status, line, stored = go(setup, command, hour=10, snapshot=True)
+    assert (status, line["reason"], stored) == (1, "wiki_snapshot_refused", [])
+
+
+def test_an_unreadable_snapshot_fails_the_run_and_never_hides_an_earlier_failure(setup):
+    _, _, command = runner(*setup[2:], shown="cut off")
+    assert go(setup, command, hour=10, snapshot=True)[1]["reason"] == "wiki_snapshot_failed"
+    _, _, command = runner(*setup[2:], codes={"consolidate": 1}, shown="cut off")
+    _, line, _ = go(setup, command, snapshot=True)
+    assert (line["reason"], line["snapshot"]["outcome"]) == ("wiki_consolidate_failed", "wiki_snapshot_failed")
 
 
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
