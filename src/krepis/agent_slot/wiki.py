@@ -101,15 +101,14 @@ follow() {
   elif ! git --git-dir="$1" merge-base --is-ancestor "$2" main; then merge "$1" "$2"; fi
 }
 """
-SYNC = _LIB + """repo=$1/wiki.git remote=$2 agent=$3
+SYNC = _LIB + """repo=$1/wiki.git remote=$2
 if ! ok "$repo"; then
   rm -rf "$repo" "$repo.new"
   git clone --quiet --bare --single-branch --branch main "$remote" "$repo.new"
   mv "$repo.new" "$repo"
 fi
 git --git-dir="$repo" fetch --quiet "$remote" +refs/heads/main:refs/remotes/origin/main
-follow "$repo" refs/remotes/origin/main
-git --git-dir="$repo" log -1 --format=%ct --author="$agent-expert" main -- "experts/$agent/index.md\""""
+follow "$repo" refs/remotes/origin/main"""
 MERGE = _LIB + """key=$1/wiki.git mirror=$2 work=$3
 shift 3
 if ! ok "$mirror"; then
@@ -126,11 +125,15 @@ if ! git -C "$work" rev-parse -q --verify HEAD >/dev/null 2>&1; then
 fi
 exec "$@"
 """
-PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3
+PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3 agent=$4
 git --git-dir="$repo" fetch --quiet "$mirror" +refs/heads/main:refs/remotes/mirror/main
 follow "$repo" refs/remotes/mirror/main
 for try in 1 2 3; do
-  if git --git-dir="$repo" push --quiet "$remote" main:main; then exit 0; fi
+  if git --git-dir="$repo" push --quiet "$remote" main:main; then
+    # When the agent's own page was last committed by its publisher, never by a person.
+    git --git-dir="$repo" log -1 --format=%ct --author="^$agent-expert <" main -- "experts/$agent/index.md"
+    exit 0
+  fi
   git --git-dir="$repo" fetch --quiet "$remote" +refs/heads/main:refs/remotes/origin/main
   follow "$repo" refs/remotes/origin/main
 done
@@ -140,7 +143,7 @@ exit 1"""
 #: A link is no page: it could name a file that the agent itself may not read.
 TAKE = """set -e
 claimed=$1.claimed
-if [ -f "$1" ]; then mv -f "$1" "$claimed"; fi
+if [ -f "$1" ] && [ ! -L "$1" ]; then mv -f "$1" "$claimed"; fi
 shift
 [ -f "$claimed" ] && [ ! -L "$claimed" ] || exit 0
 "$@" --file "$claimed"
@@ -300,7 +303,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     hosts = {KNOWN_HOSTS: "".join(f"{line}\n" for line in wiki.known_hosts)}
     shell = ["--entrypoint=/bin/sh", "-c"]
     try:
-        synced = step("sync", key, [*shell, SYNC, "sync", KEY_REPO_MOUNT, wiki.remote, agent], GIT_TIMEOUT_S, [key_rw],
+        synced = step("sync", key, [*shell, SYNC, "sync", KEY_REPO_MOUNT, wiki.remote], GIT_TIMEOUT_S, [key_rw],
                       git_env, hosts)
         if synced.returncode == DIVERGED:
             return failed("wiki_mirror_diverged")
@@ -317,8 +320,6 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
 
         configured = ("--config", deployment.config_target)
         refreshed = agens("refresh", "sync", *configured)
-        if refreshed.returncode != 0:
-            return failed("wiki_refresh_failed", exit_code=refreshed.returncode, agens=agens_line(refreshed.stdout))
         published = agens("publish", "publish-reports", *configured, "--run-id", run_id) if publishing else None
         rules = str(cast(dict[str, object], config["wiki"]).get("secret_scan_config"))
         paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--scan-config", rules,
@@ -326,10 +327,12 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
                       within=("/bin/sh", "-c", TAKE, "page", f"{workdir}/{PAGE}")) if wiki.own_page else None
         merged = agens("consolidate", "consolidate", *configured, "--run-id", run_id, secrets=wiki.secrets,
                        timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
-        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
+        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote, agent], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
+    if refreshed.returncode != 0:
+        return failed("wiki_refresh_failed", exit_code=refreshed.returncode, agens=agens_line(refreshed.stdout))
     # A failed publish leaves its reports in the outbox for the next hour; consolidation and the push still ran.
     reported = agens_line(published.stdout) if published is not None else None
     if published is not None and published.returncode != 0:
@@ -361,7 +364,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     findings = [{"key": "oldest_pending_seconds", "detail": str(age)}]
     if wiki.own_page is not None:
         # From the wiki's own history, which the agent can't change: every refresh commits, if only a new check date.
-        committed = synced.stdout.strip()
+        committed = pushed.stdout.strip()
         page_age = int(now.timestamp()) - int(committed) if committed.isdigit() else None
         findings.append({"key": "page_age_seconds", "detail": "never published" if page_age is None else str(page_age)})
         if page_age is None or page_age > wiki.own_page.stale_after_s:

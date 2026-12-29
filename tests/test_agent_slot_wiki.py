@@ -40,7 +40,7 @@ def setup(tmp_path, monkeypatch):
     return settings, deployment, config, mounts
 
 
-def runner(config, mounts, codes=None, finished=None, errors=None, synced=""):
+def runner(config, mounts, codes=None, finished=None, errors=None, pushed=""):
     """A podman stand-in: the live container's mounts, then each step's exit code; it records what each step saw."""
     binds = json.dumps([{"Destination": "/var/lib/agent", "Source": "/srv/state", "RW": True},
                         {"Destination": "/etc/agent/config.json", "Source": str(config), "RW": False},
@@ -63,7 +63,7 @@ def runner(config, mounts, codes=None, finished=None, errors=None, synced=""):
         code = (codes or {}).get(name, 0)
         out = {"consolidate": json.dumps(line) + "\n",
                "publish": json.dumps({"event": "reports_publish_finished", "published": 2}) + "\n",
-               "sync": synced}.get(name, "")
+               "push": pushed}.get(name, "")
         return subprocess.CompletedProcess(argv, code, out, (errors or {}).get(name, ""))
     return calls, seen, command
 
@@ -104,7 +104,7 @@ def test_the_deploy_key_reaches_only_the_git_steps_never_the_step_that_calls_the
     assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "refresh": [], "consolidate": ["ROUTER_KEY"],
                     "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
     sync, _, merge, push = runs(calls)
-    assert sync[sync.index("sha256:abc") + 3:] == ["sync", wiki.KEY_REPO_MOUNT, WIKI.remote, AGENT]
+    assert sync[sync.index("sha256:abc") + 3:] == ["sync", wiki.KEY_REPO_MOUNT, WIKI.remote]
     assert merge[-6:] == ["wiki", "consolidate", "--config", "/etc/agent/config.json", "--run-id",
                           "2026-12-27T09:23:00Z"]
     # Only the git steps know how to use a key, and trust no host key but the pinned ones.
@@ -206,11 +206,18 @@ def test_an_own_page_is_published_without_a_credential_and_a_refused_one_pages_b
     assert page[page.index(wiki.TAKE) + 2] == f"/var/lib/agent/work/{wiki.PAGE}"
 
 
+def test_a_failed_refresh_still_pushes_what_an_earlier_run_left_behind(paged):
+    calls, _, command = runner(*paged[2:], codes={"refresh": 1})
+    status, line, _ = go(paged, command, hour=10)
+    assert (status, line["reason"]) == (1, "wiki_refresh_failed")
+    assert wiki.PUSH in runs(calls)[-1]
+
+
 @pytest.mark.parametrize("days", [None, 9, 1])
 def test_an_own_page_not_committed_in_time_turns_the_night_s_record_to_attention(paged, days):
     """A job that runs well but leaves no page would otherwise read as healthy for ever."""
     now = int(datetime(2026, 12, 27, 9, 23, tzinfo=timezone.utc).timestamp())
-    _, _, command = runner(*paged[2:], synced="" if days is None else f"{now - days * 86400}\n")
+    _, _, command = runner(*paged[2:], pushed="" if days is None else f"{now - days * 86400}\n")
     status, line, stored = go(paged, command)
     fresh = days == 1
     assert (status, line.get("reason"), stored) == (
@@ -228,8 +235,10 @@ def test_an_own_page_is_published_once_and_neither_a_newer_nor_a_refused_one_is_
     assert take("exit 1") == (0, {})  # no page waits
     (tmp_path / "private").write_text("private")
     page.symlink_to(tmp_path / "private")
-    assert take("exit 1")[0] == 0  # nor does a link count as one
-    (tmp_path / "private").unlink()
+    (tmp_path / "index.md.claimed").write_text("refused")
+    assert take('grep -q refused "$2"; exit 1')[1]["index.md.claimed"] == "refused"  # a link is no page
+    for left in tmp_path.iterdir():
+        left.unlink()
     page.write_text("one")
     assert take("exit 1") == (1, {"index.md.claimed": "one"})
     assert take(f'grep -q one "$2" && printf two > {page}') == (0, {"index.md": "two"})
@@ -277,7 +286,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     (key / "wiki.git").mkdir(parents=True)  # a first clone that never finished
     state.mkdir()
     mirror, work = state / "wiki.git", state / "wiki"
-    assert sh(wiki.SYNC, str(key), str(remote), "gen") == 0
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     git("-C", str(work), *who, "commit", "-q", "--allow-empty", "-m", "two")
     git("-C", str(work), "push", "-q", "origin", "main")
@@ -285,7 +294,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     for hook in ("pre-push", "reference-transaction", "post-update"):
         (mirror / "hooks" / hook).write_text(f"#!/bin/sh\ntouch {marker}\n")
         (mirror / "hooks" / hook).chmod(0o755)
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "gen") == 0
     assert git("--git-dir", str(remote), "log", "--format=%s", "main").split() == ["two", "one"]
     assert not marker.exists()
     # Another agent pushes to the same wiki between this agent's sync and push: the push merges the two and goes out,
@@ -299,21 +308,21 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     git("-C", str(work), "add", ".")
     git("-C", str(work), *who, "commit", "-qm", "mine")
     git("-C", str(work), "push", "-q", "origin", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "gen") == 0
     assert set(git("--git-dir", str(remote), "log", "--format=%s", "main").splitlines()) == {
         "Merge the wiki's main", "mine", "other", "two", "one"}
-    assert sh(wiki.SYNC, str(key), str(remote), "gen") == 0
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     assert git("--git-dir", str(mirror), "rev-parse", "main") == git("--git-dir", str(remote), "rev-parse", "main")
-    # The first step names when the agent's own page was last committed by its publisher, never by a person.
+    # The push names when the agent's own page was last committed by its publisher, never by a person.
     def own_page():
-        return subprocess.run(["sh", "-c", wiki.SYNC, "sync", str(key), str(remote), "gen"], check=True,
+        return subprocess.run(["sh", "-c", wiki.PUSH, "push", str(key), str(mirror), str(remote), "gen"], check=True,
                               capture_output=True, text=True).stdout.strip()
 
     assert own_page() == ""
     git("-C", str(seed), "pull", "-q")
     (seed / "experts" / "gen").mkdir(parents=True)
-    for author, day in (("gen-expert", "2026-12-26"), ("person", "2026-12-27")):
+    for author, day in (("gen-expert", "2026-12-26"), ("gen-expert-reader", "2026-12-27")):
         (seed / "experts" / "gen" / "index.md").write_text(day)
         git("-C", str(seed), "add", ".")
         subprocess.run(["git", "-C", str(seed), "-c", f"user.name={author}", "-c", "user.email=x@example.com", "commit",
@@ -327,7 +336,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     git("-C", str(seed), "add", ".")
     git("-C", str(seed), *who, "commit", "-qm", "list")
     git("-C", str(seed), "push", "-q", "origin", "main")
-    assert sh(wiki.SYNC, str(key), str(remote), "gen") == 0
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     git("-C", str(work), "fetch", "-q")
     git("-C", str(work), "reset", "-q", "--hard", "origin/main")
@@ -337,12 +346,12 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     (work / "list.md").write_text("a\nb\nc\n  - x\nd\n")
     git("-C", str(work), *who, "commit", "-qam", "ours near")
     git("-C", str(work), "push", "-q", "origin", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "gen") == 0
     assert git("--git-dir", str(remote), "show", "main:list.md") == "a\n- x\nb\nc\n  - x\nd"
     tip = git("--git-dir", str(remote), "rev-parse", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "gen") == 0
     assert git("--git-dir", str(remote), "rev-parse", "main") == tip
-    assert sh(wiki.SYNC, str(key), str(remote), "gen") == 0
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     # Two agents editing the same lines is the one case a person settles.
     git("-C", str(seed), "pull", "-q")
@@ -354,7 +363,7 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     (work / "index.md").write_text("ours\n")
     git("-C", str(work), *who, "commit", "-qam", "ours")
     git("-C", str(work), "push", "-q", "origin", "main")
-    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == wiki.DIVERGED
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote), "gen") == wiki.DIVERGED
 
 
 @pytest.mark.parametrize("finished", [{"oldest_pending_seconds": "soon"}, {"oldest_pending_seconds": ...}])
