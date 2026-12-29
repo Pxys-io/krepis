@@ -2,7 +2,6 @@
 
 use krepis_router::{
     fault::{Fault, Result, Told, end, log},
-    scan::Scan,
     serve,
 };
 use std::{
@@ -28,7 +27,7 @@ async fn main() -> Result<()> {
             .told("an address")
     });
     let (address, start) = (address?, Instant::now());
-    let app = serve::app(Scan::new(scan?));
+    let app = serve::app(scan?);
     let listener = TcpListener::bind(address).await.told("the address")?;
     let address = listener.local_addr().told("the address")?;
     thread::spawn(move || {

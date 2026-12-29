@@ -2,7 +2,12 @@
 
 use crate::fault::{Fault, Result, Told};
 use serde::Deserialize;
-use std::{collections::BTreeSet, net::SocketAddr, time::Instant};
+use std::{collections::BTreeSet, net::SocketAddr};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
 
 /// Anthropic takes no more than 32 MB.
 pub const LARGEST_REQUEST: usize = 32 << 20;
@@ -16,32 +21,18 @@ pub enum Answer {
     Error(String),
 }
 
-pub struct Scan {
-    agent: ureq::Agent,
-    url: String,
-}
-
-impl Scan {
-    pub fn new(address: SocketAddr) -> Self {
-        let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None);
-        Self {
-            agent: config.build().new_agent(),
-            url: format!("http://{address}/"),
-        }
-    }
-
-    /// A `Fault` is one of the scan itself: it says nothing about the request.
-    pub fn ask(&self, body: &[u8], deadline: Instant) -> Result<Answer> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Fault::new("no time left for the scan"));
-        }
-        let asked = self.agent.post(&self.url).config().timeout_global(Some(left)).build();
-        let answer = asked.send(body).told("the scan's address")?;
-        if answer.status() != 200 {
-            return Err(Fault::new(format!("the scan answered {}", answer.status())));
-        }
-        let text = answer.into_body().read_to_string().told("the scan's answer")?;
-        serde_json::from_str(&text).told("the scan's answer")
-    }
+/// A connection for each request: it goes in until our side is closed, and the answer comes until the other one is.
+/// A `Fault` is one of the scan itself: it says nothing about the request.
+pub async fn ask(address: SocketAddr, body: &[u8], deadline: Instant) -> Result<Answer> {
+    let asked = async {
+        let mut stream = TcpStream::connect(address).await?;
+        stream.write_all(body).await?;
+        stream.shutdown().await?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await?;
+        Ok::<_, std::io::Error>(answer)
+    };
+    let answer = timeout_at(deadline, asked).await;
+    let answer = answer.map_err(|_| Fault::new("the scan takes too long"))?;
+    serde_json::from_slice(&answer.told("the scan's address")?).told("the scan's answer")
 }

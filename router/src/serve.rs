@@ -3,7 +3,7 @@
 
 use crate::{
     fault::{end, log},
-    scan::{Answer, LARGEST_REQUEST, Scan},
+    scan::{Answer, LARGEST_REQUEST, ask},
 };
 use axum::{
     Router,
@@ -21,13 +21,13 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use serde_json::json;
-use std::{
-    io::Read,
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
+use std::{io::Read, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    task::block_in_place,
+    time::{self, Instant},
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::block_in_place, time};
 
 /// agentgateway asks once it has the whole request, so this only ends when agentgateway itself is stuck.
 const READING: Duration = Duration::from_secs(10);
@@ -66,11 +66,11 @@ pub async fn serve(listener: TcpListener, app: Router) {
 }
 
 struct Helper {
-    scan: Scan,
+    scan: SocketAddr,
     room: Semaphore,
 }
 
-pub fn app(scan: Scan) -> Router {
+pub fn app(scan: SocketAddr) -> Router {
     let room = Semaphore::new(ROOM);
     Router::new()
         .fallback(judge)
@@ -94,7 +94,7 @@ async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response 
         .as_ref()
         .map_or(0, |body| body.as_ref().map_or(0, |body| body.len()));
     let refused = match body {
-        Ok(Ok(body)) => block_in_place(|| refusal(&helper.scan, &body, start + LONGEST_TIME)),
+        Ok(Ok(body)) => refusal(helper.scan, &body, start + LONGEST_TIME).await,
         _ => Some(bad("a request that can't be read")),
     };
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -122,7 +122,7 @@ fn works(address: SocketAddr, within: Duration) -> bool {
     let answer = |words: &str| {
         let asked = agent
             .post(format!("http://{address}/"))
-            .send(json!({"input": words}).to_string());
+            .send(json!({"model": "none", "input": words}).to_string());
         let answer = asked.ok()?;
         Some((answer.status(), answer.into_body().read_to_string().ok()?))
     };
@@ -141,14 +141,16 @@ fn bad(why: &str) -> Refusal {
     (StatusCode::BAD_REQUEST, why.into())
 }
 
-fn refusal(scan: &Scan, body: &[u8], deadline: Instant) -> Option<Refusal> {
+async fn refusal(scan: SocketAddr, body: &[u8], deadline: Instant) -> Option<Refusal> {
     if body.is_empty() {
         return None; // Such as the question which models there are.
     }
     let mut plain = Vec::new();
     let text = if body.starts_with(&ZSTD) {
-        let read =
-            zstd::Decoder::new(body).and_then(|from| from.take(LARGEST_REQUEST as u64 + 1).read_to_end(&mut plain));
+        let read = block_in_place(|| {
+            let from = zstd::Decoder::new(body)?;
+            from.take(LARGEST_REQUEST as u64 + 1).read_to_end(&mut plain)
+        });
         match read {
             Err(_) => return Some(bad("a compressed request that can't be read")),
             Ok(length) if length > LARGEST_REQUEST => return Some(bad("a request that is too long to scan")),
@@ -157,7 +159,7 @@ fn refusal(scan: &Scan, body: &[u8], deadline: Instant) -> Option<Refusal> {
     } else {
         body
     };
-    match scan.ask(text, deadline) {
+    match ask(scan, text, deadline).await {
         Ok(Answer::Rules(rules)) if rules.is_empty() => None,
         Ok(Answer::Rules(rules)) => Some(bad(&format!("{FOUND} {}", Vec::from_iter(rules).join(", ")))),
         Ok(Answer::Error(why)) => Some((StatusCode::SERVICE_UNAVAILABLE, why)),
@@ -178,8 +180,9 @@ fn refuse(status: StatusCode, why: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body, Bytes};
+    use axum::body::Body;
     use std::convert::Infallible;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
     async fn served(app: Router) -> SocketAddr {
@@ -189,52 +192,53 @@ mod tests {
         address
     }
 
-    /// Answers as `krepis.scan_server` does.
-    async fn scan() -> Scan {
-        let answer = async |body: Bytes| match String::from_utf8_lossy(&body) {
-            text if text.contains("planted") => json!({"rules": ["a-rule", "b-rule"]}),
-            text if text.contains("odd") => json!({"error": "not JSON"}),
-            _ => json!({"rules": []}),
-        };
-        let all = axum::extract::DefaultBodyLimit::disable();
-        Scan::new(
-            served(
-                Router::new()
-                    .fallback(async move |body: Bytes| answer(body).await.to_string())
-                    .layer(all),
-            )
-            .await,
-        )
+    /// Reads to the end of a request, as `krepis.scan_server` does, and answers with what `answer` makes of it.
+    async fn scan(answer: fn(&str) -> &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = String::new();
+                    stream.read_to_string(&mut request).await.unwrap();
+                    stream.write_all(answer(&request).as_bytes()).await.unwrap();
+                });
+            }
+        });
+        address
+    }
+
+    async fn works_well() -> SocketAddr {
+        scan(|request| match request {
+            text if text.contains("planted") => r#"{"rules": ["a-rule", "b-rule"]}"#,
+            text if text.contains("odd") => r#"{"error": "not JSON"}"#,
+            _ => r#"{"rules": []}"#,
+        })
+        .await
     }
 
     fn asked(text: &str) -> Vec<u8> {
         zstd::encode_all(json!({"input": text}).to_string().as_bytes(), 0).unwrap()
     }
 
-    fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(20)
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn only_a_request_that_the_scan_passes_goes_on() {
-        let scan = scan().await;
-        let refused = |body: &[u8]| block_in_place(|| refusal(&scan, body, soon()));
+        let scan = works_well().await;
+        let refused = async |body: &[u8]| refusal(scan, body, Instant::now() + LONGEST_TIME).await;
         for body in [asked("words"), Vec::new(), br#"{"input": "words"}"#.to_vec()] {
-            assert_eq!(refused(&body), None);
+            assert_eq!(refused(&body).await, None);
         }
         let found = bad("a secret, found by a-rule, b-rule");
         for body in [asked("planted"), br#"{"input": "planted"}"#.to_vec()] {
-            assert_eq!(refused(&body), Some(found.clone()));
+            assert_eq!(refused(&body).await, Some(found.clone()));
         }
-        assert_eq!(
-            refused(&asked("odd")),
-            Some((StatusCode::SERVICE_UNAVAILABLE, "not JSON".into()))
-        );
+        let unscanned = (StatusCode::SERVICE_UNAVAILABLE, "not JSON".into());
+        assert_eq!(refused(&asked("odd")).await, Some(unscanned));
         let too_long = zstd::encode_all(&*vec![b' '; LARGEST_REQUEST + 1], 0).unwrap();
         for body in [[ZSTD.as_slice(), b"broken"].concat(), too_long] {
-            assert_eq!(refused(&body).unwrap().0, StatusCode::BAD_REQUEST);
+            assert_eq!(refused(&body).await.unwrap().0, StatusCode::BAD_REQUEST);
         }
-        assert_eq!(refused(&vec![b' '; LARGEST_REQUEST]), None);
+        assert_eq!(refused(&vec![b' '; LARGEST_REQUEST]).await, None);
     }
 
     #[test]
@@ -258,24 +262,27 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_scan_that_does_not_work_refuses_all_and_blames_no_request() {
         let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let mut scans = vec![Scan::new(gone)];
-        for answer in ["", "{}", r#"{"rules": null}"#, r#"{"rules": [], "error": "x"}"#, "[]"] {
-            scans.push(Scan::new(served(Router::new().fallback(async move || answer)).await));
+        let hangs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut scans = vec![gone, hangs.local_addr().unwrap()];
+        for answer in [
+            |_: &str| "",
+            |_: &str| "{}",
+            |_: &str| r#"{"rules": []"#,
+            |_: &str| r#"{"rules": null}"#,
+            |_: &str| r#"{"rules": [], "error": "x"}"#,
+            |_: &str| "[]",
+        ] {
+            scans.push(scan(answer).await);
         }
-        let broken = Router::new().fallback(async || (StatusCode::INTERNAL_SERVER_ERROR, r#"{"rules": []}"#));
-        scans.push(Scan::new(served(broken).await));
-        let hangs = Router::new().fallback(async || time::sleep(Duration::from_secs(60)).await);
-        scans.push(Scan::new(served(hangs).await));
         for scan in scans {
-            let within = Instant::now() + Duration::from_secs(1);
-            let refused = block_in_place(|| refusal(&scan, b"{}", within));
+            let refused = refusal(scan, b"{}", Instant::now() + Duration::from_secs(1)).await;
             assert_eq!(refused.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn requests_that_never_come_or_are_too_long_do_not_stop_the_others() {
-        let app = app(scan().await);
+        let app = app(works_well().await);
         let ask = |body: Body| tokio::spawn(app.clone().oneshot(Request::new(body)));
         let stuck = || Body::from_stream(tokio_stream::pending::<std::result::Result<Vec<u8>, Infallible>>());
         let first = [ask(stuck()), ask(stuck()), ask(vec![b' '; LARGEST_REQUEST + 1].into())];
@@ -293,7 +300,7 @@ mod tests {
             let address = served(app).await;
             block_in_place(|| works(address, Duration::from_secs(5)))
         };
-        assert!(good(app(scan().await)).await);
+        assert!(good(app(works_well().await)).await);
         for answer in ["a request that takes too long to scan", FOUND] {
             assert!(!good(Router::new().fallback(async || refuse(StatusCode::BAD_REQUEST, answer))).await);
         }
@@ -304,7 +311,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn connections_that_send_nothing_do_not_keep_the_others_out() {
-        let address = served(app(scan().await)).await;
+        let address = served(app(works_well().await)).await;
         let silent: Vec<_> = (0..70)
             .map(|_| std::net::TcpStream::connect(address).unwrap())
             .collect();
