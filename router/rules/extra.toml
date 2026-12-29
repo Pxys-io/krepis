@@ -9,3 +9,9 @@ keywords = ["password", "passwd"]
 [[rules.allowlists]]
 # A name that something else puts a value in for: ${DB_PASSWORD}, {{ password }}, <your-password>.
 regexes = ['''^(?:\$?\{+[\w.-]+\}+|<[\w-]+>)(?:\\n)?$''']
+
+# The rule that takes any random-looking text for a key. An id in the form of a UUID is none: Codex sends one as
+# `prompt_cache_key` with each request. The keys of some makers have that form too, and the rules for these makers find them.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+regexes = ['''(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$''']

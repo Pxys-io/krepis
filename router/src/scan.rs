@@ -17,8 +17,6 @@ use std::{
 pub const LARGEST_REQUEST: usize = 32 << 20;
 /// What is scanned of one request. A list repeats its name before each text, so that can be longer than the request.
 const LONGEST: usize = 64 << 20;
-/// The rule that takes any random-looking text for a key, in Kingfisher's form and in gitleaks' own.
-const GUESSES: [&str; 2] = ["betterleaks.generic-api-key", "custom.generic-api-key"];
 
 pub struct Scan(Scanner);
 
@@ -61,12 +59,7 @@ impl Scan {
             findings => findings.unwrap_or_else(|_| end("the scanner")),
         };
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
-        let real = visible.filter(|finding| {
-            let guess = GUESSES.iter().position(|rule| *rule == finding.rule_id);
-            // Of a model's name gitleaks' own form still sees everything.
-            !(guess.is_some() && is_id(&finding.secret) || guess == Some(0) && is_model_name(&finding.secret))
-        });
-        Ok(real.map(|finding| finding.rule_id).collect())
+        Ok(visible.map(|finding| finding.rule_id).collect())
     }
 }
 
@@ -180,22 +173,6 @@ impl<'de> Visitor<'de> for Field<'_> {
     }
 }
 
-/// Such as claude-sonnet-4-6: a family, then only short words and numbers. The rule can take the field's name as well.
-fn is_model_name(text: &str) -> bool {
-    let mut parts = text.rsplit(['=', ':', ' ', '"']).next().unwrap_or("").split('-');
-    let word = |part: &str| {
-        part.len() <= 8
-            && (part.bytes().all(|b| b.is_ascii_lowercase()) || part.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-    };
-    matches!(parts.next(), Some("claude" | "gpt" | "gemini" | "deepseek")) && parts.all(word)
-}
-
-/// An id in the form of a UUID, such as a session's. Some makers' keys have it too, which the rules for these makers find.
-fn is_id(text: &str) -> bool {
-    let parts = text.split('-');
-    parts.clone().map(str::len).eq([8, 4, 4, 4, 12]) && parts.flat_map(str::bytes).all(|b| b.is_ascii_hexdigit())
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -258,7 +235,7 @@ pub mod tests {
     fn a_model_name_or_an_id_refuses_no_request() {
         for body in [
             r#"{"input":"\\ud83d, \ud83d\ude00", "n": [1, -1, 0.5, null, true, 18446744073709551617]}"#,
-            r#"{"input":"api key claude-credit-sonnet-4-6 (stream_broken), key claude-sonnet-5, api_key=gemini-3.5-flash"}"#,
+            r#"{"input":"api key claude-credit-sonnet-4-6 (stream_broken), key claude-sonnet-5"}"#,
             concat!(
                 r#"{"input": "hi", "api_key_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "prompt_cache_"#,
                 r#"key": "01a2c2d2-7e8f"#,

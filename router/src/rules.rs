@@ -15,10 +15,11 @@ const OURS: &str = include_str!("../../src/krepis/dlp_config/gitleaks-custom.tom
 const EXTRA: &str = include_str!("../rules/extra.toml");
 
 pub fn all() -> Result<Rules> {
-    let mut rules = get_builtin_rules(Some(Confidence::Low)).map_err(|_| Fault::new("Kingfisher's rules"))?;
+    let mut rules = get_builtin_rules(None).map_err(|_| Fault::new("Kingfisher's rules"))?;
+    let everywhere = toml::from_str::<File>(EXTRA).told("extra rules")?.allowlists;
     // A later rule replaces an earlier one with the same id, as in gitleaks.
     for (name, text) in [("gitleaks", GITLEAKS), ("nousergon", OURS), ("extra", EXTRA)] {
-        let text = translated(text).map_err(|fault| Fault::new(format!("{name} rules: {fault}")))?;
+        let text = translated(text, &everywhere).map_err(|fault| Fault::new(format!("{name} rules: {fault}")))?;
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().told("rules")?; // this format is read from files only
         file.write_all(text.as_bytes()).told("rules")?;
         let read = Rules::from_toml_file(file.path(), Confidence::Low);
@@ -32,6 +33,9 @@ pub fn all() -> Result<Rules> {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct File {
     rules: Vec<Rule>,
+    /// For the rules that each names, also those of the other files.
+    #[serde(default)]
+    allowlists: Vec<Allowlist>,
     /// What gitleaks never reports. Without it more is found, not less.
     #[serde(rename = "allowlist")]
     _allowlist: Option<Allowlist>,
@@ -73,6 +77,8 @@ struct Rule {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Allowlist {
     #[serde(default)]
+    target_rules: Vec<String>,
+    #[serde(default)]
     regex_target: Target,
     #[serde(default)]
     regexes: Vec<String>,
@@ -95,7 +101,7 @@ enum Target {
 
 /// gitleaks' `entropy` and `allowlists` become a filter, which is true for a finding to drop.
 /// An allowlist that depends on a file's path never applies to a request, and is left out.
-fn translated(text: &str) -> Result<String> {
+fn translated(text: &str, everywhere: &[Allowlist]) -> Result<String> {
     let mut rules = Vec::new();
     let file = toml::from_str::<File>(text).told("not gitleaks' form")?;
     if file.rules.is_empty() {
@@ -110,7 +116,8 @@ fn translated(text: &str) -> Result<String> {
         if let Some(least) = rule.entropy {
             drop.push(format!("entropy(finding[\"secret\"]) <= {least:?}"));
         }
-        for list in rule.allowlists.iter().filter(|list| list.paths.is_none()) {
+        let named = everywhere.iter().filter(|list| list.target_rules.contains(&rule.id));
+        for list in rule.allowlists.iter().chain(named).filter(|list| list.paths.is_none()) {
             if list.condition.is_some() {
                 return Err(Fault::new("an allowlist with a condition"));
             }
@@ -187,7 +194,7 @@ mod tests {
             "rules = []\n[extend]\nuseDefaults = true",
             "rules = []\n[allowlist]\nregex = ['a']",
         ] {
-            assert!(translated(wrong).is_err(), "{wrong}");
+            assert!(translated(wrong, &[]).is_err(), "{wrong}");
         }
     }
 }
