@@ -387,29 +387,44 @@ def journal(tmp_path, monkeypatch):
     return holds
 
 
+def at(line, hours=0, **fields):
+    """The line as if of some hours ago, with other fields; None takes one out."""
+    changed = {**json.loads(line), **fields, "time": (datetime.now(UTC) - timedelta(hours=hours)).isoformat()}
+    return json.dumps({name: value for name, value in changed.items() if value is not None})
+
+
 def test_a_call_of_the_new_router_is_lost_sent_twice_or_filed_with_a_wrong_price_plan_or_count(router, run, journal):
     serve(router, "a")
-    journal("Started The model gateway.", None, *GATEWAY)
+    journal("Started The model gateway.", None, *map(at, GATEWAY))
     for _ in range(2):
         code, error, summary = run(gateway_unit="gateway.service")
         assert (code, error) == (0, None) and summary.endswith("; 8 call(s) of the new router in the last 3 days")
     calls = ours(router, "provider, model, group_asked, status, spend_usd, input_tokens, output_tokens, cached_tokens, app")[1:]
-    sonnet, flash = "claude-sonnet-5-6", "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    sonnet = "claude-sonnet-5-6"
     assert calls == [
         ("anthropic", sonnet, "claude-sonnet", "success", 0.00133, 910, 50, 600, "app"),
         ("anthropic", sonnet, "claude-sonnet", "success", 0.00133, 910, 50, 600, "app"),
         ("anthropic", sonnet, "claude-sonnet", "failure", 0, 0, 0, 0, "app"),
         ("claude-plan", sonnet, sonnet, "success", 0, 910, 50, 600, "app"),
         ("claude-plan", sonnet, sonnet, "failure", 0, 0, 0, 0, "app"),
-        ("deepinfra", flash, "deepseek-flash", "success", 0.00005564, 1000, 50, 600, "app"),
+        ("deepinfra", "d", "deepseek-flash", "success", 0.00005564, 1000, 50, 600, "app"),
         (None, "nope", "nope", "failure", 0, 0, 0, 0, "app"),
         ("chatgpt", "gpt-6.2-sol", "gpt-6.2-sol", "success", 0, 1000, 50, 600, "app"),
     ]
     assert ours(router, "ended_at - started_at")[1] == (timedelta(milliseconds=4),)
 
 
-def test_a_journal_that_cannot_be_read_or_shows_nothing_reads_as_healthy(router, run, journal):
+def test_half_a_count_is_kept_as_a_whole_one(router, run, journal):
     serve(router, "a")
-    for messages, code in (GATEWAY, 1), ((), 0):
+    journal(at(GATEWAY[0], **{"gen_ai.usage.output_tokens": None}))
+    assert run(gateway_unit="gateway.service")[0] == 0
+    assert ours(router, "input_tokens, cached_tokens, total_tokens, spend_usd")[1:] == [(0, 0, 0, 0.00133)]
+
+
+def test_a_journal_without_the_requests_of_today_reads_as_healthy(router, run, journal):
+    serve(router, "a")
+    for messages, code in ([at(GATEWAY[0])], 1), ((), 0), (["Started The model gateway.", at(GATEWAY[0], hours=3)], 0):
         journal(*messages, code=code)
         assert run(gateway_unit="gateway.service")[:2] == (2, ANY)
+    journal(at(GATEWAY[0]))
+    assert run(gateway_unit="gateway*.service")[:2] == (2, ANY)  # It would read the lines of other units too.

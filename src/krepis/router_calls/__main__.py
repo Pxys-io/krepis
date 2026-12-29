@@ -71,7 +71,7 @@ def run(settings: Settings, now: datetime, run_id: str) -> tuple[str | None, str
     with connected(router_database(settings)) as router:
         with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)) as ours:
             result = sync(router, ours, settings.table, run_id, clear_before=limit)
-            gateway = copy(ours.cursor(), settings.table, settings.gateway_unit) if settings.gateway_unit else None
+            gateway = copy(ours.cursor(), settings.table, settings.gateway_unit, now) if settings.gateway_unit else None
         error, summary = verdict(result, now)
         if gateway is not None:
             summary += f"; {gateway} call(s) of the new router in the last {GATEWAY_DAYS} days"
