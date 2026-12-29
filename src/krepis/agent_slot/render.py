@@ -49,6 +49,12 @@ def render(deployment: Deployment, directory: Path) -> None:
     unit = deployment.systemd
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
     release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
+    staged_config = None
+    if directory.name == "systemd" and directory.parent.name.endswith(".new"):
+        from .deployment import release_defaults
+
+        staged_config = directory.parent / "config" / release.source.config.name
+        _ = release_defaults(staged_config, deployment)
     home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
@@ -232,8 +238,8 @@ WantedBy=timers.target
         _ = (directory / name).write_text(body, encoding="utf-8")
 
     # host_deploy reads enable again from the staged release after the render command exits.
-    if directory.name == "systemd" and directory.parent.name.endswith(".new"):
-        deployment.write_staged_enable(directory.parent / "config" / release.source.config.name)
+    if staged_config is not None:
+        deployment.write_staged_enable(staged_config)
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
@@ -291,17 +297,6 @@ StandardError=journal
 """
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
              (f"agent-job-{name}@.service", job_service)]
-    for job_name, entry in sorted(agent.jobs.items()):
-        if entry.run_when is None:
-            continue
-        try:
-            per_job = job.service(name, job_name, entry, python=python, config=config, path=path,
-                                  failure_page=failure_page, registry=registry, unit=agent.unit,
-                                  memory=memory(limits))
-            service_name = job.service_name(name, job_name)
-        except ValueError as error:
-            raise RenderRefused(str(error)) from None
-        units.append((service_name, per_job))
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)

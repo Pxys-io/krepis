@@ -42,6 +42,18 @@ pip install krepis
 | `llm_usage` | Daily LLM usage table, by app and model, from `router_calls` and `llm_trace.v1` rows, and its view in schema `console` (`agent-slot-host` extra) |
 | `router_calls` | Hourly copy of the router's calls from LiteLLM's spend log into one table of our own columns; it can then clear old ones there (`agent-slot-host` extra) |
 
+### Agent slot defaults
+
+Put `agent_defaults.yaml` and/or `agens-defaults.json` beside the agents directory, inside the
+product folder. If `layout.agents_dir` is the product folder itself, put them directly in that
+folder. Each file is optional. Shared keys and values can use `{agent}`, `{Agent}`, and `{AGENT}`.
+Per-agent mappings merge over the defaults, lists append, and other values replace the defaults.
+Keep `slot.secrets` and `live.secrets` in each agent's own `agent.yaml`.
+
+A release must contain the same shared files as its product Git tree. For agents inside the product,
+the slot hashes the effective documents, so moving settings to defaults does not change that identity.
+On upgrade, a previously byte-hashed release in that layout can receive a new identity once.
+
 ## Development
 
 ```bash
