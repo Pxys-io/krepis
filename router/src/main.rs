@@ -3,16 +3,21 @@
 
 use kingfisher_rules::{RuleCacheConfig, RulesDatabase};
 use krepis_router::{
+    alert::Alerts,
     config,
     fault::{Fault, Result, Told, end, log},
-    rules, scan, serve, upkeep,
+    plan::Plans,
+    rules,
+    scan::Scan,
+    serve::{self, Helper},
+    upkeep::Upkeep,
 };
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, time};
+use tokio::{net::TcpListener, sync::watch, time};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -33,12 +38,19 @@ async fn main() -> Result<()> {
     let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
         .map_err(|_| Fault::new("the rules don't compile"))?;
     let count = rules.num_rules();
-    let app = serve::app(Arc::new(scan::Scan::new(rules)));
+    let (plans, mut read) = watch::channel(Plans::default());
+    let app = serve::app(Helper {
+        scan: Arc::new(Scan::new(rules)),
+        plans: read.clone(),
+        begun: Mutex::default(),
+        alerts: Arc::new(Alerts::new(std::mem::take(&mut config.alert))),
+    });
     serve::check(&app).await;
     // Only now, so that an open port means that it scans.
     let listener = TcpListener::bind(config.scan).await.told("the address")?;
-    // After the address, so that a second program on it ends before it writes anything.
-    let upkeep_ended = upkeep::Upkeep::start(config)?;
+    // After the address, so that a second program on it ends before it writes anything. It closes the plans until their use
+    // is read, and nothing is answered before.
+    Upkeep::start(config, plans)?;
     log(
         "ready",
         serde_json::json!({"rules": count, "seconds": start.elapsed().as_secs_f64()}),
@@ -53,6 +65,6 @@ async fn main() -> Result<()> {
     tokio::select! {
         ended = axum::serve(listener, app) => ended.told("the server"),
         // Only a panic ends it. The program ends too, so that whatever started it sees that and starts it again.
-        _ = upkeep_ended => Err(Fault::new("the upkeep ended")),
+        () = async { while read.changed().await.is_ok() {} } => Err(Fault::new("the upkeep ended")),
     }
 }

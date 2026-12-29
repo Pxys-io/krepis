@@ -3,11 +3,12 @@ name = "krepis-router"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "What agentgateway lacks for our router: its settings and a secret scan."
+description = "What agentgateway lacks for our router: its settings, a secret scan and the use of the plans."
 publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+humantime = "2"
 kingfisher-rules = "5.0.1"
 kingfisher-scanner = "6.0.1"
 regex = "1"
