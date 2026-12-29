@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import tempfile
 import re
 import time
 from collections.abc import Callable, Generator
@@ -144,17 +145,24 @@ def read_pointer(root: Path) -> dict[str, object]:
 def atomic_json(path: Path, row: dict[str, object]) -> None:
     """Persist the intent before any restart, including across a machine crash."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp = path.with_suffix(".tmp")
-    with temp.open("w") as output:
-        json.dump(row, output, sort_keys=True)
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(temp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        os.fsync(fd)
+        with os.fdopen(fd, "w") as output:
+            json.dump(row, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
     finally:
-        os.close(fd)
+        os.close(directory)
 
 
 def gate_reason(gate: dict[str, object], *, agent: str, ref: str, pinned: str) -> str | None:
@@ -260,10 +268,15 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     key = f"rel:{gate['inputs_sha256']}"
     if key == state.get("current"):
         # A matching pointer proves only what was promoted; since then a reboot can stop the unit
-        # and an image prune can delete its image.
+        # and an image prune can delete its image. The runtime checks lead runs and holds the
+        # exclusive leads lock around any restart.
         try:
             repaired = runtime.ensure_running(deployed.pin)
         except Refused as error:
+            if str(error) == LEAD_RUNNING:
+                waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+                if waiting is not None:
+                    return waiting
             return {"outcome": "down", "reason": str(error), "release": key}
         if repaired:
             return {"outcome": "repaired", "reason": repaired, "release": key}

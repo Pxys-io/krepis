@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import time
 from functools import partial
 from pathlib import Path
@@ -63,7 +64,8 @@ def release_lag(root: Path, gate: dict[str, object], result: dict[str, object],
     except Refused:
         current = None  # an unreadable pointer is itself a refusal; the newest release is not live
     prior = live.object_file(root / LAG_STATE)
-    if result.get("outcome") == "held" or (newest is not None and newest == current):
+    live_outcome = result.get("outcome") in ("kept", "repaired", "unchanged")
+    if result.get("outcome") == "held" or (newest is not None and newest == current and live_outcome):
         if prior.get("paged") is True and isinstance(prior.get("key"), str):
             atomic_json(root / CLEAR_PENDING, {"keys": sorted({*_pending_clears(root), str(prior["key"])})})
         (root / LAG_STATE).unlink(missing_ok=True)
@@ -343,8 +345,10 @@ def _promote_newest(root: Path, s3: slot.ObjectStore, settings: Settings, agent:
             return gate, None
     except SlotRecordUnreadable as exc:
         result = {"outcome": "refused", "reason": str(exc)}
-    except (Refused, image.ImageRefused, OSError, ValueError) as exc:
+    except (Refused, image.ImageRefused, ValueError) as exc:
         result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+    except (OSError, subprocess.SubprocessError) as exc:
+        result = {"outcome": "refused", "reason": f"{type(exc).__name__}: live file error"[:300]}
     return gate, result
 
 
@@ -386,9 +390,19 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
     except Refused:
         interrupted = False  # promote refuses an unreadable pointer below, and the release lag ages
     if args.command == "recover" or interrupted:
-        _, result = transaction(lambda: recover(root=root, runtime=runtime))
+        try:
+            _, result = transaction(lambda: recover(root=root, runtime=runtime))
+        except (Refused, image.ImageRefused, ValueError) as error:
+            result = {"outcome": "down", "reason": f"{type(error).__name__}: {error}"[:300]}
+        except (OSError, subprocess.SubprocessError) as error:
+            result = {"outcome": "down", "reason": f"{type(error).__name__}: live file error"[:300]}
         if result is not None:
-            publish(gate, result, now=time.time())
+            now = time.time()
+            lag = release_lag(root, gate, result, now)
+            try:
+                publish(gate, result, now=now, lag=lag)
+            finally:  # a failed publication must not withhold the page or a pending clear
+                alert_lag(args.agent, root, lag, page=page, clear=clear)
         return 0
     _retry_publications(root, gate, publish)
     gate, result = _promote_newest(
