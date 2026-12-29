@@ -376,11 +376,14 @@ GATEWAY = (Path(__file__).parent / "fixtures" / "agentgateway_calls.jsonl").read
 
 @pytest.fixture
 def journal(tmp_path, monkeypatch):
-    """What journalctl prints, and how it ends."""
-    def holds(*messages, code=0):
-        lines = [json.dumps({"__CURSOR": f"new{n:02}", "MESSAGE": message}) for n, message in enumerate(messages)]
-        (tmp_path / "lines").write_text("".join(f"{line}\n" for line in lines))
-        (tmp_path / "journalctl").write_text(f"#!/bin/sh\ncat {tmp_path}/lines\nexit {code}\n")
+    """What journalctl prints, and how it ends. `asked`: the entrance's lines, each with its age in minutes."""
+    def holds(*messages, asked=(), code=0):
+        entries = [{"__CURSOR": f"new{n:02}", "MESSAGE": message} for n, message in enumerate(messages)]
+        ids = [{"MESSAGE": request_id, "__REALTIME_TIMESTAMP": str(int((datetime.now(UTC).timestamp() - age * 60) * 1e6))}
+               for request_id, age in asked]
+        for name, lines in ("--unit", entries), ("--identifier", ids):
+            (tmp_path / name).write_text("".join(f"{json.dumps(line)}\n" for line in lines))
+        (tmp_path / "journalctl").write_text(f"#!/bin/sh\ncat {tmp_path}/$1\nexit {code}\n")
         (tmp_path / "journalctl").chmod(0o755)
 
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -440,6 +443,19 @@ def test_a_table_from_before_a_column_stops_the_copy(router, run):
     router.cursor().execute("ALTER TABLE calls.call DROP COLUMN failure")
     serve(router, "b")
     assert run()[0] == 0 and ours(router, "failure") == [(None,), (None,)]
+
+
+def test_a_request_that_the_router_wrote_no_line_for_goes_unseen(router, run, journal):
+    serve(router, "a")
+    both = {"gateway_unit": "gateway.service", "entrance_identifier": "entrance"}
+    one, other = at(GATEWAY[0], request_id="1a"), at(GATEWAY[-4], request_id="2b")  # The other asks for the list of models.
+    # Too new to have both lines, and so old that the router's may be gone.
+    journal(one, other, asked=[("1a", 30), ("2b", 30), ("3c", 1), ("4d", 3 * 24 * 60)])
+    assert run(**both)[:2] == (0, None)
+    journal(one, other, asked=[("1a", 30), ("5e", 30)])
+    assert "1 request(s) that the entrance passed on have no line, the first 5e" in run(**both)[1]
+    journal(one)
+    assert "the entrance names no request" in run(**both)[1]
 
 
 def test_a_journal_without_the_requests_of_today_reads_as_healthy(router, run, journal):

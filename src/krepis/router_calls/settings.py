@@ -20,10 +20,12 @@ class Settings(StrictModel):
     clear_after_days: PositiveInt | None = Field(
         default=None, description="Delete a call from the router's table this long after its start, once our table holds "
         "it. Unset: never.")
-
     gateway_unit: str | None = Field(
-        default=None, pattern=r"^[\w@.-]+\.service$", description="The systemd unit of the new router, agentgateway with `logging: {format: json}`. Its calls are "
-        "read from the journal, which this job's account has to be allowed to read.")
+        default=None, pattern=r"^[\w@.-]+\.service$", description="The systemd unit of the new router, agentgateway with "
+        "`logging: {format: json}`. Its calls are read from the journal, which this job's account has to be allowed to read.")
+    entrance_identifier: str | None = Field(
+        default=None, pattern=r"^[\w-]+$", description="Under this name the proxy before the new router writes the id of each "
+        "request that it passed on, and nothing else, to the journal. The router's line has the same id as `request_id`.")
 
     @model_validator(mode="after")
     def _one_source(self) -> Settings:
