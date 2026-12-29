@@ -17,9 +17,10 @@ START = datetime(2030, 1, 7, 4, tzinfo=timezone.utc)
 LIMITS = "write = ['a']\n[x-usage-line]\npercent = 98\nhours = 153\n"
 
 
-def _record(used: float | None, *, written: datetime, start: datetime = START) -> bytes:
+def _record(used: float | None, *, written: datetime, start: datetime = START, seen: dict[float, float] | None = None) -> bytes:
     return json.dumps({"utc": written.isoformat(), "reason": None, "weekly": used is not None and {
-        "used_percent": used, "week_start": start.isoformat(), "resets_at": (start + timedelta(days=7)).isoformat()}}).encode()
+        "used_percent": used, "week_start": start.isoformat(), "resets_at": (start + timedelta(days=7)).isoformat(),
+        "first_seen": [(percent, (start + timedelta(hours=hour)).isoformat()) for percent, hour in (seen or {}).items()]}}).encode()
 
 
 class Store:
@@ -71,13 +72,34 @@ def test_new_work_waits_until_the_line_reaches_the_use(tmp_path: Path, used: flo
     assert _said(_line(tmp_path, Store(_record(used, written=now)), now)) == said
 
 
+@pytest.mark.parametrize(("used", "hours", "seen", "said"), [
+    (49.9, 1, {}, {"open": True}),
+    (50, 24, {10: 2, 50: 24}, {"open": True}),
+    (74, 88.5, {10: 2, 51: 24, 74: 60}, {"open": True}),  # half of the other 48 is due halfway between hours 24 and 153
+    (74, 88, {10: 2, 51: 24, 74: 60}, {"open": False, "resets_at": "2030-01-10T20:30:00Z"}),
+    (74, 112.5, {50: 72}, {"open": True}),
+    (74, 112, {50: 72}, {"open": False, "resets_at": "2030-01-11T20:30:00Z"}),
+    (97, 160, {50: 155}, {"open": True}),
+    (98, 160, {50: 24}, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}),
+    (50, 78, {}, {"open": False, "resets_at": "2030-01-10T10:03:40Z"}),  # as for a plan without a free part
+], ids=["nothing is spread before", "at the free part", "below the rest's line", "above it", "used up later", "above the later line",
+        "used up after the line's end", "at the limit", "a meter that doesn't say when"])
+def test_a_free_part_may_be_used_at_any_time_and_only_the_rest_is_spread(
+        tmp_path: Path, used: float, hours: float, seen: dict[float, float], said: object) -> None:
+    now = START + timedelta(hours=hours)
+    limits = LIMITS + "[x-usage-line.free]\nclaude-plan = 50\n"
+    assert _said(_line(tmp_path, Store(_record(used, written=now, seen=seen)), now, limits)) == said
+
+
 @pytest.mark.parametrize(("body", "limits"), [
     (None, LIMITS), (b"{", LIMITS), (_record(None, written=START), LIMITS),
     (_record(0, written=START - timedelta(hours=5)), LIMITS),
     (_record(0, written=START + timedelta(hours=1)), None),
     (_record(0, written=START + timedelta(hours=1)), "write = ['a']"),
     (_record(0, written=START + timedelta(hours=1)), LIMITS.replace("98", "980")),
-], ids=["no record", "half a record", "a meter that failed", "an old record", "no limits file", "no line in it", "a wrong line"])
+    (_record(0, written=START + timedelta(hours=1)), LIMITS + "free = {claude = 50}"),
+    (_record(0, written=START + timedelta(hours=1)), LIMITS + "free = {claude-plan = 98}"),
+], ids=["no record", "half a record", "a meter that failed", "an old record", "no limits file", "no line in it", "a wrong line", "a free part of no plan", "nothing left to spread"])
 def test_no_work_starts_when_the_use_or_the_line_is_unknown(tmp_path: Path, body: bytes | None, limits: str | None) -> None:
     assert _said(_line(tmp_path, Store(body), START + timedelta(hours=2), limits)) == {"open": None}
 

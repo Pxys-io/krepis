@@ -43,6 +43,8 @@ Number = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 class Line(BaseModel):
     percent: Annotated[float, Field(gt=0, le=100)]
     hours: Annotated[float, Field(gt=0, le=168)]
+    #: By plan, how much of the week may be used at any time. The line spreads only the rest, from when that much was used.
+    free: dict[str, Annotated[float, Field(gt=0, lt=100)]] = {}
 
 
 class Meter(BaseModel):
@@ -53,6 +55,8 @@ class Week(BaseModel):
     used_percent: Number
     week_start: AwareDatetime
     resets_at: AwareDatetime
+    #: Each percentage that the meter saw this week, and when first, in order.
+    first_seen: list[tuple[Number, AwareDatetime]] = []
 
 
 class Record(BaseModel):
@@ -86,7 +90,19 @@ def unusable(record: Record, now: datetime) -> str | None:
     return None if record.weekly.week_start <= now < record.weekly.resets_at + NEW_WEEK else "another_week"
 
 
-def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
+def due(week: Week, line: Line, free: float) -> datetime:
+    """When the line reaches what is used, if it ever does. Without the time at which the free part was used up, the whole
+    week is spread, as for a plan that has none: that lets work start later, never sooner."""
+    if week.used_percent < free:
+        return week.week_start
+    since = next((seen for used, seen in week.first_seen if used >= free), None)
+    if since is None:
+        free, since = 0, week.week_start
+    end = week.week_start + timedelta(hours=line.hours)
+    return since + max(end - since, timedelta(0)) * ((week.used_percent - free) / (line.percent - free))
+
+
+def standing(record: Record, line: Line, free: float, now: datetime) -> dict[str, object]:
     """Whether new work may start, and if not, when the line reaches what is used, or the next week is read."""
     if unusable(record, now):
         return {"open": None}
@@ -95,7 +111,7 @@ def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
     if now >= until:
         until += NEW_WEEK
     elif week.used_percent < line.percent:
-        until = min(until, week.week_start + timedelta(hours=week.used_percent * line.hours / line.percent))
+        until = min(until, due(week, line, free))
     if now >= until:
         return {"open": True}
     return {"open": False, "resets_at": until.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
@@ -115,11 +131,14 @@ class PlanLine:
     def _plan(self, mode: str) -> dict[str, object]:
         line = self._line.get("limits", self._read_line)
         record = self._records[mode].get(mode, lambda: self._read_record(mode))
-        return standing(record, line, self._clock()) if line and record else {"open": None}
+        return standing(record, line, line.free.get(mode, 0), self._clock()) if line and record else {"open": None}
 
     def _read_line(self) -> Line:
         limits = tomllib.loads(Path(self._usage.limits).read_text(encoding="utf-8"))
-        return Line.model_validate(limits[TABLE])
+        line = Line.model_validate(limits[TABLE])
+        if any(mode not in self._usage.meters or free >= line.percent for mode, free in line.free.items()):
+            raise ValueError("the free part of a plan names no plan, or leaves nothing to spread")
+        return line
 
     def _read_record(self, mode: str) -> Record:
         meter = Meter.model_validate(yaml_document(Path(self._usage.meters[mode]).read_text(encoding="utf-8")))
