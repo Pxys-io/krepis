@@ -1,0 +1,26 @@
+[package]
+name = "krepis-router"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Asks our secret scan about each request that agentgateway gets."
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+ureq = { version = "3", default-features = false }
+zstd = "0.13"
+
+[dev-dependencies]
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
