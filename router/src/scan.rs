@@ -3,9 +3,10 @@
 use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::de::IgnoredAny;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     rc::Rc,
     sync::{Arc, LazyLock},
@@ -39,7 +40,12 @@ impl Scan {
         }
         let body = std::str::from_utf8(body).told("the body")?;
         let _: IgnoredAny = serde_json::from_str(body).told("the body")?;
-        self.found(&lines(body, deadline)?, deadline)
+        let found = self.found(&lines(body, deadline)?, deadline)?;
+        // Here for everything before it: whatever took too long, no late answer lets a request go on.
+        if Instant::now() >= deadline {
+            return Err(too_slow());
+        }
+        Ok(found)
     }
 
     /// Ends the program if the scanner fails, because then no request can be scanned.
@@ -81,17 +87,34 @@ fn today(name: &str) -> Option<&'static str> {
     (!expression.is_empty() && rest.trim_start().starts_with(')')).then_some(expression)
 }
 
-/// Every name and every text of the request, each from a line of its own on. A text stands behind the name of its field, which
-/// can tell that it is a secret, and one in a list behind the name of the list, as `krepis.session_dlp` scans them.
+/// The text without what isn't scanned. Today's expression ends an id at a sign of no word, and the two languages differ on
+/// which signs beyond ASCII are part of one. So an id next to such a sign is scanned.
+fn scanned(text: &str) -> Cow<'_, str> {
+    NO_SECRET.replace_all(text, |found: &Captures| {
+        let Some(found) = found.get(0) else {
+            return String::new();
+        };
+        let before = text[..found.start()].chars().next_back();
+        let after = text[found.end()..].chars().next();
+        if before.into_iter().chain(after).all(|sign| sign.is_ascii()) {
+            "[left out]".into()
+        } else {
+            found.as_str().into()
+        }
+    })
+}
+
+/// Every text of the request, each on a line behind the name of its field, which can tell that it is a secret, and one in a
+/// list behind the name of the list. These are the lines that `krepis.session_dlp` scans. After them comes every name.
 fn lines(body: &str, deadline: Instant) -> Result<String> {
-    let (mut lines, mut rest) = (String::new(), body);
-    let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("".into(), Vec::new());
+    let (mut texts, mut names, mut length, mut rest) = (String::new(), String::new(), 0, body);
+    let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("\"\"".into(), Vec::new());
     while let Some((between, after)) = rest.split_once('"') {
         if Instant::now() >= deadline {
             return Err(too_slow());
         }
-        let whole;
-        (whole, rest) = unescaped(after).told("the body")?;
+        let text;
+        (text, rest) = unescaped(after).told("the body")?;
         for sign in between.chars() {
             match sign {
                 '{' | '[' => around.push(Rc::clone(&name)),
@@ -99,18 +122,18 @@ fn lines(body: &str, deadline: Instant) -> Result<String> {
                 _ => {}
             }
         }
-        let text = NO_SECRET.replace_all(&whole, "[left out]");
-        if rest.trim_start().starts_with(':') {
-            name = (*text).into();
-            lines.extend(["\"", &name, "\"\n"]);
-        } else {
-            lines.extend(["\"", &name, "\" = ", &text, "\n"]);
-        }
-        if lines.len() > LONGEST {
+        length += name.len() + text.len();
+        if length > LONGEST {
             return Err(Fault::new("a request that is too long to scan"));
         }
+        if rest.trim_start().starts_with(':') {
+            name = serde_json::to_string(&text).told("a name")?.into();
+            names.extend([&scanned(&text), "\n"]);
+        } else {
+            texts.extend([&scanned(&format!("{name} = {text}")), "\n"]);
+        }
     }
-    Ok(lines)
+    Ok(texts + &names)
 }
 
 /// A text of JSON up to its end, and what comes after it. Half an emoji, which a program leaves that cuts a text, becomes the
@@ -243,16 +266,23 @@ pub mod tests {
         let now = Instant::now();
         assert!(lines(r#"{"input": "a"}"#, now).is_err());
         assert!(SCAN.found("text", now).is_err());
+        assert!(SCAN.rules(b"1", now).is_err());
     }
 
     #[test]
     fn only_a_whole_id_or_a_long_run_is_left_out() {
         let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
         for left_out in [id, &run] {
-            assert_eq!(NO_SECRET.replace_all(left_out, ""), "");
+            assert_eq!(scanned(left_out), "[left out]");
         }
-        for scanned in [&format!("{id}0"), &format!("0{id}"), &run[1..], "words"] {
-            assert!(!NO_SECRET.is_match(scanned), "{scanned}");
+        for kept in [
+            &format!("{id}0"),
+            &format!("0{id}"),
+            &format!("{id}\u{b2}"),
+            &run[1..],
+            "words",
+        ] {
+            assert_eq!(scanned(kept), *kept);
         }
     }
 }
