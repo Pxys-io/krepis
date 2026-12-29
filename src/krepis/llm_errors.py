@@ -23,9 +23,10 @@ OVERLOADED_STATUSES = frozenset({529})
 #: any three digits, so that a model id or token count is never read as a status.
 _STATUS_IN_TEXT_RE = re.compile(r"[Ee]rror code:\s*(\d{3})\b")
 
-#: LiteLLM appends the fallback's failure to the message of the original error.
+#: LiteLLM appends the fallback's failure to the message of the original error. Its line end is a backslash and an n in a
+#: message that is still JSON, or was printed as part of a dict.
 _FALLBACK_NOISE_RE = re.compile(
-    r"\n?(?:\nLiteLLM: |Received Model Group=|Error doing the fallback:|"
+    r"\n?(?:(?:\n|\\n)+LiteLLM: |Received Model Group=|Error doing the fallback:|"
     r"Available Model Group Fallbacks=).*",
     re.DOTALL,
 )

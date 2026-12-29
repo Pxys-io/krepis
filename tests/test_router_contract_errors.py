@@ -81,9 +81,10 @@ class TestTheSurfacedCauseIsTheChampionsOwn:
         )
         assert "RateLimitError" in aside
 
-    def test_the_note_of_litellm_1_114_is_split_off_too(self):
+    @pytest.mark.parametrize("line_end", ["\n", "\\n"], ids=["message", "message-inside-json"])
+    def test_the_note_of_litellm_1_114_is_split_off_too(self, line_end):
         assert split_fallback_noise(
-            "litellm.RateLimitError: OpenAIException - slow down\n\nLiteLLM: model group 'a' failed with the error above. "
+            f"litellm.RateLimitError: OpenAIException - slow down{line_end * 2}LiteLLM: model group 'a' failed with the error above. "
             "Fallback to b also failed: litellm.RateLimitError: insufficient_quota"
         )[0] == "litellm.RateLimitError: OpenAIException - slow down"
 

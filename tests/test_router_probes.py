@@ -485,7 +485,7 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
 
     def run():
         io = dataclasses.replace(Recorder().io(), alert=live.alert)
-        code = fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
+        code = fd.run(settings, io, _router(["alpha", "beta"], {"alpha": "unauthorized", "beta": "unauthorized"}), dry_run=False)[1]
         seen.append(len(sent))
         chat_up[0] = len(seen) > 1
         return code
@@ -529,7 +529,7 @@ def test_an_alert_whose_run_was_killed_while_sending_is_not_delivered_until_a_la
     io = dataclasses.replace(Recorder().io(), alert=live_io(settings, "x").alert)
 
     def run():
-        return fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
+        return fd.run(settings, io, _router(["alpha", "beta"], {"alpha": "unauthorized", "beta": "unauthorized"}), dry_run=False)[1]
     with pytest.raises(KeyboardInterrupt):
         run()
     dead[0] = False
@@ -544,7 +544,7 @@ def test_a_dry_run_writes_nothing_and_logs_no_error(cli, tmp_path, caplog):
     caplog.set_level("INFO")
     cfg, rec = str(_settings(tmp_path)), Recorder()
     if cli == "funded_depth":
-        code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unfunded"}))
+        code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unauthorized"}))
     else:
         cur = Cur([_spend()])
         io = dataclasses.replace(rec.io(), connect=cur.connection)
@@ -633,14 +633,14 @@ def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tm
 @pytest.mark.parametrize("group", ["low", "alpha"])  # a group may have the name of a model that is in none
 @pytest.mark.parametrize("name", ["alpha", "laptop-only", "in-no-registry"])
 @pytest.mark.parametrize(("verdict", "severity", "says"), [
-    ("servable", None, ""), ("unauthorized", "CRITICAL", "can serve NOTHING"), ("no answer", "WARNING", "could not be measured")])
+    ("servable", None, ""), ("unfunded", None, ""), ("unauthorized", "CRITICAL", "can serve NOTHING"), ("no answer", "WARNING", "could not be measured")])
 def test_a_model_in_no_group_stops_answering_and_nobody_is_told(tmp_path, monkeypatch, group, name, verdict, severity, says):
     waited = []
     monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
     registry = {**REGISTRY, "model_groups": {group: ["beta"], "chaos_probe": ["chaos"]}}
     rec = Recorder()
     router = fd.RouterIO(list_models=lambda: _offer(*{"alpha", "beta", "chaos", name}),
-                         serve=lambda m: ("servable", 200) if m != name or verdict == "servable" else (verdict, 0 if severity == "WARNING" else 401))
+                         serve=lambda m: ("servable", 200) if m != name else (verdict, 0 if severity == "WARNING" else 401))
     fd.run(RouterProbeSettings.load(_settings(tmp_path, registry=registry, group_providers=1)), rec.io(), router, dry_run=False, now=NOW)
     assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == ([(severity, f"router-funded-depth:{severity}:{name}")] if severity else [])
     assert all(f"model(s) {name} {says}" in text for text, _ in rec.alerts)
@@ -666,7 +666,7 @@ def test_a_model_that_is_off_on_purpose_reads_as_a_fault(tmp_path, monkeypatch, 
     assert rec.checks[0]["summary"].endswith("ok; off on purpose: beta")
 
 
-def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
+def test_an_empty_account_is_named_without_an_alert_and_lands_as_rows(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta", "low", "low-alpha", "chaos", "chaos_probe"],
                                 {"beta": "unfunded", "chaos": "not_served"})
     assert code == EXIT_FINDING and record["status"] == "attention"
@@ -674,9 +674,10 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     assert sorted(e["model"] for e in record["entries"]) == ["alpha", "beta"]
     assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe"}
     assert [g["group"] for g in record["groups"]] == ["low"]  # the chaos group never reads as an empty group
-    assert {f["key"] for f in rec.checks[0]["findings"]} == {"beta", "group:low"}
+    assert [f["key"] for f in rec.checks[0]["findings"]] == ["group:low"]
+    assert "no credit: beta" in rec.checks[0]["summary"]
     assert rec.checks[0]["cadence_minutes"] == 60  # it runs hourly: a missed run turns stale within hours, not days
-    assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == [("WARNING", "router-funded-depth:WARNING:beta")]
+    assert not rec.alerts
     insert = rec.sql[-1]
     assert "INSERT INTO praxis.router_funded_depth" in insert[0] and "chaos_probe" in insert[1]
     assert f"fd/hosts/ec2/runs/{NOW:%Y%m%dT%H%M%SZ}.json" in rec.objects
@@ -686,7 +687,7 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"})
     assert (record["status"], code) == ("error", EXIT_FINDING)
     [(text, sent)] = rec.alerts
-    assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
+    assert sent["condition"] == "router-funded-depth:CRITICAL:low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
 
 
 def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_path, monkeypatch):
@@ -705,7 +706,7 @@ def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_
     record, _ = fd.run(RouterProbeSettings.load(_settings(tmp_path)), rec.io(), router, dry_run=False)
     assert len(waited) == 1 and (asked.count("alpha"), asked.count("beta")) == (2, 1)
     assert [g["servable_members"] for g in record["groups"] if g["group"] == "low"] == [["alpha"]]
-    assert [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]  # beta's empty account, not the group
+    assert not rec.alerts
 
 
 def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):
@@ -717,14 +718,15 @@ def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_
 def test_a_failed_alert_is_on_the_record_as_well_as_the_check(tmp_path):
     rec = Recorder()
     io = dataclasses.replace(rec.io(), alert=_raise)
-    _, code = fd.run(RouterProbeSettings.load(_settings(tmp_path)), io, _router(["alpha", "beta"], {"beta": "unfunded"}),
+    _, code = fd.run(RouterProbeSettings.load(_settings(tmp_path)), io, _router(["alpha", "beta"], {"alpha": "unauthorized", "beta": "unauthorized"}),
                      dry_run=False, now=NOW)
     record = json.loads(rec.objects["fd/hosts/ec2/latest.json"])
     assert (code, record["status"], record["summary"]) == (2, rec.checks[0]["status"], rec.checks[0]["summary"])
 
 
-def test_a_model_named_like_a_group_member_is_probed_not_taken_for_an_alias(tmp_path):
-    record, code, rec = _funded(tmp_path, ["alpha", "beta", "low-rogue"], {})
+@pytest.mark.parametrize("verdict", ["servable", "unfunded"])
+def test_a_model_named_like_a_group_member_is_probed_not_taken_for_an_alias(tmp_path, verdict):
+    record, code, rec = _funded(tmp_path, ["alpha", "beta", "low-rogue"], {"low-rogue": verdict})
     assert "low-rogue" in [e["model"] for e in record["entries"]]
     assert [f["key"] for f in rec.checks[0]["findings"]] == ["low-rogue"] and code == EXIT_FINDING
 
@@ -1996,12 +1998,18 @@ def test_what_the_deployment_does_not_do_is_found_and_what_could_not_be_asked_is
 
 @pytest.mark.parametrize("status, message", [(402, {}), (429, {"error_message": "insufficient balance or no resource package"})])
 @pytest.mark.parametrize("server, items", [("edge", [TOOL_ITEM, JSON_ITEM]), ("proxy", [*TOOL_ROUTES, "fallback:high:ec2"])])
-def test_an_account_without_credit_is_named_and_does_not_make_the_check_red(declared, status, message, server, items):
+def test_an_account_without_credit_is_named_and_is_no_fault(declared, status, message, server, items):
     _on(server, lambda body: (status, message))(declared)
     code, found, rec = declared.run()
-    assert (code, rec.checks[0]["status"], rec.alerts) == (3, "attention", [])
-    assert set(found) == set(items)
-    assert all("has no credit" in detail for detail in found.values())
+    assert (code, rec.checks[0]["status"], rec.alerts, found) == (0, "ok", [], {})
+    assert rec.checks[0]["extra"]["coverage"]["no_credit"] == sorted(items)
+
+
+def test_a_provider_that_calls_an_empty_account_a_bad_request_does_not_make_a_declaration_wrong(declared):
+    _on("edge", lambda body: (400, {"error_message": "insufficient balance"}))(declared)
+    code, found, rec = declared.run()
+    assert (code, found) == (0, {})
+    assert rec.checks[0]["extra"]["coverage"]["no_credit"] == sorted([TOOL_ITEM, JSON_ITEM])
 
 
 def test_a_fallback_that_is_refused_for_another_reason_still_fails(declared):
@@ -2211,7 +2219,7 @@ def test_an_account_out_of_credit_is_told_from_a_broken_route() -> None:
     fd.account_entries(account, results, pop)
     fd.account_groups(account, results, pop, 2)
     by_key = {f["key"]: f for f in account.findings()}
-    assert by_key["m-unfunded"]["condition"] == "unfunded"
+    assert "m-unfunded" not in by_key and "no credit: m-unfunded" in account.summary
     assert by_key["m-broken"]["condition"] == "upstream_error"
     assert by_key["group:short-unfunded"]["condition"] == "unfunded"
     assert by_key["group:short-broken"]["condition"] == "group_depth"

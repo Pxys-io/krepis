@@ -4,7 +4,7 @@ One ``max_tokens=1`` completion per entry through the router's authenticated
 edge, with the probe's own consumer credential so its calls are attributable.
 The verdict is the HTTP answer, read by the same
 :func:`krepis.provider_answer.classify` the daily model probe uses
-(``servable``, ``unfunded``, ``unauthorized``, ``route_unconfigured``,
+(``servable``, ``unfunded``, ``maybe_unfunded``, ``unauthorized``, ``route_unconfigured``,
 ``wrong_path``, ``cooled_down``, ``not_served``, ``timeout``, ``unreachable``,
 ``dlp_blocked``, ``error``). A balance read cannot answer this: it is per
 account, needs an adapter per provider, and money in an account does not prove
@@ -26,7 +26,8 @@ enough providers serve anyway. Nothing in the router stands in for a model that 
 one that does not serve is ``error`` too. What serves nothing is asked a second time before that is
 said (:func:`confirm_outages`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
-human must act today (money ran out, or a group or a model in none can serve nothing).
+human must act today: a group or a model in none can serve nothing. An empty account by itself is no such
+thing: its models are named as without credit, and the watch on the balances says when to pay.
 
 It owes every offered and every declared entry and every production group; :class:`~krepis.router_probes._common.Account` turns how each
 ended into the check status and the exit code.
@@ -205,10 +206,12 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
             account.unmeasured(model, str(r["detail"]), condition=model if model in pop.alone else "")
         elif model in pop.chaos:
             account.ok(model)  # unservable by design
-        elif verdict != "servable":
-            account.find(model, f"{verdict} (HTTP {r['http_status']})", failing=model in pop.alone, condition=model if verdict == "unfunded" else "", cause=str(verdict))
+        elif verdict not in ("servable", "unfunded"):
+            account.find(model, f"{verdict} (HTTP {r['http_status']})", failing=model in pop.alone, cause=str(verdict))
         elif model not in pop.owed:
             account.find(model, "offered by the router but not declared active here")
+        elif verdict == "unfunded":
+            account.no_credit(model)
         else:
             account.ok(model)
 
@@ -247,7 +250,7 @@ def _named(groups: Sequence[str], models: Sequence[str]) -> str:
 def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]],
            alone: Mapping[str, str] | None = None) -> Notice:
     """What to say of the entries out of credit, the groups that serve nothing, those whose depth is *unknown*, and the
-    models in no group that do not serve (*alone*: model -> verdict)."""
+    models in no group that do not serve though their account has credit (*alone*: model -> verdict)."""
     alone = alone or {}
     stopped, unasked = [m for m, v in alone.items() if v != "not_probed"], [m for m, v in alone.items() if v == "not_probed"]
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
@@ -256,19 +259,15 @@ def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str]
     if empty or stopped:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
                   for m in cast("list[Mapping[str, object]]", g["non_serving"])} | {alone[m] for m in stopped}
-        action = ("fund the provider today, or rule on dropping " + ("the group" if empty else "the model") if causes == {"unfunded"}
+        action = ("fund the provider today, or rule on dropping the group" if causes == {"unfunded"}
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
         head = "; ".join(part for part in (empty_clause, unknown_clause, issue) if part)
         return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
                       impact=f"every call routed to {', '.join([*empty, *stopped])} fails now")
-    if unknown or unasked:
-        head = "; ".join(part for part in (unknown_clause, issue) if part)
-        return Notice(issue=f"router: {head}",
-                      impact="nobody knows whether those " + ("groups" if unknown else "models") + " can serve", auto_fix="the next run asks again",
-                      action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
-    return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
-                  auto_fix="the router falls back within each group",
-                  action="top up that provider's credit, or ask to retire the entries")
+    head = "; ".join(part for part in (unknown_clause, issue) if part)
+    return Notice(issue=f"router: {head}",
+                  impact="nobody knows whether those " + ("groups" if unknown else "models") + " can serve", auto_fix="the next run asks again",
+                  action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
 
 
 def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run: bool,
@@ -301,7 +300,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
     empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
     unknown = [str(g["group"]) for g in groups if not account.measured(f"group:{g['group']}")]
-    alone = {str(r["model"]): str(r["verdict"]) for r in results if r["model"] in pop.alone and r["verdict"] != "servable"}
+    alone = {str(r["model"]): str(r["verdict"]) for r in results if r["model"] in pop.alone and r["verdict"] not in ("servable", "unfunded")}
     record: dict[str, object] = {}
 
     def store() -> None:
