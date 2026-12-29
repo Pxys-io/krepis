@@ -1524,6 +1524,103 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
             watched(refused)
 
 
+WAITING_JOB = '{"event":"job_waiting","job":"j","run_id":"j-x"}'
+DELIVERED_JOB = '{"event":"job_delivered"}'
+
+
+@pytest.fixture
+def scheduled_job(tmp_path, settings, deployment):
+    from krepis.agent_slot import job
+
+    inputs = Path(deployment.state).parent / "inputs"
+    inputs.mkdir(parents=True)
+    rows = [{"kind": "review", "item": item} for item in ("a", "b")]
+    (inputs / "rows.json").write_text(json.dumps({"rows": rows}))
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path)})
+    timer = tmp_path / job.timer_name(AGENT, "j")
+    now = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+    store = ObjectStore()
+
+    def run(stdout, *, with_rows=True, at=now):
+        timer.write_text(job.timer(AGENT, "j", context.LiveJob("p.md", "13:00 UTC", "rows.json" if with_rows else None)))
+
+        def command(argv, *, timeout):
+            if "systemd-analyze" in argv:
+                out = ANALYZED
+            elif "inspect" in argv:
+                out = '["agent"]'
+            else:
+                assert argv[1] == "exec"
+                out = stdout
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        status, line = job.run(settings=settings, agent=AGENT, job="j", deployment=deployment, command=command,
+                               s3=store, build=_envelope, now=at)
+        assert status == 0 and line["published"]
+        record = json.loads(store.objects[settings.bucket, settings.check_path(f"{job.check_id(AGENT, 'j')}/latest.json")])
+        assert record["status"] == "ok"
+        return line, record
+
+    return run, inputs, rows, now
+
+
+def _assert_waiting(line, record, count):
+    assert line["outcome"] == "waiting"
+    assert record["summary"] == f"Agent {AGENT}: scheduled job j: waiting, {count} rows kept"
+    assert record["findings"] == [{"key": "run_id", "detail": line["run_id"]}, {"key": "waiting", "detail": "true"}]
+
+
+def _assert_waiting_rows(scheduled_job, stdout, history):
+    run, inputs, rows, now = scheduled_job
+    given = inputs / "j.given.json"
+    if history is not None:
+        given.write_bytes(history)
+    _assert_waiting(*run(stdout), 2)
+    assert (given.read_bytes() if given.exists() else None) == history
+    # Remove the first start's input so this reads what the next start actually wrote.
+    new = inputs / "j.new.json"
+    new.unlink()
+    _assert_waiting(*run(stdout, at=now + timedelta(minutes=5)), 2)
+    assert json.loads(new.read_text()) == {"new": rows, "known": [], "later": 0}
+    assert (given.read_bytes() if given.exists() else None) == history
+
+
+@pytest.mark.parametrize("history", [None, b'{"day":"2026-12-23","keys":["old"]}'])
+def test_waiting_job_keeps_rows_new(scheduled_job, history):
+    _assert_waiting_rows(scheduled_job, WAITING_JOB, history)
+
+
+def test_waiting_line_not_last_still_waits(scheduled_job):
+    _assert_waiting_rows(scheduled_job, f'{WAITING_JOB}\n{{"event":"job_finished"}}', None)
+
+
+def test_waiting_job_without_rows_reports_waiting(scheduled_job):
+    run, inputs, _, _ = scheduled_job
+    _assert_waiting(*run(WAITING_JOB, with_rows=False), 0)
+    assert not (inputs / "j.given.json").exists() and not (inputs / "j.new.json").exists()
+
+
+def _assert_delivered_rows(scheduled_job, stdout):
+    from krepis.agent_slot import job
+
+    run, inputs, rows, now = scheduled_job
+    line, record = run(stdout)
+    assert line["outcome"] == "ok"
+    assert record["findings"] == [{"key": "run_id", "detail": line["run_id"]}]
+    assert json.loads((inputs / "j.given.json").read_text()) == {
+        "day": now.date().isoformat(), "keys": [job.Rows.key(row) for row in rows],
+    }
+
+
+def test_delivered_job_marks_rows_given(scheduled_job):
+    _assert_delivered_rows(scheduled_job, DELIVERED_JOB)
+
+
+@pytest.mark.parametrize("stdout", ["", "not JSON", f"[{WAITING_JOB}]"])
+def test_odd_stdout_is_delivered(scheduled_job, stdout):
+    _assert_delivered_rows(scheduled_job, stdout)
+
+
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
     """Wording no longer refuses a bench, so its drift needs its own signal."""
     base = {"agent": AGENT, "ran_at": "2026-01-01T00:00:00Z", "verdict": "pass", "reason": "12/12 passed",
