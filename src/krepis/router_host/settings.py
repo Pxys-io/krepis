@@ -45,6 +45,10 @@ RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_
 #: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
 UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
 
+#: Starts the name by which litellm asks for AWS's proof of this host's identity. The provider's address follows, for which AWS
+#: makes it out.
+AWS_PROOF = "oidc/aws/"
+
 Seconds = Annotated[PositiveInt, Field(strict=True)]
 T = TypeVar("T")
 
@@ -90,14 +94,39 @@ class Budget(StrictModel):
         description="Hours, days or months, from the start of the router or the first answer after the last period.")
 
 
+FederationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+class Federation(StrictModel):
+    """The ids that Anthropic's console shows for the rule that trusts this host's AWS role. None is a secret. The names
+    are those of litellm's own settings."""
+
+    anthropic_federation_rule_id: FederationId
+    anthropic_organization_id: FederationId
+    anthropic_service_account_id: FederationId
+    anthropic_federation_workspace_id: FederationId
+
+    def litellm_params(self, address: str) -> dict[str, str]:
+        return {**self.model_dump(), "anthropic_identity_token": f"{AWS_PROOF}{address}"}
+
+
 class Upstream(StrictModel):
     """A provider that litellm calls itself, instead of the egress proxy."""
 
     address: Annotated[str, StringConstraints(
         pattern=r"^(https://[a-z0-9.-]+|http://127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9_.-]+)*$")] = Field(
         description="What litellm calls, with any path that the proxy put before litellm's own.")
-    key: ParameterName = Field(description="SSM name of the provider's key.")
+    key: Annotated[ParameterName | None, Filled] = Field(default=None, description="SSM name of the provider's key.")
+    federation: Annotated[Federation | None, Filled] = Field(
+        default=None, description="In place of key, for Anthropic: the router proves the AWS role of its host, and no key is stored."
+        " The rule at Anthropic must name the address above as its audience.")
     budget: Budget | None = Field(default=None, description="One limit for all models of the host.")
+
+    @model_validator(mode="after")
+    def _one_sign_in(self) -> Upstream:
+        if (self.key is None) == (self.federation is None):
+            raise PydanticCustomError("not_one_sign_in", "an upstream has a key or a federation, and not both")
+        return self
 
 
 class Inputs(StrictModel):
@@ -186,8 +215,10 @@ class Router(StrictModel):
         if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
             raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
-        if self.claude_plan_callers and any(name.startswith("ANTHROPIC_") for name in self.environment):
-            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers excludes ANTHROPIC_ variables")
+        # Such a key would also win over a federation.
+        federated = any(upstream.federation for upstream in self.upstreams.values())
+        if (self.claude_plan_callers or federated) and any(name.startswith("ANTHROPIC_") for name in self.environment):
+            raise PydanticCustomError("claude_plan_and_anthropic", "claude_plan_callers and a federation exclude ANTHROPIC_ variables")
         return self
 
 
