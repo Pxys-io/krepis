@@ -14,6 +14,8 @@ use std::{
 const FRESH: Duration = Duration::from_secs(6 * 3600);
 /// How long a meter may take to read a new week. Until then nothing starts, but nothing is broken either.
 const NEW_WEEK: Duration = Duration::from_secs(3600);
+/// The clock of whoever wrote a record can be ahead by this.
+const CLOCKS: Duration = Duration::from_secs(300);
 /// Two readings of the beginning of one week can differ by this.
 const SAME_WEEK: Duration = Duration::from_secs(2 * 3600);
 const HOUR: u64 = 3600;
@@ -71,9 +73,14 @@ impl History {
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs((start / HOUR + hour as u64) * HOUR))
     }
 
-    fn is_of(&self, week: &Week) -> bool {
-        let (a, b) = (self.week_started_at, week.week_start);
+    /// Whether it is of the record's week, and whole: with an hour left out, a later use would stand at an earlier hour. The
+    /// table may be some hours behind the record.
+    fn is_of(&self, record: &Record) -> bool {
+        let (a, b) = (self.week_started_at, record.weekly.week_start);
+        let hours = record.utc.duration_since(a).unwrap_or_default().as_secs() / HOUR;
         a.max(b) <= a.min(b) + SAME_WEEK
+            && self.used_pct.len() as u64 + FRESH.as_secs() / HOUR >= hours
+            && self.used_pct.values().all(|used| used.is_null() || used.is_number())
     }
 }
 
@@ -86,9 +93,25 @@ fn time<'a, D: Deserializer<'a>>(from: D) -> std::result::Result<SystemTime, D::
 #[derive(Default)]
 pub struct Plans(pub BTreeMap<String, Plan>);
 
-/// When each session began, by its plan and its id. Only those that began on an open plan are here. A restart forgets them,
-/// which ends a session early only if its plan is closed then.
-pub type Begun = BTreeMap<(String, String), SystemTime>;
+/// A plan and the id of a session on it.
+type Session = (String, String);
+/// Longer ids are of no program that we know.
+const LONGEST_ID: usize = 200;
+/// A week of our programs has some hundred.
+const MOST_SESSIONS: usize = 10_000;
+
+/// When each session began. Only those are here whose first request went on while the plan was open. A restart forgets them,
+/// which ends a session early only if its plan is closed then. So does an id that is too long, or one too many.
+#[derive(Default)]
+pub struct Begun(BTreeMap<Session, SystemTime>);
+
+impl Begun {
+    pub fn add(&mut self, session: Session, now: SystemTime) {
+        if session.1.len() <= LONGEST_ID && self.0.len() < MOST_SESSIONS {
+            self.0.entry(session).or_insert(now);
+        }
+    }
+}
 
 impl Plans {
     pub fn standings(&self, now: SystemTime) -> Value {
@@ -96,33 +119,35 @@ impl Plans {
         plans.map(|(name, plan)| (name.clone(), plan.standing(now))).collect()
     }
 
-    /// Why a request with these headers, which means a plan, may not go on.
+    /// Why a request with these headers, which means a plan, may not go on. If it may, the session that it begins, if it has
+    /// one that is new: that counts once the request went on, and not when it is refused for something else.
     pub fn refusal<'a>(
         &self,
         begun: &mut Begun,
         header: impl Fn(&str) -> Option<&'a str>,
         now: SystemTime,
-    ) -> Option<String> {
-        let program = header("user-agent")?;
+    ) -> Result<Option<Session>, String> {
+        let program = header("user-agent").unwrap_or_default();
         let is_of = |plan: &Plan| plan.programs.iter().any(|name| program.starts_with(name));
-        let (name, plan) = self.0.iter().find(|(_, plan)| is_of(plan))?;
+        let Some((name, plan)) = self.0.iter().find(|(_, plan)| is_of(plan)) else {
+            return Ok(None);
+        };
         let session = header(&plan.rule.session).map(|id| (name.clone(), id.to_owned()));
         let hours = Duration::from_secs_f64(plan.rule.session_hours * 3600.0);
-        begun.retain(|(of, _), at| of != name || *at + hours > now);
-        if session.as_ref().is_some_and(|session| begun.contains_key(session)) {
-            return None;
+        begun.0.retain(|(of, _), at| of != name || *at + hours > now);
+        if session.as_ref().is_some_and(|session| begun.0.contains_key(session)) {
+            return Ok(None);
         }
         let standing = plan.standing(now);
         if standing["open"] == true {
-            begun.extend(session.map(|session| (session, now)));
-            return None;
+            return Ok(session);
         }
         let when = standing["resets_at"]
             .as_str()
             .map_or("its use isn't known, so no new work may begin on it".into(), |at| {
                 format!("new work may begin on it again at {at}")
             });
-        Some(format!("usage limit reached for {name}: {when}"))
+        Err(format!("usage limit reached for {name}: {when}"))
     }
 }
 
@@ -164,7 +189,7 @@ impl Plan {
             if used < part.percent {
                 return from;
             }
-            if let Some(history) = self.history.as_ref().filter(|history| history.is_of(week)) {
+            if let Some(history) = self.history.as_ref().filter(|history| history.is_of(record)) {
                 (free, from) = (part.percent, history.reaches(part.percent).unwrap_or(record.utc));
             }
         }
@@ -179,6 +204,8 @@ pub fn unusable(record: &Record, now: SystemTime) -> Option<&'static str> {
     let week = &record.weekly;
     if record.utc + FRESH < now {
         Some("stale")
+    } else if record.utc > now + CLOCKS || record.utc + SAME_WEEK < week.week_start {
+        Some("of another time")
     } else if now < week.week_start || now >= week.resets_at + NEW_WEEK {
         Some("another week")
     } else if week.used_percent.is_nan() || week.used_percent < 0.0 {
@@ -193,13 +220,20 @@ mod tests {
     use super::*;
     use crate::config::Free;
 
+    /// In a history: only hour 24 is there.
+    const GAPS: usize = 1000;
+
     /// How a plan stands at an hour of its week, with a use that its meter read in the same hour. A history is the hours
     /// between the beginnings of its week and of the meter's, and the use at each hour that has one.
     fn plan(free: Option<f64>, used: f64, history: Option<(f64, &[(usize, f64)])>, now: f64) -> Plan {
         let history = history.map(|(off, seen)| {
             let mut used_pct: Map<_, _> = (0..168).map(|h| (h.to_string(), Value::Null)).collect();
             for (h, used) in seen {
-                used_pct[&h.to_string()] = json!(used);
+                if *h == GAPS {
+                    used_pct.retain(|h, _| h == "24");
+                } else {
+                    used_pct[&h.to_string()] = json!(used);
+                }
             }
             History {
                 model: "".into(),
@@ -251,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_closed_plan_takes_no_new_session_and_lets_one_that_began_go_on_for_its_hours() {
-        let mut begun = Begun::new();
+        let mut begun = Begun::default();
         let mut asked = |used: f64, now: f64, program: &str, session: Option<&str>| {
             let plans = Plans([("p".to_owned(), plan(None, used, None, now))].into());
             let header = |name: &str| match name {
@@ -259,12 +293,23 @@ mod tests {
                 "session" => session,
                 _ => None,
             };
-            plans.refusal(&mut begun, header, hour(now))
+            match plans.refusal(&mut begun, header, hour(now)) {
+                Ok(session) => {
+                    // One whose first request is refused for something else has not begun.
+                    if let Some(session) = session.filter(|(_, id)| id != "refused") {
+                        begun.add(session, hour(now));
+                    }
+                    None
+                }
+                Err(why) => Some(why),
+            }
         };
         let closed =
             Some("usage limit reached for p: new work may begin on it again at 2030-01-04T04:30:00Z".to_owned());
         assert_eq!(asked(48.0, 76.0, "codex_exec/1", Some("a")), None);
         assert_eq!(asked(48.0, 76.0, "codex_exec/1", None), None);
+        assert_eq!(asked(48.0, 76.0, "codex_exec/1", Some("refused")), None);
+        assert_eq!(asked(49.0, 76.1, "codex_exec/1", Some("refused")), closed);
         assert_eq!(asked(49.0, 76.1, "codex_exec/1", Some("a")), None);
         assert_eq!(asked(49.0, 76.1, "codex_exec/1", Some("b")), closed);
         assert_eq!(asked(49.0, 76.1, "codex_exec/1", Some("b")), closed);
@@ -277,6 +322,10 @@ mod tests {
         assert_eq!(asked(49.0, 76.1, "other", None), None); // the settings refuse it
         assert_eq!(asked(98.0, 81.9, "codex_exec/1", Some("a")), None);
         assert!(asked(98.0, 82.0, "codex_exec/1", Some("a")).is_some());
+        let mut far = plan(None, 1.0, None, 100.0);
+        assert_eq!(far.standing(hour(76.0))["open"], Value::Null); // read in the future
+        far.record.as_mut().unwrap().weekly.week_start = hour(103.0);
+        assert_eq!(far.standing(hour(104.0))["open"], Value::Null); // read before its week
         let unknown = asked(-1.0, 1.0, "codex_exec/1", Some("c")).unwrap();
         assert!(unknown.contains("its use isn't known"));
     }
@@ -313,9 +362,10 @@ mod tests {
             (60.0, Some((0.0, &[(160, 50.0)][..])), 160.0, json!(true)),
             // The table has no 50 yet: it began when the meter looked.
             (74.0, Some((0.0, &[(24, 48.0)][..])), 25.0, json!(89.0)),
-            // No table, or one of another week.
+            // No table, one of another week, or one without most of its hours.
             (73.5, None, 110.0, json!(114.75)),
             (73.5, Some((100.0, &[(24, 50.0)][..])), 110.0, json!(114.75)),
+            (73.5, Some((0.0, &[(24, 50.0), (GAPS, 0.0)][..])), 110.0, json!(114.75)),
         ] {
             assert_eq!(stands(Some(50.0), used, history, now), said, "{used} at {now}");
         }

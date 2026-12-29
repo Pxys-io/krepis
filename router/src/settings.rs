@@ -108,7 +108,7 @@ impl List {
     /// Each `<<` is put in its place. The library does that too, but not for one inside another.
     pub fn read(text: &str) -> Result<Self> {
         let list: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).told("the model list")?;
-        let list = merged(serde_json::to_value(list).told("the model list")?);
+        let list = merged(serde_json::to_value(list).told("the model list")?)?;
         let list: Self =
             serde_json::from_value(list).told("the model list has a field that is missing or of another kind")?;
         list.check()?;
@@ -178,25 +178,29 @@ fn maker_name(model: &str) -> &str {
     model.strip_prefix("responses/").unwrap_or(model)
 }
 
-fn merged(value: Value) -> Value {
-    match value {
-        Value::Array(items) => items.into_iter().map(merged).collect(),
+fn merged(value: Value) -> Result<Value> {
+    Ok(match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(merged).collect::<Result<_>>()?),
         Value::Object(fields) => {
-            let mut fields: Map<_, _> = fields.into_iter().map(|(key, value)| (key, merged(value))).collect();
+            let fields = fields.into_iter().map(|(key, value)| Ok((key, merged(value)?)));
+            let mut fields: Map<_, _> = fields.collect::<Result<_>>()?;
             let from = match fields.shift_remove("<<") {
                 Some(Value::Array(from)) => from,
                 Some(one) => vec![one],
                 None => Vec::new(),
             };
             for from in from {
-                for (key, value) in from.as_object().into_iter().flatten() {
+                for (key, value) in from
+                    .as_object()
+                    .told("the model list has a << of something without fields")?
+                {
                     fields.entry(key).or_insert_with(|| value.clone()); // the first that names a field wins
                 }
             }
             Value::Object(fields)
         }
         other => other,
-    }
+    })
 }
 
 /// The file with the token of a provider that takes a sign-in instead of a key. It is renewed while the gateway runs.
@@ -305,6 +309,10 @@ fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Vec<Value>, 
             return Err(Fault::new(
                 "a plan's sign_in has a sign that means more in a regular expression",
             ));
+        }
+        // Every key and every program begins like an empty text.
+        if plan.sign_in.is_empty() || plan.programs.is_empty() || plan.programs.iter().any(String::is_empty) {
+            return Err(Fault::new("a plan without a sign_in or with a program without a name"));
         }
         for keyword in &plan.keywords {
             let version = list
@@ -645,12 +653,25 @@ sign_in = "ey"
             ),
             ("  gpt-sol: {v", "  gpt-planted: {v"),
             ("thinking: {levels: [low]}", "thinking: planted"),
+            ("model_groups:", "<<: planted\nmodel_groups:"),
         ] {
             let told = rendered(&LIST.replace(right, wrong), &["openai"])
                 .err()
                 .unwrap()
                 .to_string();
             assert!(!told.contains("planted"), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_plan_that_any_key_or_any_program_would_fit_is_refused() {
+        for (right, wrong) in [
+            (r#"sign_in = "ey""#, r#"sign_in = """#),
+            (r#"programs = [""#, r#"programs = ["", ""#),
+        ] {
+            assert!(CONFIG.contains(right));
+            let config = toml::from_str(&CONFIG.replace(right, wrong)).unwrap();
+            assert!(render(&config, &List::read(LIST).unwrap(), &BTreeMap::new()).is_err());
         }
     }
 }

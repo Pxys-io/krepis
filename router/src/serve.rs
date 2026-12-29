@@ -91,21 +91,27 @@ pub fn app(scan: Arc<Scan>, plans: watch::Receiver<Plans>, alerts: Arc<Alerts>) 
 async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response {
     let (start, now) = (Instant::now(), SystemTime::now());
     let (parts, body) = request.into_parts();
-    if let Some(why) = closed(&helper, &parts.uri, &parts.headers, now) {
-        log("plan_closed", json!({"refused": why}));
-        return refuse(StatusCode::TOO_MANY_REQUESTS, "usage_limit_reached", &why);
-    }
+    let begins = match on_plan(&helper, &parts.uri, &parts.headers, now) {
+        Ok(session) => session,
+        Err(why) => {
+            log("plan_closed", json!({"refused": why}));
+            return refuse(StatusCode::TOO_MANY_REQUESTS, "usage_limit_reached", &why);
+        }
+    };
     // agentgateway names each caller. Only the program's own check has no name, and nobody has to act on that one.
     let caller = text(&parts.headers, CALLER_HEADER).map(str::to_owned);
     // Kept until the scan is over, also when the caller is gone.
-    let _turn = helper.turns.acquire().await;
-    let body = time::timeout(READING, to_bytes(body, LARGEST_REQUEST)).await;
-    let bytes = body
-        .as_ref()
-        .map_or(0, |body| body.as_ref().map_or(0, |body| body.len()));
+    let turn = time::timeout(LONGEST_TIME, helper.turns.acquire()).await;
+    let body = match &turn {
+        Ok(_) => time::timeout(READING, to_bytes(body, LARGEST_REQUEST)).await.ok(),
+        Err(_) => None,
+    };
+    let body = body.and_then(|body| body.ok());
+    let bytes = body.as_ref().map_or(0, |body| body.len());
     let found = match body {
-        Ok(Ok(body)) => block_in_place(|| rules(&helper.scan, &body, start + LONGEST_TIME)),
-        _ => Err(Fault::new("a request that can't be read")),
+        Some(body) => block_in_place(|| rules(&helper.scan, &body, start + LONGEST_TIME)),
+        None if turn.is_err() => Err(Fault::new("a request that waited too long for its turn")),
+        None => Err(Fault::new("a request that can't be read")),
     };
     let refused = match &found {
         Ok(rules) if rules.is_empty() => None,
@@ -122,6 +128,13 @@ async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response 
         json!({"caller": caller, "bytes": bytes, "ms": ms, "refused": refused.as_ref().map(|(_, why)| why)}),
     );
     let Some((status, why)) = refused else {
+        if let Some(session) = begins {
+            helper
+                .begun
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add(session, now);
+        }
         // How the plans stand goes into the request. Whatever the caller sent under this name is gone.
         return [(USAGE_HEADER, helper.plans.borrow().standings(now).to_string())].into_response();
     };
@@ -137,10 +150,15 @@ async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response 
     refuse(status, kind, &format!("secret scan: {why}"))
 }
 
-/// Why new work on a plan is refused. The question which models there are begins none.
-fn closed(helper: &Helper, uri: &Uri, headers: &HeaderMap, now: SystemTime) -> Option<String> {
+/// Why new work on a plan is refused, or the session that this request begins. The question which models there are begins none.
+fn on_plan(
+    helper: &Helper,
+    uri: &Uri,
+    headers: &HeaderMap,
+    now: SystemTime,
+) -> std::result::Result<Option<(String, String)>, String> {
     if text(headers, PLAN_HEADER) != Some("yes") || uri.path().ends_with("/models") {
-        return None;
+        return Ok(None);
     }
     let mut begun = helper.begun.lock().unwrap_or_else(PoisonError::into_inner);
     helper
