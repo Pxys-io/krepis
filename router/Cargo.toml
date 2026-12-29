@@ -3,7 +3,7 @@ name = "krepis-router"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "The secret scan of our router, beside agentgateway."
+description = "What agentgateway lacks for our router: its settings and a secret scan."
 publish = false
 
 [dependencies]
@@ -12,11 +12,14 @@ kingfisher-rules = "5.0.1"
 kingfisher-scanner = "6.0.1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 toml = "1"
 tower = { version = "0.5", features = ["limit", "util"] }
+ureq = { version = "3", features = ["json"] }
 zstd = "0.13"
 
 [dev-dependencies]
