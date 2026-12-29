@@ -12,7 +12,7 @@ start compares its rows with those the job was already given today, in the calen
 called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows],
 "later": count}`, which its prompt tells it to read. A start is given NEW_ROWS at most, in the file's order; the next
 start brings those that wait. Each such start has a run id of its own, and its rows are new again until a run with
-them ended well. A run held by Agens's `wait_for` keeps its rows new, so the next start retries them.
+them ended well.
 
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
 prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
@@ -280,11 +280,9 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if calendar is None or not upcoming:
         return failed("job_timer_missing")
 
-    def done(summary: str, *, waiting: bool = False, dropped: int = 0) -> tuple[int, dict[str, object]]:
+    def done(summary: str, *, dropped: int = 0) -> tuple[int, dict[str, object]]:
         cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
         findings = [{"key": "run_id", "detail": run_id}]
-        if waiting:
-            findings.append({"key": "waiting", "detail": "true"})
         if dropped:
             findings.append({"key": "rows_dropped", "detail": str(dropped)})
         try:
@@ -294,7 +292,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
             publish_envelope(s3, settings, identity, envelope)
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             return failed("publish_failed", error_type=type(error).__name__)
-        return 0, {**event, "outcome": "waiting" if waiting else "ok", "published": True}
+        return 0, {**event, "outcome": "ok", "published": True}
 
     rows: Rows | None = None
     if name is not None:
@@ -333,10 +331,6 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if result.returncode != 0:
         return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout))
-    for text in result.stdout.splitlines():
-        entry = _agens_object(text)
-        if entry is not None and entry.get("event") == "job_waiting":
-            return done(f"waiting, {len(rows.new) if rows is not None else 0} rows kept", waiting=True)
     try:
         if rows is not None:
             rows.given()
