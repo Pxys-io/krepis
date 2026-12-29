@@ -28,8 +28,7 @@ impl Alerts {
     /// One alert for each caller and rule, with the class and key that LiteLLM's has. It takes as long as the command does.
     pub fn refused(&self, caller: &str, rules: &BTreeSet<String>) {
         for rule in rules {
-            // The scan puts `custom.` before the names that these rules have at LiteLLM, and a class has no dot.
-            let rule = rule.trim_start_matches("custom.").replace('.', "-");
+            let rule = rule.replace('.', "-"); // a class has no dot
             let news = (caller.to_owned(), rule.clone());
             let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
             told.retain(|_, at| at.elapsed() < AGAIN);
@@ -91,7 +90,7 @@ mod tests {
         let program = r#"echo "$3" >> "$0"; test -e "$1""#;
         let command = ["sh", "-c", program, log.to_str().unwrap(), works.to_str().unwrap()];
         let alerts = Alerts::new(command.map(str::to_owned).into());
-        let refused = |caller: &str| alerts.refused(caller, &["custom.a-rule".to_owned()].into());
+        let refused = |caller: &str| alerts.refused(caller, &["a.rule".to_owned()].into());
         refused("one");
         std::fs::write(&works, "").unwrap();
         for caller in ["one", "one", "two"] {
