@@ -768,6 +768,43 @@ def test_a_group_nobody_could_measure_is_told_beside_measured_ones(tmp_path):
     assert text == "router: group(s) med could not be measured." and alerts.declares_operator_action(text, kw["action"])
 
 
+YES, NO = {"open": True}, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}
+
+
+@pytest.mark.parametrize(("first", "second", "told"), [
+    ({"claude-plan": YES, "chatgpt-plan": NO}, None, ""),
+    ({"claude-plan": YES, "chatgpt-plan": {"open": None}}, {"claude-plan": YES, "chatgpt-plan": YES}, ""),
+    *((said, said, "chatgpt-plan") for said in (
+        {"claude-plan": YES, "chatgpt-plan": {"open": None}}, {"claude-plan": YES, "chatgpt-plan": {}}, {"claude-plan": YES, "chatgpt-plan": {"open": "yes"}},
+        {"claude-plan": YES, "chatgpt-plan": None}, {"claude-plan": YES})),
+    ({"claude-plan": YES, "chatgpt-plan": {"open": None}}, {}, "chatgpt-plan"),
+    *((said, said, "chatgpt-plan,claude-plan") for said in ({}, [], None, "cut off")),
+    (OSError("no answer"), OSError("no answer"), "chatgpt-plan,claude-plan"),
+])
+def test_a_plan_lies_idle_because_the_router_cannot_tell_its_use_and_nobody_is_told(tmp_path, monkeypatch, first, second, told):
+    """Through the live adapter: no program starts on such a plan, so no call of it ever fails."""
+    import krepis.http_retry
+    waited = []
+    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
+    monkeypatch.setattr(fd, "ask", lambda *a, **k: (200, {}))
+    monkeypatch.setattr(fd, "classify", lambda status, body: "servable")
+
+    def answer(*_args, **_kw):
+        said = second if waited else first
+        if isinstance(said, OSError):
+            raise said
+        headers = {} if said is None else {"krepis-plan-usage": said if isinstance(said, str) else json.dumps(said)}
+        return SimpleNamespace(headers=headers, status_code=200, raise_for_status=lambda: None)
+    monkeypatch.setattr(krepis.http_retry, "request_with_retry", answer)
+    settings, rec = RouterProbeSettings.load(_settings(tmp_path, plan_usage=True, group_providers=1)), Recorder()
+    router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta", "chaos"))
+    record, _ = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
+    severity = "WARNING" if isinstance(first, OSError) else "CRITICAL"
+    assert [kw["condition"] for _, kw in rec.alerts] == ([f"router-funded-depth:{severity}:{told}"] if told else [])
+    assert record["status"] == ("error" if told else "ok")
+    assert {"claude-plan", "chatgpt-plan"} <= {e["model"] for e in record["entries"]}
+
+
 # --- model probe host --------------------------------------------------------------------------
 
 def _events(*events):

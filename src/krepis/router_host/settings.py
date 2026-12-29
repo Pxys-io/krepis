@@ -32,6 +32,8 @@ CLAUDE_PLAN, CHATGPT_PLAN = "claude-plan", "chatgpt-plan"
 PLANS = {CLAUDE_PLAN: "anthropic", CHATGPT_PLAN: "openai"}
 #: Ends the name of a plan's model, after the registry's keyword for that model: `claude-opus-plan`.
 PLAN_MODEL = "-plan"
+#: The model list's header that says of each plan whether new work may start on it. See plan_line.
+PLAN_USAGE_HEADER = "krepis-plan-usage"
 #: The variable that tells request_scan which router keys may use which plan.
 PLAN_CALLERS = "KREPIS_PLAN_CALLERS"
 #: The variable that gives request_scan the setting `plan_usage`.

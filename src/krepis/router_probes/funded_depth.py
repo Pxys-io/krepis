@@ -24,7 +24,9 @@ many providers they span: none is ``error``, fewer than ``group_providers``
 is ``attention``, and an unmeasured member leaves the group unmeasured unless
 enough providers serve anyway. Nothing in the router stands in for a model that is in no group, so
 one that does not serve is ``error`` too. What serves nothing is asked a second time before that is
-said (:func:`confirm_outages`). Each run writes one row per entry to ``praxis.router_funded_depth``,
+said (:func:`confirm_outages`). With the setting ``plan_usage`` each subscription plan is asked like a model in no
+group: it serves when the router's model list says yes or no to new work on it, and is ``usage_unknown`` when that can't be
+told, since no program then starts on it and no call fails. Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
 human must act today (money ran out, or a group or a model in none can serve nothing).
 
@@ -43,10 +45,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, cast
 
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, TypeAdapter, ValidationError
 
 from krepis.model_registry import EXCLUDED_STATUSES, Registry, entry_reachable_from
 from krepis.provider_answer import ask, classify
+from krepis.router_host.settings import PLAN_USAGE_HEADER, PLANS
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
 from krepis.strict_config import json_document
@@ -109,7 +112,7 @@ class RouterIO:
 
     #: The ``/v1/models`` payload, unvalidated.
     list_models: Callable[[], object]
-    #: model -> (verdict, http_status)
+    #: model or plan -> (verdict, http_status)
     serve: Callable[[str], tuple[str, int]]
 
 
@@ -149,13 +152,13 @@ class Population:
         return {g: m for g, m in sorted(self.groups.items()) if not set(m) <= self.chaos}
 
 
-def population(registry: Registry, offered: Sequence[str], context: str) -> Population:
-    """Who this run owes a measurement, from the registry's claim and the router's offer."""
+def population(registry: Registry, offered: Sequence[str], context: str, plans: Sequence[str] = ()) -> Population:
+    """Who this run owes a measurement, from the registry's claim, the router's offer and its *plans*."""
     # A missing reachable_from is a validator failure upstream; owing it is
     # louder than dropping it from the denominator.
     here = {mid for mid, row in registry.models.items() if row.get("status") not in EXCLUDED_STATUSES
             and ("reachable_from" not in row or entry_reachable_from(row, context))}
-    owed = sorted(here & set(registry.live_models))
+    owed = [*sorted(here & set(registry.live_models)), *plans]
     chaos = frozenset(mid for mid, row in registry.models.items() if row.get("chaos_probe") is True)
     second = set(wire_routes(registry)) - set(registry.models)
     skipped = [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
@@ -260,7 +263,7 @@ def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str]
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
         head = "; ".join(part for part in (empty_clause, unknown_clause, issue) if part)
         return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
-                      impact=f"every call routed to {', '.join([*empty, *stopped])} fails now")
+                      impact=f"nothing routed to {', '.join([*empty, *stopped])} is served now")
     if unknown or unasked:
         head = "; ".join(part for part in (unknown_clause, issue) if part)
         return Notice(issue=f"router: {head}",
@@ -279,7 +282,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     published = None if dry_run else io
     try:
         registry = load_registry(settings)
-        pop = population(registry, offered_ids(router.list_models()), context)
+        pop = population(registry, offered_ids(router.list_models()), context, tuple(PLANS) if settings.plan_usage else ())
         account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)],
                           switched_off=registry.switched_off)
     except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
@@ -321,6 +324,19 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                                   cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, unknown, groups, alone), record=store)
 
 
+class _Said(BaseModel):
+    open: StrictBool
+
+
+def plan_verdict(header: str | None, plan: str) -> str:
+    """Whether the router says yes or no to new work on *plan*. After every other answer no program starts there."""
+    try:
+        _ = _Said.model_validate(TypeAdapter(dict[str, object]).validate_json(header or "{}").get(plan))
+    except ValidationError:
+        return "usage_unknown"
+    return "servable"
+
+
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
     import requests
 
@@ -329,12 +345,18 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
     session = requests.Session()
     session.headers["Authorization"] = f"Bearer {key}"
 
-    def list_models() -> object:
+    def model_list() -> requests.Response:
         resp = request_with_retry(f"{settings.router_url}/v1/models", session=session, timeout=30, label="router /v1/models")
         resp.raise_for_status()
-        return json_document(resp.content.decode())
+        return resp
+
+    def list_models() -> object:
+        return json_document(model_list().content.decode())
 
     def serve(model: str) -> tuple[str, int]:
+        if model in PLANS:
+            resp = model_list()
+            return plan_verdict(resp.headers.get(PLAN_USAGE_HEADER), model), resp.status_code
         status, body = ask(settings.router_url, model=model, key=key, timeout=settings.request_timeout_s)
         return classify(status, body), status
 

@@ -64,6 +64,9 @@ class RouterProbeSettings(_Strict):
     funded_depth_prefix: Prefix
     #: How many providers must serve each group. An operator with one provider by choice says so with 1.
     group_providers: int = Field(default=2, ge=1)
+    #: Whether the router is set to say of each plan if new work may start on it (its own setting ``plan_usage``, for
+    #: every plan). Then each plan it can't say it of counts as a model that serves nothing.
+    plan_usage: bool = False
     #: Whether this host can call a provider without the router, as the registry's direct routes say.
     #: Where nothing serves those addresses, every group must refuse while the router is down.
     direct_routes: bool = True

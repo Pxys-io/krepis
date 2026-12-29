@@ -36,7 +36,7 @@ def test_only_empty_group_keeps_todays_outage_text() -> None:
     n = notice([], ["alpha"], [], [group("alpha", "unfunded")])
     assert n.issue == "router: group(s) alpha can serve NOTHING"
     assert n.action == FUNDING
-    assert n.impact == "every call routed to alpha fails now"
+    assert n.impact == "nothing routed to alpha is served now"
 
 
 def test_only_unknown_group_keeps_todays_unknown_text() -> None:

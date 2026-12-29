@@ -25,9 +25,9 @@ from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
 from .serve import log
-from .settings import PlanUsage
+from .settings import PLAN_USAGE_HEADER, PlanUsage
 
-HEADER = b"krepis-plan-usage"
+HEADER = PLAN_USAGE_HEADER.encode()
 #: The table of the limits file that holds the line.
 TABLE = "x-usage-line"
 #: A record older than this says nothing about now.
