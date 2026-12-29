@@ -4,11 +4,7 @@ use krepis_router::{
     fault::{Fault, Result, Told, end, log},
     serve,
 };
-use std::{
-    net::SocketAddr,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, time::Instant};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -29,15 +25,7 @@ async fn main() -> Result<()> {
     let (address, start) = (address?, Instant::now());
     let app = serve::app(scan?);
     let listener = TcpListener::bind(address).await.told("the address")?;
-    let address = listener.local_addr().told("the address")?;
-    thread::spawn(move || {
-        serve::check(address);
-        log("ready", serde_json::json!({"seconds": start.elapsed().as_secs_f64()}));
-        loop {
-            thread::sleep(Duration::from_secs(60));
-            serve::check(address);
-        }
-    });
+    log("ready", serde_json::json!({"seconds": start.elapsed().as_secs_f64()}));
     serve::serve(listener, app).await;
     Err(Fault::new("the server ended"))
 }
