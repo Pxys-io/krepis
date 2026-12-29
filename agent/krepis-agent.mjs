@@ -230,17 +230,20 @@ async function read(router, path) {
   }
 }
 
-/** Whether a new task may start on a plan, from the router's header. A router without a line for its plans has no header. */
+/**
+ * Whether a new task may start on a plan, from the router's header. A router without a line for its plans has no header.
+ * Any other answer than yes or no is a fault in the router's setup that lasts until a person repairs it, so it counts as one.
+ */
 function mayStart(usage, mode) {
   if (usage === null) return;
   let said;
   try {
     said = JSON.parse(usage)?.[mode];
   } catch {
-    // Unknown, like a plan that it does not name.
+    // No answer, like a plan that it does not name.
   }
   if (said?.open === true) return;
-  throw said?.open === false ? { code: -32003, resetsAt: isoTime(Date.parse(said.resets_at)) } : -32005;
+  throw said?.open === false ? { code: -32003, resetsAt: isoTime(Date.parse(said.resets_at)) } : -32000;
 }
 
 async function discover(router) {

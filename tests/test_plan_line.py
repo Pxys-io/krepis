@@ -62,7 +62,7 @@ def _said(line: PlanLine) -> dict[str, object]:
     (97.9, 160, {"open": True}),
     (98, 160, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}),
     (100, 153, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}),
-    (0, 168, {"open": None}),  # the week is over and the meter has not seen the new one yet
+    (100, 168, {"open": True}),  # the week is over and the meter has not seen the new one yet
     (0, -1, {"open": None}),
 ], ids=["a new week", "below the line", "above it", "the line's end", "at the limit", "past the limit", "next week", "before"])
 def test_new_work_waits_until_the_line_reaches_the_use(tmp_path: Path, used: float, hours: float, said: object) -> None:
@@ -112,7 +112,7 @@ def test_a_record_is_kept_for_minutes_and_a_failure_for_seconds(tmp_path: Path, 
 
 
 @pytest.mark.parametrize(("written", "hours", "limits", "outcome"), [
-    (0, 7, LIMITS, "stale"), (168, 168, LIMITS, "another_week"), (2, 2, "", "failed")])
+    (0, 7, LIMITS, "stale"), (-2, -1, LIMITS, "another_week"), (2, 2, "", "failed")])
 def test_what_is_wrong_is_logged_once_for_each_read_and_not_for_each_request(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         written: int, hours: int, limits: str, outcome: str) -> None:

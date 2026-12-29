@@ -6,7 +6,8 @@ begun goes on: the router says how things stand and refuses nothing for it.
 
 The gate puts the answer on the model list, which a program reads before it starts, as the header `krepis-plan-usage`:
 one JSON object by the plan's mode, `{"open": true}`, `{"open": false, "resets_at": …}`, or `{"open": null}` if the use
-or the line can't be told. Then nothing may start either.
+or the line can't be told. Then nothing may start either, and that lasts until a person repairs it, so krepis-agent answers
+that the plan's setup is broken, for which each agent has an alarm.
 """
 from __future__ import annotations
 
@@ -78,10 +79,10 @@ def _store() -> _Store:
 
 
 def unusable(record: Record, now: datetime) -> str | None:
-    """Why *record* says nothing about now."""
+    """Why *record* says nothing about now. One whose week has ended does: until its meter's next reading, a new week has begun."""
     if record.utc < now - FRESH:
         return "stale"
-    return None if record.weekly.week_start <= now < record.weekly.resets_at else "another_week"
+    return None if record.weekly.week_start <= now else "another_week"
 
 
 def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
