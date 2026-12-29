@@ -442,12 +442,12 @@ def _write_tracks(config_source: Path | None) -> list[dict[str, object]]:
     if config_source is None:
         raise Refused("lead_config_refused")
     try:
-        loaded = cast(object, json.loads(config_source.read_text(encoding="utf-8")))
+        raw_loaded = cast(object, json.loads(config_source.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         raise Refused("lead_config_refused") from None
-    if not isinstance(loaded, dict):
+    if not isinstance(raw_loaded, dict):
         raise Refused("lead_config_refused")
-    leads = loaded.get("leads")
+    leads = cast(dict[str, object], raw_loaded).get("leads")
     if not isinstance(leads, dict):
         raise Refused("lead_config_refused")
     raw = cast(dict[str, object], leads).get("tracks")
