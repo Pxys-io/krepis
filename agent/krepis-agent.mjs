@@ -34,6 +34,7 @@ const codes = { 400: -32602, 401: -32000, 402: -32004, 403: -32000, 429: -32003 
  * - `path`: what the program may ask the router for, and `work`: what of that is work, whose refusal ends the prompt.
  * - `modes`: the adapter's name for each of ours. Neither limits the program by itself: that is the product's sandbox.
  *   The sandbox also keeps the sign-in from the tools: what a tool can read, the model and the client can see.
+ * - `steers`: variables of the product that would steer this program, beside those that no program gets.
  * - `allows`: whether a request for work names a model that it may.
  * - `errors`: the code for an error that the program did not get over. The rest are the sign-in or the setup.
  */
@@ -97,9 +98,11 @@ const plans = {
     // For now a process answers one prompt, with only the product's own tools. Codex can't be without apply_patch: in this
     // mode it asks for each change, and only the product's tools get a yes.
     onePrompt: true,
+    steers: /^(CODEX_(?!REFRESH_TOKEN_URL_OVERRIDE$)|OPENAI_)/, // The tests set where Codex renews its sign-in.
     modes: { write: 'external-sandbox' },
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is, and this
-    // program never reads out what is in it. The product's sandbox keeps the product's tools from it.
+    // program never reads out what is in it. The product's sandbox keeps the product's tools from it. Of several Codex
+    // that renew it at once one gets the new one, and the others find it in the file.
     signedIn: () => Boolean(JSON.parse(readFileSync(codexSignIn(), 'utf8')).tokens?.refresh_token),
     renews: true, // On a 401 Codex renews its sign-in and asks again.
     allows: (asked, version) => asked.model === version,
@@ -400,9 +403,8 @@ async function connect(router, version) {
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {
-        // The product's own variables: its tools need them. None of those that steer the program get
-        // through, but for the address where Codex renews its sign-in: the tests set it.
-        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|CODEX_(?!REFRESH_TOKEN_URL_OVERRIDE$)|OPENAI_|DISABLE_TELEMETRY$)/.test(name))),
+        // The product's own variables: its tools need them. None of those that steer the program get through.
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(KREPIS_|ANTHROPIC_|CLAUDE|DISABLE_TELEMETRY$)/.test(name) && !plan.steers?.test(name))),
         // A proxy of the product's is not for the way to the relay, which is on this machine.
         NO_PROXY: noProxy, no_proxy: noProxy,
         ...plan.environment({ home, version, address: 'http://127.0.0.1:' + server.address().port }),
