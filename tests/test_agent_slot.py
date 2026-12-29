@@ -1454,11 +1454,11 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
     timer = timers / job.timer_name(AGENT, "sweep")
     timer.write_text(job.timer(AGENT, "sweep", context.LiveJob("p.md", "07/2:00 America/Los_Angeles", "stuck.json")))
-    asked, code = [], 0
+    asked, statuses, code, following = [], [], 0, "2027-12-24"
 
     def command(argv, *, timeout):
         if "systemd-analyze" in argv:
-            return subprocess.CompletedProcess(argv, 0, ANALYZED.replace("2026-12-24", "2027-12-24"), "")
+            return subprocess.CompletedProcess(argv, 0, ANALYZED.replace("2026-12-24", following), "")
         if "inspect" in argv:
             return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
         given = json.loads((inputs / "sweep.new.json").read_text())
@@ -1475,7 +1475,7 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
         (inputs / "stuck.json").write_text(json.dumps({"rows": [{"kind": "review", "item": item} for item in items]}))
         asked.clear()
         status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
-                               s3=Store(), build=lambda **kwargs: {}, now=now)
+                               s3=Store(), build=lambda **kwargs: statuses.append(kwargs["status"]) or {}, now=now)
         return status, line.get("reason"), [(new, known) for _, new, known in asked]
 
     morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
@@ -1500,6 +1500,12 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
     assert run(morning + timedelta(days=2), *many) == (0, None, [(many[:-1], [])])
     assert json.loads((inputs / "sweep.new.json").read_text())["later"] == 1
     assert run(morning + timedelta(days=2), *many) == (0, None, [(many[-1:], many[:-1])])
+    # Rows left when the day has no start left are never reached, so that run asks for attention; an earlier one does not.
+    assert statuses[-2:] == ["attention", "ok"]
+    following = "2026-12-27"
+    assert run(datetime(2026, 12, 27, 9, 0, tzinfo=timezone.utc), *many)[0] == 0
+    assert statuses[-1] == "ok"
+    following = "2027-12-24"
     # A history that the container broke is started anew, and not a reason to stop for good.
     (inputs / "sweep.given.json").write_text("[" * 200_000)
     assert run(morning, "a") == (0, None, [(["a"], [])])
