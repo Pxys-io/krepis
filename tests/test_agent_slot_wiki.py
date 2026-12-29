@@ -223,8 +223,8 @@ def test_a_step_that_hangs_still_lets_the_push_send_what_an_earlier_run_left_beh
 
 def test_an_own_page_not_published_in_time_turns_the_night_s_record_to_attention(paged):
     """A job that runs well but leaves no page would otherwise read as healthy for ever."""
-    def night(day, published=()):
-        _, _, command = runner(*paged[2:], published=published)
+    def night(day, published=(), codes=None):
+        _, _, command = runner(*paged[2:], published=published, codes=codes)
         status, line, stored = go(paged, command, day=day)
         return status, line.get("reason"), stored
 
@@ -233,6 +233,9 @@ def test_an_own_page_not_published_in_time_turns_the_night_s_record_to_attention
     assert night(2, ["page"]) == (0, None, [{"status": "ok"}])  # the very run that publishes it reads as healthy
     assert night(10) == (0, None, [{"status": "ok"}])
     assert night(11) == late
+    # Held back by a failed push, it is sent, and counts, with the next one.
+    assert night(12, ["page"], {"push": 1})[1] == "wiki_push_failed"
+    assert night(13) == (0, None, [{"status": "ok"}])
 
 
 def test_an_own_page_is_published_once_and_a_refused_one_is_tried_again(tmp_path):
@@ -240,16 +243,21 @@ def test_an_own_page_is_published_once_and_a_refused_one_is_tried_again(tmp_path
     page, last = tmp_path / "index.md", tmp_path / "last.md"
 
     def send(script):
-        return subprocess.run(["sh", "-c", wiki.SEND, "page", str(page), str(last), "sh", "-c", script],
+        return subprocess.run(["sh", "-c", wiki.SEND, "page", str(page), str(last), "sh", "-c", script, "agens"],
                               check=False).returncode
 
     assert send("exit 7") == 0  # no page waits
+    page.write_text("")
+    assert send("exit 7") == 7  # an empty first page is refused by Agens, not skipped
     page.write_text("one")
     assert [send("exit 7"), send("exit 7")] == [7, 7]
     last.write_text("one")
     assert send("exit 7") == 0
-    page.write_text("two")
+    page.write_text("one\n")
     assert send("exit 7") == 7
+    # Agens gets the text that was compared, whatever the agent writes meanwhile.
+    page.write_text("two")
+    assert send(f'printf one > {page}; grep -q two "$2"') == 0
 
 
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():

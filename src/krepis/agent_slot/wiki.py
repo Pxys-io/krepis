@@ -135,13 +135,14 @@ for try in 1 2 3; do
 done
 exit 1"""
 #: Publishes the page when it differs from the last published text, which Agens keeps in its state: publishing the same
-#: file every hour would undo a person's edit. The agent's file is only read, so no path it leaves can move or lose one.
-SEND = """[ -f "$1" ] || exit 0
-[ "$(cat "$1")" != "$(cat "$2" 2>/dev/null)" ] || exit 0
+#: file every hour would undo a person's edit. The agent's file is read once, into this container, and never touched.
+SEND = """set -e
+[ -f "$1" ] || exit 0
+page=$(mktemp)
+cat "$1" > "$page"
+[ "$(git hash-object --no-filters "$page")" != "$(git hash-object --no-filters "$2" 2>/dev/null)" ] || exit 0
 shift 2
-exec "$@\""""
-#: When the agent's page was last published, in the key repository's folder: only the host's own steps write there.
-PAGE_PUBLISHED = "page-published"
+exec "$@" --file "$page\""""
 #: Where the key repository's folder appears in a step container.
 KEY_REPO_MOUNT = "/srv/wiki-key"
 DIVERGED = 3
@@ -317,19 +318,28 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         refreshed = agens("refresh", "sync", *configured)
         published = agens("publish", "publish-reports", *configured, "--run-id", run_id) if publishing else None
         rules = str(cast(dict[str, object], config["wiki"]).get("secret_scan_config"))
-        page = f"{workdir}/{PAGE}"
-        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--file", page, "--scan-config",
-                      rules, "--out", f"{state_dir}/expert", "--run-id", run_id,
-                      within=("/bin/sh", "-c", SEND, "page", page, f"{state_dir}/expert/{agent}.md")
+        paged = agens("page", "publish-expert", "--repo", repo_path, "--agent", agent, "--scan-config", rules,
+                      "--out", f"{state_dir}/expert", "--run-id", run_id,
+                      within=("/bin/sh", "-c", SEND, "page", f"{workdir}/{PAGE}", f"{state_dir}/expert/{agent}.md")
                       ) if wiki.own_page else None
-        if paged is not None and paged.returncode == 0 and agens_line(paged.stdout) is not None:
-            _ = (key_repo / PAGE_PUBLISHED).write_text(run_id, encoding="utf-8")
         merged = agens("consolidate", "consolidate", *configured, "--run-id", run_id, secrets=wiki.secrets,
                        timeout=CONSOLIDATE_TIMEOUT_S) if consolidating else None
         pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
+    # When the wiki last took the agent's page, in the key repository's folder: only the host's own steps write there. A
+    # page that a failed push held back counts from the push that sends it.
+    waiting, sent = (key_repo / f"{agent}-page-{state}" for state in ("waiting", "sent"))
+    try:
+        if paged is not None and paged.returncode == 0 and agens_line(paged.stdout) is not None:
+            waiting.touch()
+        if pushed.returncode == 0 and waiting.exists():
+            _ = sent.write_text(run_id, encoding="utf-8")
+            waiting.unlink()
+        sent_at = datetime.fromisoformat(sent.read_text(encoding="utf-8")) if sent.exists() else None
+    except (OSError, ValueError) as error:
+        return failed("wiki_page_time_unknown", error_type=type(error).__name__)
     if refreshed.returncode != 0:
         return failed("wiki_refresh_failed", exit_code=refreshed.returncode, agens=agens_line(refreshed.stdout))
     # A failed publish leaves its reports in the outbox for the next hour; consolidation and the push still ran.
@@ -362,11 +372,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     late = ["wiki_notes_stale"] if age > wiki.stale_after_s else []
     findings = [{"key": "oldest_pending_seconds", "detail": str(age)}]
     if wiki.own_page is not None:
-        try:
-            published_at = datetime.fromisoformat((key_repo / PAGE_PUBLISHED).read_text(encoding="utf-8"))
-            page_age = int((now - published_at).total_seconds())
-        except FileNotFoundError:
-            page_age = None
+        page_age = int((now - sent_at).total_seconds()) if sent_at is not None else None
         findings.append({"key": "page_age_seconds", "detail": "never published" if page_age is None else str(page_age)})
         if page_age is None or page_age > wiki.own_page.stale_after_s:
             late.append("wiki_page_stale")
