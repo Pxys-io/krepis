@@ -183,7 +183,7 @@ import re
 import socket
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal, Protocol, TypedDict, cast
 
 from krepis import _dedup, alert_send, alert_tiers, fleet_events, s3_surface
@@ -1381,6 +1381,30 @@ def _write_dedup_marker(
     )
 
 
+def resolve_delivery_tier(
+    source: str | None,
+    severity: str,
+    *,
+    alert_class: str | None = None,
+    state: str = ALERT_STATE_OPENED,
+    episode_attributes: Mapping[str, object] | None = None,
+) -> tuple[alert_tiers.TierDecision, alert_send.SendDecision]:
+    """Resolve the declared tier and component send rule before runtime delivery holds."""
+    row = alert_send.decide(source, alert_class)
+    # Keep the tier registry's class metadata even when the component row sets the tier.
+    decision = alert_tiers.resolve_tier(source, severity, episode_attributes)
+    if row.send is None:
+        return decision, row
+    # Under a component row a clear is recorded, never pushed. A missing tier-registry class is not drift.
+    return replace(
+        decision,
+        tier=alert_tiers.TIER_TRACKED_ONLY if state == ALERT_STATE_CLEARED else _SEND_TIER[row.send],
+        reason=f"send={row.send} from the registry row of {row.component_id or row.kind}",
+        registry_drift=False,
+        registry_unreadable=False,
+    ), row
+
+
 def publish(
     message: str,
     *,
@@ -1774,32 +1798,17 @@ def publish(
     # This is the line that stops severity from deciding delivery. Severity
     # remains diagnostic metadata and still picks the Telegram phone push
     # within the `page` tier; it no longer decides whether the operator is reached.
-    decision = alert_tiers.resolve_tier(source, severity, episode_attributes)
+    decision, row = resolve_delivery_tier(
+        source, severity, alert_class=alert_class, state=state, episode_attributes=episode_attributes,
+    )
     result.tier = decision.tier
     result.tier_reason = decision.reason
     result.alert_class = alert_class or decision.alert_class
-    # ── Send gate: the component row decides, where it says (alert_send) ─
-    # A row's `send` replaces the tier, the streak gate, the take-down list
-    # and the no-action hold for its kind. A kind with no row, or an
-    # unreadable index, keeps all of them exactly as before.
-    row = alert_send.decide(source, alert_class)
     result.send, result.send_rule = row.send, row.rule
-    row_decides = row.rule == alert_send.RULE_ROW
-    if row_decides:
-        # A clear is recorded, never pushed: the console shows the condition
-        # ended, and a recovery message is a second alert.
-        result.tier = (
-            alert_tiers.TIER_TRACKED_ONLY if state == ALERT_STATE_CLEARED
-            else _SEND_TIER[cast(str, row.send)]
-        )
-        result.tier_reason = (
-            f"send={row.send} from the registry row of {row.component_id or row.kind}"
-        )
-    # A component row that decides delivery IS the source's declared route: the tier registry was not consulted for
-    # it, so its missing class is no gap and no fail-upward page (it would log an ERROR on every run of a declared
-    # component).
-    result.registry_drift = decision.registry_drift and not row_decides
-    result.registry_unreadable = decision.registry_unreadable and not row_decides
+    result.registry_drift = decision.registry_drift
+    result.registry_unreadable = decision.registry_unreadable
+    # A component row replaces the streak gate, the take-down list and the no-action hold.
+    row_decides = row.send is not None
     if result.registry_drift:
         # ERROR, not WARNING: an unroutable source is a REGISTRY gap, and the
         # emission paged to cover for it. A WARNING is what this class of gap
