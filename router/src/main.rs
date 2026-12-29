@@ -12,9 +12,11 @@ use axum::{
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
 use kingfisher_scanner::{ScanControl, Scanner, get_builtin_rules};
 use listenfd::ListenFd;
-use serde_json::{Value, json};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::json;
 use std::{
     collections::BTreeSet,
+    fmt::{self, Formatter},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -29,28 +31,103 @@ const LONGEST_SCAN: Duration = Duration::from_secs(20);
 /// A scan takes a whole processor.
 static SCANS: Semaphore = Semaphore::const_new(2);
 
-/// Every text on a line of its own, behind the name of its field: that can tell that it is a secret.
-fn lines(name: &str, value: &Value, out: &mut String) {
-    match value {
-        Value::String(text) => out.extend(["\n", name, " = ", text]),
-        Value::Array(list) => list.iter().for_each(|value| lines(name, value, out)),
-        Value::Object(fields) => {
-            // What only the model's maker can read, such as earlier thoughts: random text now and then looks like a key.
-            let sealed = match fields.get("type").and_then(Value::as_str) {
-                Some("thinking") => "signature",
-                Some("redacted_thinking") => "data",
-                _ => "encrypted_content",
-            };
-            let open = fields.iter().filter(|(name, _)| *name != sealed);
-            open.for_each(|(name, value)| lines(name, value, out));
+/// A JSON text with every field, also one that is there twice: serde_json's own `Value` keeps only the last.
+enum Json {
+    Text(String),
+    List(Vec<Json>),
+    Fields(Vec<(String, Json)>),
+    Other,
+}
+
+struct Any;
+
+impl<'de> Visitor<'de> for Any {
+    type Value = Json;
+
+    fn expecting(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        out.write_str("JSON")
+    }
+    fn visit_str<E>(self, text: &str) -> Result<Json, E> {
+        Ok(Json::Text(text.into()))
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Json, A::Error> {
+        let mut out = Vec::new();
+        while let Some(value) = list.next_element()? {
+            out.push(value);
         }
-        _ => {}
+        Ok(Json::List(out))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Json, A::Error> {
+        let mut out = Vec::new();
+        while let Some(field) = fields.next_entry()? {
+            out.push(field);
+        }
+        Ok(Json::Fields(out))
+    }
+}
+
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_any(Any)
+    }
+}
+
+/// Where a request holds what only the model's maker can read, such as earlier thoughts: random text now and then looks like a
+/// key. The path from the top, the `type` of the object there, and its field.
+const SEALED: [(&[&str], &str, &str); 6] = [
+    (&["input"], "reasoning", "encrypted_content"),
+    (&["input"], "compaction", "encrypted_content"),
+    (&["input", "content"], "encrypted_content", "encrypted_content"),
+    (&["input", "output"], "encrypted_content", "encrypted_content"),
+    (&["messages", "content"], "thinking", "signature"),
+    (&["messages", "content"], "redacted_thinking", "data"),
+];
+
+/// Every text on a line of its own, behind the name of its field: that can tell that it is a secret.
+fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
+    let name = path.last().copied().unwrap_or("request");
+    out.extend(["\n", name]);
+    match value {
+        Json::Text(text) => out.extend([" = ", text]),
+        Json::List(list) => list.iter().for_each(|value| lines(path, value, out)),
+        Json::Fields(fields) => {
+            let is = |kind| {
+                fields
+                    .iter()
+                    .any(|(name, value)| name == "type" && matches!(value, Json::Text(text) if text == kind))
+            };
+            let sealed = SEALED
+                .iter()
+                .find(|(at, kind, _)| path == at && is(kind))
+                .map(|(.., field)| *field);
+            for (name, value) in fields.iter().filter(|(name, _)| Some(name.as_str()) != sealed) {
+                path.push(name);
+                lines(path, value, out);
+                path.pop();
+            }
+        }
+        Json::Other => {}
     }
 }
 
 fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeSet<String>> {
     let mut text = String::new();
-    lines("request", &serde_json::from_slice(body)?, &mut text);
+    lines(&mut Vec::new(), &serde_json::from_slice(body)?, &mut text);
     let found = scanner.scan_bytes_with_control(
         text.as_bytes(),
         &ScanControl::default().with_deadline(Instant::now() + LONGEST_SCAN),
@@ -87,6 +164,7 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
             "the request can't be scanned".into(),
         ),
     };
+    // agentgateway sets it, and passes no header of the caller's own but the encoding.
     let caller = headers.get("krepis-caller").and_then(|name| name.to_str().ok());
     println!(
         "{}",
@@ -181,10 +259,23 @@ mod tests {
                 "{secret}"
             );
         }
-        // Each session that thinks sends its thoughts back, and Codex names its session under a word such as key.
+        // A secret as a name, and in a field that is there twice.
+        let name = json!({"input": [{"arguments": {github: 1}}]}).to_string();
+        let twice = format!(r#"{{"input": "{github}", "input": "clean"}}"#);
+        // Each session that thinks sends its thoughts back. The same names elsewhere are open text.
         let thoughts = json!({"input": [{"type": "reasoning", "encrypted_content": github}],
             "messages": [{"content": [{"type": "thinking", "thinking": "", "signature": github}]}]});
-        assert_eq!(status(&app, thoughts.to_string(), None).await, 200);
+        let open = json!({"messages": [{"content": [{"type": "tool_use",
+            "input": {"type": "thinking", "signature": github, "encrypted_content": github}}]}]});
+        for (body, answer) in [
+            (name, 400),
+            (twice, 400),
+            (thoughts.to_string(), 200),
+            (open.to_string(), 400),
+        ] {
+            assert_eq!(status(&app, body.clone(), None).await, answer, "{body}");
+        }
+        // Codex names its session under a word such as key, and compresses.
         let session = concat!("019b6c1e-7d4a-", "7f31-9c52-3a8e6d0b1f47");
         let codex = json!({"prompt_cache_key": session, "input": "sort the list"});
         assert_eq!(status(&app, codex.to_string(), None).await, 200);

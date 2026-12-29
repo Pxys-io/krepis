@@ -9,50 +9,41 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Protocol, cast
+from tempfile import NamedTemporaryFile
+from typing import Annotated, cast
 
 import requests
-from pydantic import Field
+from pydantic import Field, StringConstraints
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel
 from krepis.edge_keys import key_of
+from krepis.router_host.identity import proof
+from krepis.router_host.settings import AWS_PROOF
 from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
 
 class SignIn(StrictModel):
-    address: str = Field(description="Where the proof is traded; https://<host>/v1/oauth/token.")
+    address: Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9.-]+/[a-z0-9/]+$")] = Field(description="Where the proof is traded.")
     audience: str
     ids: dict[str, str] = Field(description="What Anthropic's console shows for the rule that trusts this host's role. No secrets.")
 
 
 class Settings(StrictModel):
     region: str
-    keys: dict[str, str] = Field(description="File name to SSM parameter.")
-    callers: dict[str, str] = Field(description="Variable to the SSM parameter of a caller's token. The file `callers` gets the hash of its key.")
-    sign_ins: dict[str, SignIn] = Field(description="File name to the sign-in whose token it gets.")
+    keys: dict[Annotated[str, StringConstraints(pattern=r"^[a-z]+$")], str | SignIn] = Field(
+        description="File name to the SSM parameter that it gets, or to the sign-in whose token it gets.")
+    callers: dict[Annotated[str, StringConstraints(pattern=r"^[A-Z]+$")], str] = Field(
+        description="Variable to the SSM parameter of a caller's token. The file `callers.env` gets the hash of its key.")
 
 
-class _Sts(Protocol):
-    def get_web_identity_token(self, *, Audience: list[str], SigningAlgorithm: str, DurationSeconds: int) -> dict[str, str]: ...
-
-
-def proof(audience: str, region: str) -> str:
-    """For five minutes: it can't outlive the role's credentials, and a host gets new ones only five minutes before the old ones end."""
-    import boto3  # pyright: ignore[reportMissingTypeStubs]
-
-    sts = cast(_Sts, boto3.client("sts", region_name=region))  # pyright: ignore[reportUnknownMemberType]
-    return sts.get_web_identity_token(Audience=[audience], SigningAlgorithm="RS256", DurationSeconds=300)["WebIdentityToken"]
-
-
-def token(sign_in: SignIn, region: str) -> str:
+def token(sign_in: SignIn) -> str:
     """Anthropic lets it live twice as long as the proof."""
-    grant = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": proof(sign_in.audience, region), **sign_in.ids}
-    answer = requests.post(sign_in.address, json=grant, timeout=20)
+    grant = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": proof(AWS_PROOF + sign_in.audience), **sign_in.ids}
+    answer = requests.post(sign_in.address, json=grant, timeout=20, allow_redirects=False)
     answer.raise_for_status()
     return cast("dict[str, str]", answer.json())["access_token"]
 
@@ -66,25 +57,35 @@ def callers(settings: Settings) -> str:
 
 
 def bring(settings: Settings, folder: Path) -> int:
-    files: dict[str, Callable[[], str]] = {
-        **{name: partial(ssm_secret, key, region=settings.region) for name, key in settings.keys.items()},
-        **{name: partial(token, sign_in, settings.region) for name, sign_in in settings.sign_ins.items()},
-        "callers": partial(callers, settings),
-    }
+    def key(source: str | SignIn) -> str:
+        return ssm_secret(source, region=settings.region) if isinstance(source, str) else token(source)
+
+    files = {name: partial(key, source) for name, source in settings.keys.items()} | {"callers.env": partial(callers, settings)}
     failed = 0
     for name, read in files.items():
         try:
             if not (text := read().strip()):
                 raise ValueError("an empty key")
-            new = folder / f"{name}.new"
-            with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+            with NamedTemporaryFile("w", dir=folder, delete=False) as file:  # only this account can read it
                 _ = file.write(text)
-            _ = new.replace(folder / name)
+            _ = Path(file.name).replace(folder / name)
         except Exception as error:  # noqa: BLE001  # its words can hold a key
-            failed = 1
-            print(json.dumps({"step": "gateway_key", "name": name, "outcome": "failed", "why": failure(error)}), flush=True)
+            failed = told(name, error)
     return failed
 
 
+def told(name: str, error: Exception) -> int:
+    print(json.dumps({"step": "gateway_key", "name": name, "outcome": "failed", "why": failure(error)}), flush=True)
+    return 1
+
+
+def main(path: str) -> int:
+    try:
+        settings = Settings.model_validate(yaml_document(Path(path).read_text()))
+    except Exception as error:  # noqa: BLE001
+        return told("settings", error)
+    return bring(settings, Path(os.environ["RUNTIME_DIRECTORY"]))
+
+
 if __name__ == "__main__":
-    sys.exit(bring(Settings.model_validate(yaml_document(Path(sys.argv[1]).read_text())), Path(os.environ["RUNTIME_DIRECTORY"])))
+    sys.exit(main(sys.argv[1]))

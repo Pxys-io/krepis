@@ -1,5 +1,6 @@
 # Our own rules beside Kingfisher's, in Betterleaks' format, which Kingfisher reads. A finding is dropped if its `filter` is true.
-# The texts of a request are scanned as lines, so each pattern starts with (?m).
+# The texts of a request are scanned as lines, so each pattern starts with (?m). Until LiteLLM goes, its scan reads most of these
+# patterns from src/krepis/dlp_config/gitleaks-custom.toml, in a format that Kingfisher refuses. A test holds the two together.
 
 [[rules]]
 id = "nousergon-telegram-bot-token"
