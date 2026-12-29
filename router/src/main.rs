@@ -12,10 +12,10 @@ use axum::{
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
 use kingfisher_scanner::{ScanControl, Scanner, get_builtin_rules};
 use listenfd::ListenFd;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Formatter},
     path::Path,
     sync::Arc,
@@ -26,16 +26,18 @@ use tower::ServiceBuilder;
 use tower_http::decompression::RequestDecompressionLayer;
 
 const LARGEST_REQUEST: usize = 32 << 20;
+/// A list repeats its name for each of its texts, so the lines can be longer than the request.
+const LONGEST_TEXT: usize = 2 * LARGEST_REQUEST;
 /// agentgateway waits a little longer than this for an answer.
 const LONGEST_SCAN: Duration = Duration::from_secs(20);
 /// A scan takes a whole processor.
 static SCANS: Semaphore = Semaphore::const_new(2);
 
-/// A JSON text with every field, also one that is there twice: serde_json's own `Value` keeps only the last.
+/// JSON without a field that is there twice: programs differ in which of the two they read, so no scan could answer for it.
 enum Json {
     Text(String),
     List(Vec<Json>),
-    Fields(Vec<(String, Json)>),
+    Fields(BTreeMap<String, Json>),
     Other,
 }
 
@@ -73,9 +75,11 @@ impl<'de> Visitor<'de> for Any {
         Ok(Json::List(out))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Json, A::Error> {
-        let mut out = Vec::new();
-        while let Some(field) = fields.next_entry()? {
-            out.push(field);
+        let mut out = BTreeMap::new();
+        while let Some((name, value)) = fields.next_entry()? {
+            if out.insert(name, value).is_some() {
+                return Err(A::Error::custom("a field is there twice"));
+            }
         }
         Ok(Json::Fields(out))
     }
@@ -100,17 +104,16 @@ const SEALED: [(&[&str], &str, &str); 6] = [
 
 /// Every text on a line of its own, behind the name of its field: that can tell that it is a secret.
 fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
+    if out.len() > LONGEST_TEXT {
+        return; // `found` refuses it
+    }
     let name = path.last().copied().unwrap_or("request");
     out.extend(["\n", name]);
     match value {
         Json::Text(text) => out.extend([" = ", text]),
         Json::List(list) => list.iter().for_each(|value| lines(path, value, out)),
         Json::Fields(fields) => {
-            let is = |kind| {
-                fields
-                    .iter()
-                    .any(|(name, value)| name == "type" && matches!(value, Json::Text(text) if text == kind))
-            };
+            let is = |kind| matches!(fields.get("type"), Some(Json::Text(text)) if text == kind);
             let sealed = SEALED
                 .iter()
                 .find(|(at, kind, _)| path == at && is(kind))
@@ -128,6 +131,7 @@ fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
 fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeSet<String>> {
     let mut text = String::new();
     lines(&mut Vec::new(), &serde_json::from_slice(body)?, &mut text);
+    ensure!(text.len() <= LONGEST_TEXT, "its lines are too long");
     let found = scanner.scan_bytes_with_control(
         text.as_bytes(),
         &ScanControl::default().with_deadline(Instant::now() + LONGEST_SCAN),
@@ -164,8 +168,9 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
             "the request can't be scanned".into(),
         ),
     };
-    // agentgateway sets it, and passes no header of the caller's own but the encoding.
+    // agentgateway sets it, and passes no header of the caller's own but the encoding. Anything but a name isn't written.
     let caller = headers.get("krepis-caller").and_then(|name| name.to_str().ok());
+    let caller = caller.filter(|name| name.len() <= 20 && name.bytes().all(|byte| byte.is_ascii_lowercase()));
     println!(
         "{}",
         json!({"step": "refused", "status": status.as_u16(), "caller": caller, "bytes": size, "why": why})
@@ -259,7 +264,7 @@ mod tests {
                 "{secret}"
             );
         }
-        // A secret as a name, and in a field that is there twice.
+        // A secret as a name; a field that is there twice; a small request whose lines would fill the memory.
         let name = json!({"input": [{"arguments": {github: 1}}]}).to_string();
         let twice = format!(r#"{{"input": "{github}", "input": "clean"}}"#);
         // Each session that thinks sends its thoughts back. The same names elsewhere are open text.
@@ -267,13 +272,15 @@ mod tests {
             "messages": [{"content": [{"type": "thinking", "thinking": "", "signature": github}]}]});
         let open = json!({"messages": [{"content": [{"type": "tool_use",
             "input": {"type": "thinking", "signature": github, "encrypted_content": github}}]}]});
+        let long = json!({"x".repeat(1 << 20): vec![(); 10_000]}).to_string();
         for (body, answer) in [
             (name, 400),
-            (twice, 400),
+            (twice, 503),
+            (long, 503),
             (thoughts.to_string(), 200),
             (open.to_string(), 400),
         ] {
-            assert_eq!(status(&app, body.clone(), None).await, answer, "{body}");
+            assert_eq!(status(&app, body.clone(), None).await, answer, "{body:.200}");
         }
         // Codex names its session under a word such as key, and compresses.
         let session = concat!("019b6c1e-7d4a-", "7f31-9c52-3a8e6d0b1f47");
