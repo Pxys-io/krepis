@@ -2,14 +2,17 @@
 //! the caller's answer.
 
 use crate::{
+    alert::Alerts,
     fault::{Fault, Result, Told, end, log},
+    plan::{Begun, Plans},
     scan::{LARGEST_REQUEST, Scan},
+    settings::{CALLER_HEADER, PLAN_HEADER, USAGE_HEADER},
 };
 use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::{StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
 use hyper::server::conn::http1;
@@ -22,10 +25,15 @@ use std::{
     collections::BTreeSet,
     io::Read,
     net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::block_in_place, time};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::{block_in_place, spawn_blocking},
+    time,
+};
 
 /// agentgateway asks once it has the whole request, so this only ends when agentgateway itself is stuck.
 const READING: Duration = Duration::from_secs(10);
@@ -63,31 +71,81 @@ pub async fn serve(listener: TcpListener, app: Router) {
 struct Helper {
     scan: Arc<Scan>,
     turns: Semaphore,
+    plans: watch::Receiver<Plans>,
+    begun: Mutex<Begun>,
+    alerts: Arc<Alerts>,
 }
 
 /// Two requests at a time are read and scanned.
-pub fn app(scan: Arc<Scan>) -> Router {
-    let turns = Semaphore::new(2);
-    Router::new()
-        .fallback(judge)
-        .with_state(Arc::new(Helper { scan, turns }))
+pub fn app(scan: Arc<Scan>, plans: watch::Receiver<Plans>, alerts: Arc<Alerts>) -> Router {
+    let helper = Helper {
+        scan,
+        turns: Semaphore::new(2),
+        plans,
+        begun: Mutex::default(),
+        alerts,
+    };
+    Router::new().fallback(judge).with_state(Arc::new(helper))
 }
 
 async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response {
-    let start = Instant::now();
+    let (start, now) = (Instant::now(), SystemTime::now());
+    let (parts, body) = request.into_parts();
+    if let Some(why) = closed(&helper, &parts.uri, &parts.headers, now) {
+        log("plan_closed", json!({"refused": why}));
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "usage_limit_reached", &why);
+    }
+    // agentgateway names each caller. Only the program's own check has no name, and nobody has to act on that one.
+    let caller = text(&parts.headers, CALLER_HEADER).map(str::to_owned);
     // Kept until the scan is over, also when the caller is gone.
     let _turn = helper.turns.acquire().await;
-    let body = time::timeout(READING, to_bytes(request.into_body(), LARGEST_REQUEST)).await;
+    let body = time::timeout(READING, to_bytes(body, LARGEST_REQUEST)).await;
     let bytes = body
         .as_ref()
         .map_or(0, |body| body.as_ref().map_or(0, |body| body.len()));
-    let refused = match body {
-        Ok(Ok(body)) => block_in_place(|| refusal(&helper.scan, &body, start + LONGEST_TIME)),
-        _ => Some("a request that can't be read".into()),
+    let found = match body {
+        Ok(Ok(body)) => block_in_place(|| rules(&helper.scan, &body, start + LONGEST_TIME)),
+        _ => Err(Fault::new("a request that can't be read")),
+    };
+    let refused = match &found {
+        Ok(rules) if rules.is_empty() => None,
+        Ok(rules) => Some(format!("{FOUND} {}", Vec::from_iter(rules.clone()).join(", "))),
+        Err(why) => Some(why.to_string()),
     };
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    log("scan", json!({"bytes": bytes, "ms": ms, "refused": refused}));
-    refused.map_or_else(|| StatusCode::OK.into_response(), |why| refuse(&why))
+    log(
+        "scan",
+        json!({"caller": caller, "bytes": bytes, "ms": ms, "refused": refused}),
+    );
+    let Some(why) = refused else {
+        // How the plans stand goes into the request. Whatever the caller sent under this name is gone.
+        return [(USAGE_HEADER, helper.plans.borrow().standings(now).to_string())].into_response();
+    };
+    if let (Ok(rules), Some(caller)) = (found, caller) {
+        let alerts = Arc::clone(&helper.alerts);
+        spawn_blocking(move || alerts.refused(&caller, &rules));
+    }
+    refuse(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &format!("secret scan: {why}"),
+    )
+}
+
+/// Why new work on a plan is refused. The question which models there are begins none.
+fn closed(helper: &Helper, uri: &Uri, headers: &HeaderMap, now: SystemTime) -> Option<String> {
+    if text(headers, PLAN_HEADER) != Some("yes") || uri.path().ends_with("/models") {
+        return None;
+    }
+    let mut begun = helper.begun.lock().unwrap_or_else(PoisonError::into_inner);
+    helper
+        .plans
+        .borrow()
+        .refusal(&mut begun, |name| text(headers, name), now)
+}
+
+fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
 }
 
 /// Ends the program unless its own address finds a made-up secret and lets words without one go on, so that the address stops
@@ -120,6 +178,9 @@ fn works(address: SocketAddr, within: Duration) -> bool {
 
 /// The rules that find a secret in the request, which is JSON or JSON in zstd.
 fn rules(scan: &Scan, body: &[u8], deadline: Instant) -> Result<BTreeSet<String>> {
+    if body.is_empty() {
+        return Ok(BTreeSet::new()); // Such as the question which models there are.
+    }
     if !body.starts_with(&ZSTD) {
         return scan.rules(body, deadline);
     }
@@ -133,21 +194,11 @@ fn rules(scan: &Scan, body: &[u8], deadline: Instant) -> Result<BTreeSet<String>
     scan.rules(&plain, deadline)
 }
 
-fn refusal(scan: &Scan, body: &[u8], deadline: Instant) -> Option<String> {
-    if body.is_empty() {
-        return None; // Such as the question which models there are.
-    }
-    match rules(scan, body, deadline) {
-        Ok(rules) if rules.is_empty() => None,
-        Ok(rules) => Some(format!("{FOUND} {}", Vec::from_iter(rules).join(", "))),
-        Err(why) => Some(why.to_string()),
-    }
-}
-
-fn refuse(why: &str) -> Response {
-    let error = json!({"error": {"type": "invalid_request_error", "message": format!("secret scan: {why}")}});
-    let json = [(CONTENT_TYPE, "application/json")];
-    (StatusCode::BAD_REQUEST, json, error.to_string()).into_response()
+/// The programs try again after some answers. None of these would be another one then.
+fn refuse(status: StatusCode, kind: &str, why: &str) -> Response {
+    let error = json!({"type": "error", "error": {"type": kind, "message": why}});
+    let headers = [(CONTENT_TYPE.as_str(), "application/json"), ("x-should-retry", "false")];
+    (status, headers, error.to_string()).into_response()
 }
 
 #[cfg(test)]
@@ -158,6 +209,11 @@ mod tests {
     use std::convert::Infallible;
     use tower::ServiceExt;
 
+    fn scanning() -> Router {
+        let plans = watch::Sender::default().subscribe();
+        app(Arc::clone(&SCAN), plans, Arc::new(Alerts::new(Vec::new())))
+    }
+
     fn asked(text: &str) -> Vec<u8> {
         zstd::encode_all(json!({"input": text}).to_string().as_bytes(), 0).unwrap()
     }
@@ -165,17 +221,18 @@ mod tests {
     #[test]
     fn a_secret_refuses_a_request_also_when_it_is_compressed() {
         for body in [asked("words"), Vec::new()] {
-            assert_eq!(refusal(&SCAN, &body, soon()), None);
+            assert!(rules(&SCAN, &body, soon()).unwrap().is_empty());
         }
         let too_long = zstd::encode_all(&*vec![b' '; LARGEST_REQUEST + 1], 0).unwrap();
-        for body in [asked(&key()), [ZSTD.as_slice(), b"broken"].concat(), too_long] {
-            assert!(!refusal(&SCAN, &body, soon()).unwrap().contains("planted"));
+        assert!(!rules(&SCAN, &asked(&key()), soon()).unwrap().is_empty());
+        for body in [[ZSTD.as_slice(), b"broken"].concat(), too_long] {
+            assert!(rules(&SCAN, &body, soon()).is_err());
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn requests_that_never_come_or_are_too_long_do_not_stop_the_others() {
-        let app = app(Arc::clone(&SCAN));
+        let app = scanning();
         let ask = |body: Body| tokio::spawn(app.clone().oneshot(Request::new(body)));
         let stuck = || Body::from_stream(tokio_stream::pending::<std::result::Result<Vec<u8>, Infallible>>());
         let first = [ask(stuck()), ask(stuck()), ask(vec![b' '; LARGEST_REQUEST + 1].into())];
@@ -195,9 +252,9 @@ mod tests {
             tokio::spawn(serve(listener, app));
             block_in_place(|| works(address, Duration::from_secs(5)))
         };
-        assert!(served(app(Arc::clone(&SCAN))).await);
+        assert!(served(scanning()).await);
         for answer in ["a request that takes too long to scan", FOUND] {
-            assert!(!served(Router::new().fallback(async || refuse(answer))).await);
+            assert!(!served(Router::new().fallback(async || refuse(StatusCode::BAD_REQUEST, "", answer))).await);
         }
         assert!(!served(Router::new().fallback(async || "")).await);
         let hangs = Router::new().fallback(async || block_in_place(|| std::thread::sleep(Duration::from_secs(7))));
@@ -208,7 +265,7 @@ mod tests {
     async fn connections_that_send_nothing_do_not_keep_the_others_out() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, app(Arc::clone(&SCAN))));
+        tokio::spawn(serve(listener, scanning()));
         let silent: Vec<_> = (0..70)
             .map(|_| std::net::TcpStream::connect(address).unwrap())
             .collect();
