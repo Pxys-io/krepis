@@ -249,7 +249,7 @@ def wiki_page(path: str, text: str) -> dict[str, str]:
             head = None
     front = cast(dict[str, object], head) if isinstance(head, dict) else {}
     return {"path": path, "name": str(front.get("name") or path), "description": str(front.get("description") or ""),
-            "updated": str(front.get("updated") or ""), "body": "".join(lines[fences[1] + 1:]) if front else text}
+            "updated": str(front.get("updated") or ""), "body": "".join(lines[fences[1] + 1:]) if isinstance(head, dict) else text}
 
 
 def snapshot_document(shown: str, now: datetime) -> dict[str, object]:
