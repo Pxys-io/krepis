@@ -129,7 +129,8 @@ fn translated(text: &str) -> Result<String> {
         let mut out = Table::from_iter([
             ("id".into(), Value::from(rule.id.clone())),
             ("description".into(), Value::from(rule.id)),
-            ("regex".into(), Value::from(regex)),
+            // A text's end is also the end of a line here, because the texts of a request are scanned as lines.
+            ("regex".into(), Value::from(format!("(?m){regex}"))),
         ]);
         if let Some(group) = rule.secret_group {
             out.insert("secretGroup".into(), group.into());

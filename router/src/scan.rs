@@ -3,7 +3,7 @@
 use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
-use regex::Regex;
+use regex::{NoExpand, Regex};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::{
     collections::BTreeSet,
@@ -39,7 +39,9 @@ impl Scan {
         if body.len() > LARGEST_REQUEST {
             return Err(Fault::new("a request that is too long to scan"));
         }
-        let found = self.found(&Lines::of(body, deadline)?, deadline)?;
+        let lines = Lines::of(body, deadline)?;
+        let mut found = self.found(&lines.texts, deadline)?;
+        found.extend(self.found(&lines.names, deadline)?);
         // Here for everything before it: whatever took too long, no late answer lets a request go on.
         if Instant::now() >= deadline {
             return Err(too_slow());
@@ -71,31 +73,34 @@ fn too_slow() -> Fault {
 /// Today's scan, which goes with LiteLLM. What isn't scanned stands there alone until then.
 const TODAY: &str = include_str!("../../src/krepis/session_dlp.py");
 
-/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time.
-static BLOB: LazyLock<Regex> = LazyLock::new(|| today("_BASE64_BLOB_RE"));
-/// An id in the form of a UUID, such as a session's.
-static ID: LazyLock<Regex> = LazyLock::new(|| today("_UUID_RE"));
+/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time, and
+/// what stands there instead.
+static BLOB: LazyLock<(Regex, &str)> = LazyLock::new(|| left_out("_BASE64_BLOB_RE"));
+/// The same for an id in the form of a UUID, such as a session's.
+static ID: LazyLock<(Regex, &str)> = LazyLock::new(|| left_out("_UUID_RE"));
 
-/// The expression that today's scan compiles under this name.
-fn today(name: &str) -> Regex {
-    let expression = || {
-        let (_, from) = TODAY.split_once(&format!("\n{name} = re.compile("))?;
-        let (expression, rest) = from.trim_start().strip_prefix("r\"")?.split_once('"')?;
-        let whole = !expression.is_empty() && rest.trim_start().starts_with(')');
-        whole.then(|| Regex::new(expression).ok())?
+/// The expression that today's scan compiles under this name, and what it puts in its place.
+fn left_out(name: &str) -> (Regex, &'static str) {
+    let string = |begin: String, quote: &str| {
+        let (_, from) = TODAY.split_once(&begin)?;
+        let (string, rest) = from.trim_start().strip_prefix(quote)?.split_once('"')?;
+        let whole = !string.is_empty() && rest.trim_start().starts_with([')', ',']);
+        whole.then_some(string)
     };
-    expression().unwrap_or_else(|| end("what isn't scanned"))
+    let expression = string(format!("\n{name} = re.compile("), "r\"").and_then(|text| Regex::new(text).ok());
+    let both = expression.zip(string(format!(" = {name}.sub("), "\""));
+    both.unwrap_or_else(|| end("what isn't scanned"))
 }
 
 /// The text without what isn't scanned. Python and Rust differ on which signs beyond ASCII are part of a word, and a word's end
 /// is the end of an id. So an id next to such a sign is scanned.
 fn scanned(text: &str) -> String {
-    let text = BLOB.replace_all(text, "[left out]");
+    let text = BLOB.0.replace_all(text, NoExpand(BLOB.1));
     let ascii = |sign: Option<char>| sign.is_none_or(|sign| sign.is_ascii());
     let (mut out, mut done) = (String::new(), 0);
-    for id in ID.find_iter(&text) {
+    for id in ID.0.find_iter(&text) {
         if ascii(text[..id.start()].chars().next_back()) && ascii(text[id.end()..].chars().next()) {
-            out.extend([&text[done..id.start()], "[left out]"]);
+            out.extend([&text[done..id.start()], ID.1]);
             done = id.end();
         }
     }
@@ -105,24 +110,27 @@ fn scanned(text: &str) -> String {
 /// What is scanned of a request.
 struct Lines {
     /// Every text, each on a line behind the name of its field, which can tell that it is a secret, and one in a list behind
-    /// the name of the list. `krepis.session_dlp` scans these lines.
+    /// the name of the list. It is sign for sign what `krepis.session_dlp` scans, because a rule can depend on each of them.
     texts: String,
-    /// Every name.
+    /// Every name, which today's scan sees only before a text.
     names: String,
     deadline: Instant,
 }
 
 impl Lines {
-    fn of(body: &[u8], deadline: Instant) -> Result<String> {
-        let (texts, names) = Default::default();
-        let mut lines = Self { texts, names, deadline };
+    fn of(body: &[u8], deadline: Instant) -> Result<Self> {
+        let mut lines = Self {
+            texts: "request".into(),
+            names: String::new(),
+            deadline,
+        };
         let mut from = serde_json::Deserializer::from_slice(body);
         let read = Field(&mut lines, "\"\"")
             .deserialize(&mut from)
             .and_then(|()| from.end());
         lines.limits()?;
         read.told("the body")?;
-        Ok(lines.texts + &lines.names)
+        Ok(lines)
     }
 
     fn limits(&self) -> Result<()> {
@@ -155,7 +163,7 @@ impl<'de> Visitor<'de> for Field<'_> {
     }
 
     fn visit_str<E: Error>(self, text: &str) -> std::result::Result<(), E> {
-        self.0.texts.extend([self.1, " = ", &scanned(text), "\n"]);
+        self.0.texts.extend(["\n", self.1, " = ", &scanned(text)]);
         self.0.limits().map_err(E::custom)
     }
 
@@ -166,7 +174,7 @@ impl<'de> Visitor<'de> for Field<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
         while let Some(name) = fields.next_key::<String>()? {
-            self.0.names.extend([&scanned(&name), "\n"]);
+            self.0.names.extend(["\n", &scanned(&name)]);
             self.0.limits().map_err(Error::custom)?;
             let name = serde_json::to_string(&name).map_err(Error::custom)?;
             fields.next_value_seed(Field(self.0, &scanned(&name)))?;
@@ -209,7 +217,7 @@ fn is_model_name(text: &str) -> bool {
 pub mod tests {
     use super::*;
     use serde_json::json;
-    use std::{sync::LazyLock, time::Duration};
+    use std::{process::Command, sync::LazyLock, time::Duration};
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
     pub static SCAN: LazyLock<Arc<Scan>> = LazyLock::new(|| {
@@ -296,19 +304,27 @@ pub mod tests {
     }
 
     #[test]
-    fn a_text_is_scanned_behind_the_name_of_its_field_and_a_name_last() {
-        let body = br#"{"a \"b\"": ["x", {"c": 0.5, "d": "y\nz"}, "w"], "a": {"a": "v"}}"#;
-        let lines = Lines::of(body, soon()).unwrap();
-        let texts = [
-            "\"a \\\"b\\\"\" = x",
-            "\"d\" = y",
-            "z",
-            "\"a \\\"b\\\"\" = w",
-            "\"a\" = v",
-        ];
+    fn the_rules_see_sign_for_sign_what_today_s_scan_shows_them() {
+        let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
+        let body = json!({
+            "a \"b\"\n": ["x", {"c": 0.5, "d": "y\r\nz\\"}, ["w"], null, format!("\u{201c}{run}==\u{201d} {run}\n")],
+            id: {"\u{e4}": format!("{id}, {id}0"), "e": ""}, "f": id, "g": format!("{id}{run}"),
+        });
+        // The part of today's scan before its rules.
+        let program = "import json, sys\nfrom krepis import session_dlp as today\n\
+            class Rules:\n    def scan(self, text): sys.stdout.buffer.write(text); sys.exit()\n\
+            today._scanner = Rules()\ntoday._verify_gitleaks_config_chain = lambda: None\n\
+            today.redact_request(json.loads(sys.argv[1]))";
+        let python = Command::new("python3")
+            .args(["-c", program, &body.to_string()])
+            .env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../src"))
+            .output()
+            .unwrap();
+        let lines = Lines::of(body.to_string().as_bytes(), soon()).unwrap();
+        assert_eq!(lines.texts, String::from_utf8(python.stdout).unwrap());
         assert_eq!(
-            lines.lines().collect::<Vec<_>>(),
-            [&texts[..], &["a \"b\"", "c", "d", "a", "a"]].concat()
+            lines.names.lines().skip(1).collect::<Vec<_>>(),
+            [ID.1, "e", "\u{e4}", "a \"b\"", "", "c", "d", "f", "g"]
         );
     }
 
@@ -316,9 +332,8 @@ pub mod tests {
     fn only_a_whole_id_or_a_long_run_is_left_out() {
         let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
         for left_out in [id, &run] {
-            assert_eq!(scanned(left_out), "[left out]");
+            assert!([BLOB.1, ID.1].contains(&&*scanned(left_out)));
         }
-        assert_eq!(scanned(&format!("\u{201c}{run}\u{201d}")), "\u{201c}[left out]\u{201d}");
         for kept in [
             &format!("{id}0"),
             &format!("0{id}"),
