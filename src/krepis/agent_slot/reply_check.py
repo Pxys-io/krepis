@@ -70,14 +70,9 @@ def fact(text: str) -> bool:
     return _FACTUAL.search(text) is not None or _STATUS.search(text) is not None
 
 
-#: Where a reply's sources start: a line that begins "Sources:", whatever follows it on that line or below
-#: (a footnote and link, or a numbered list). Agens accepts the same line as a citation.
-_SOURCES = re.compile(r"^Sources:", re.MULTILINE)
-
-
 def _body(reply: str) -> str:
-    """The reply without its sources, so a list number or a link there is never read as a fact."""
-    return _SOURCES.split(reply, maxsplit=1)[0]
+    """The reply without its "Sources:" line."""
+    return reply.split("\n\nSources: ", 1)[0]
 
 
 #: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
@@ -141,10 +136,15 @@ _WHEN = re.compile(
     r"|\b(?:19|20)[0-9]{2}\b|\b(?:last|past|next) [0-9]+ \w+", re.IGNORECASE)
 
 
+#: A numbered list item's own number ("1. ", "2) ") says where it stands, not how many: a reply that lists its
+#: sources or steps as "1." states no amount there.
+_ORDINAL = re.compile(r"^[ \t]*[0-9]+[.)](?=[ \t])", re.MULTILINE)
+
+
 def numbers(reply: str) -> frozenset[str]:
-    """The counts and amounts a reply states, thousands separators dropped; dates, times, years and
-    links left out. Footnote marks are not digits here."""
-    return frozenset(n.replace(",", "") for n in _NUMBER.findall(_WHEN.sub(" ", _body(reply))))
+    """The counts and amounts a reply states, thousands separators dropped; dates, times, years,
+    links and list item numbers left out. Footnote marks are not digits here."""
+    return frozenset(n.replace(",", "") for n in _NUMBER.findall(_ORDINAL.sub(" ", _WHEN.sub(" ", _body(reply)))))
 
 
 def consistent(first: str, second: str) -> bool:

@@ -1679,6 +1679,8 @@ def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_
     ("6 files changed.¹\n\nSources:\n1. https://example.com/pull/694",
      "6 files changed, 60 lines added.¹\n\nSources: ¹ https://example.com/pull/694", True),
     ("6 files changed.¹\nSources:\n1. https://example.com/pull/694", "7 files changed.¹", False),
+    ("Steps:\n1. Merge it.\n2. Pin 6 files.¹", "Merge it, then pin 6 files.¹", True),
+    ("1. 88 merged.¹", "1. 201 merged.¹", False),
 ])
 def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, mention, agrees, capsys):
     """Asked the same count by DM and by mention, Gen once answered 88 and 201: one was a wrong fact
