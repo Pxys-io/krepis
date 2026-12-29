@@ -136,10 +136,15 @@ _WHEN = re.compile(
     r"|\b(?:19|20)[0-9]{2}\b|\b(?:last|past|next) [0-9]+ \w+", re.IGNORECASE)
 
 
+#: A line that holds only a numbered source and its link ("1. https://...", "Sources: 1. https://..."). Its number
+#: is the source's place in a list, and the line has room for nothing else, so no stated amount is lost.
+_SOURCE_ENTRY = re.compile(r"^[ \t]*(?:Sources:[ \t]*)?[0-9]+[.)][ \t]+https?://\S+[ \t]*$", re.MULTILINE)
+
+
 def numbers(reply: str) -> frozenset[str]:
-    """The counts and amounts a reply states, thousands separators dropped; dates, times, years and
-    links left out. Footnote marks are not digits here."""
-    return frozenset(n.replace(",", "") for n in _NUMBER.findall(_WHEN.sub(" ", _body(reply))))
+    """The counts and amounts a reply states, thousands separators dropped; dates, times, years,
+    links and numbered source lines left out. Footnote marks are not digits here."""
+    return frozenset(n.replace(",", "") for n in _NUMBER.findall(_WHEN.sub(" ", _SOURCE_ENTRY.sub("", _body(reply)))))
 
 
 def consistent(first: str, second: str) -> bool:
