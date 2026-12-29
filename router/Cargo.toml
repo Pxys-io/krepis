@@ -7,7 +7,9 @@ description = "The secret scan of our router, beside agentgateway."
 publish = false
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 kingfisher-rules = "5.0.1"
 kingfisher-scanner = "6.0.1"
 regex = "1"
@@ -16,11 +18,12 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 toml = "1"
-tower = { version = "0.5", features = ["limit", "util"] }
+ureq = { version = "3", default-features = false }
 zstd = "0.13"
 
 [dev-dependencies]
 tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [lints.clippy]
 unwrap_used = "deny"
