@@ -147,8 +147,8 @@ class PlanUsage(StrictModel):
 
     limits: UnitPath = Field(description="A TOML file whose table [x-usage-line] holds `percent` and `hours`: no new work"
                              " starts above a straight line to that percentage, that many hours after the plan's week began.")
-    records: dict[str, Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]] = Field(
-        min_length=1, description="By plan, the object that the plan's meter writes.")
+    meters: dict[str, UnitPath] = Field(
+        min_length=1, description="By plan, the settings of its meter: a YAML file whose `record` is the object that it writes.")
 
 
 class Router(StrictModel):
@@ -212,8 +212,8 @@ class Router(StrictModel):
             raise PydanticCustomError("plan_needs_scan_requests", "a plan's callers need scan_requests: true")
         if self.plan_usage and not self.scan_requests:
             raise PydanticCustomError("plan_usage_needs_scan_requests", "plan_usage needs scan_requests: true")
-        if self.plan_usage and not self.plan_usage.records.keys() <= PLANS.keys():
-            raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.records has a name that is no plan's")
+        if self.plan_usage and not self.plan_usage.meters.keys() <= PLANS.keys():
+            raise PydanticCustomError("plan_usage_names_no_plan", "plan_usage.meters has a name that is no plan's")
         # litellm would put a key of its own in place of the caller's sign-in, or send that sign-in elsewhere.
         # Such a key would also win over a federation.
         federated = any(upstream.federation for upstream in self.upstreams.values())

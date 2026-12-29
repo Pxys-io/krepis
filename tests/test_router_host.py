@@ -593,8 +593,8 @@ def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
     ({"scan_requests": False}, "plan_needs_scan_requests"),
     ({"claude_plan_callers": [], "chatgpt_plan_callers": ["builder"], "scan_requests": False}, "plan_needs_scan_requests"),
     ({"claude_plan_callers": [], "scan_requests": False, "plan_usage": {
-        "limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}}, "plan_usage_needs_scan_requests"),
-    ({"plan_usage": {"limits": "/srv/other/limits.toml", "records": {"claude": "s3:" + "//example/plan.json"}}}, "plan_usage_names_no_plan"),
+        "limits": "/srv/other/limits.toml", "meters": {"claude-plan": "/srv/other/plan.yaml"}}}, "plan_usage_needs_scan_requests"),
+    ({"plan_usage": {"limits": "/srv/other/limits.toml", "meters": {"claude": "/srv/other/plan.yaml"}}}, "plan_usage_names_no_plan"),
     # litellm would send its own key in place of the caller's sign-in, or that sign-in to another address.
     ({"environment": {"ANTHROPIC_API_KEY": "x"}}, "claude_plan_and_anthropic"),
     ({"environment": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}}, "claude_plan_and_anthropic")])
@@ -615,7 +615,7 @@ def test_the_scan_learns_who_may_use_which_plan_and_by_default_nobody_may(tmp_pa
 
 
 def test_the_gate_learns_where_the_use_of_a_plan_is_written(tmp_path: Path) -> None:
-    usage = {"limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}
+    usage = {"limits": "/srv/other/limits.toml", "meters": {"claude-plan": "/srv/other/plan.yaml"}}
     assert PLAN_USAGE not in host._litellm_environment(loaded(release(tmp_path / "off"))[0])
     given = host._litellm_environment(loaded(release(tmp_path / "on", _set("router", plan_usage=usage)))[0])[PLAN_USAGE]
     assert PlanUsage.model_validate_json(given).model_dump() == usage
