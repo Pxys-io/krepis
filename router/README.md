@@ -19,6 +19,6 @@ Start it with `krepis-router 127.0.0.1:8982`. In agentgateway's settings, `llm.p
 
 It reads plain JSON and zstd, which Codex sends on a ChatGPT plan, up to 32 MB, and refuses a longer one with 400. It scans two requests at once and holds 64 MB of them; the others wait before agentgateway reads their body, and one whose caller hangs up goes. Sixteen requests of 20 MB at once, and five of the heaviest that we could think of, took less than 0.6 GB. `KF_RULE_CACHE_DIR` keeps the compiled rules (about 6 MB), so that a start takes two seconds and not sixteen. Each start also needs a writable `TMPDIR`: it writes the translated rules to temporary files, which hold no secret, and deletes them.
 
-Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
+Every krepis release has the program as a wheel, and `gateway-host.lock` to install it from. Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
 
 `rules/gitleaks.toml` is gitleaks' own file (MIT). To update it, put the file of a newer release in its place.
