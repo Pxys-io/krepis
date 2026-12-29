@@ -13,6 +13,10 @@ that no template writes any more is removed.
 The files are committed, so each reader keeps reading plain per-agent files: the failure-page unit, a registry
 publish, anything that globs them. Rendering in each reader instead was rejected, because it would change all of them.
 A templating engine was rejected because the only substitution is the name.
+
+Deployment repositories own their registry templates. For the systemd naming migration, use the new name in
+`origin` (for example, `systemd:agent-health@{agent}.service`) and retain the old unit name as a tombstone in
+that repository's registry format. Do not change the check ID or rename the row just because its unit changed.
 """
 
 from __future__ import annotations

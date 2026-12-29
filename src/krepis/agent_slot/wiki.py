@@ -1,7 +1,7 @@
 """Keep an agent's side of the shared wiki current (live `wiki`): every hour refresh the copy it reads and publish its
 saved reports and its own page, once a night consolidate its notes, with the push key never beside the model.
 
-The rendered `agent-wiki-<agent>.service` runs this on its hourly timer. Consolidation runs only in the hour
+The rendered `agent-wiki@<agent>.service` runs this on its hourly timer. Consolidation runs only in the hour
 `wiki.hour_utc`. Agens's `wiki consolidate` calls the model, then
 scans, commits and pushes. Two bare repositories stand between it and the wiki's remote:
 
@@ -177,10 +177,6 @@ DIVERGED = 3
 
 
 def check_id(agent: str) -> str:
-    return f"agent-wiki-{agent}"
-
-
-def unit(agent: str) -> str:
     return f"agent-wiki-{agent}"
 
 

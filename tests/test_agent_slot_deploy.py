@@ -15,7 +15,7 @@ pytest.importorskip("nousergon_lib.host_deploy")
 from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
-from krepis.agent_slot.render import render
+from krepis.agent_slot.render import DROP_IN, OVERRIDES, render
 from krepis.agent_slot.settings import LiveSettings, Runtime, Settings
 from tests import test_agent_slot
 
@@ -84,6 +84,8 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
                              "check_id": "inputs", "label": "Inputs"})
         document["live"][name] = block
     document["live"]["assistant"].update(uid=987, leads={"secrets": {}})
+    document["live"]["second"]["inputs"]["every_minutes"] = 5
+    document["live"]["second"]["health_publish"]["stale_after_s"] = 600
     staged = tmp_path / "release.new"
     config = staged / "config/agent.yaml"
     config.parent.mkdir(parents=True)
@@ -93,14 +95,24 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
     deploy = host_deploy.load(config)
     assert sorted(deploy.enable) == sorted([
         "assistant-deploy.timer",
-        "agent-slot@assistant.timer", "agent-swap@assistant.timer", "agent-wiki-assistant.timer",
-        "assistant-state-backup.timer", "assistant-inputs.timer", "assistant-health.timer",
-        "agent-lead-assistant-check.timer",
-        "agent-slot@second.timer", "agent-swap@second.timer", "agent-wiki-second.timer",
-        "second-state-backup.timer", "second-inputs.timer", "second-health.timer",
+        "agent-slot@assistant.timer", "agent-swap@assistant.timer", "agent-wiki@assistant.timer",
+        "agent-state-backup@assistant.timer", "agent-inputs@assistant.timer", "agent-health@assistant.timer",
+        "agent-lead-check@assistant.timer",
+        "agent-slot@second.timer", "agent-swap@second.timer", "agent-wiki@second.timer",
+        "agent-state-backup@second.timer", "agent-inputs@second.timer", "agent-health@second.timer",
     ])
     host_release.Units(deploy.workers, deploy.enable).check(output)
-    assert not (output / "agent-lead-second-check.timer").exists()
+    shared = {"agent-netguard.service", "assistant-deploy.timer", "assistant-deploy.service"}
+    assert {path.name for path in output.iterdir()} - shared == {
+        f"agent-{kind}@.{suffix}"
+        for kind in ("slot", "swap", "health", "wiki", "inputs", "state-backup", "lead-check")
+        for suffix in ("timer", "service")
+    }
+    for name, minutes, stale in (("assistant", 15, "20m"), ("second", 5, "10m")):
+        overrides = staged / OVERRIDES
+        assert f"OnCalendar=*:0/{minutes}\n" in (overrides / f"agent-inputs@{name}.timer.d" / DROP_IN).read_text()
+        assert f"X-DeadManStaleness={stale}\n" in (overrides / f"agent-health@{name}.timer.d" / DROP_IN).read_text()
+    assert not (overrides / "agent-lead-check@second.timer.d").exists()
     assert {p.name: p.read_text() for p in (staged / "sysusers.d").iterdir()} == {
         "agent-assistant.conf": "u svc-assistant 987\n",
         "agent-second.conf": "u svc-second -\n",
@@ -115,6 +127,99 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
     }
 
 
+def test_runtime_lead_units_render_with_the_agent_as_the_instance(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    import subprocess
+
+    from krepis.agent_slot.unit_install import start_lead
+
+    doc = test_agent_slot.config_document(settings, deployment)
+    doc["live"]["assistant"].update(root="/var/lib/example-agent/assistant", leads={"secrets": {}})
+    config = tmp_path / "agent.yaml"
+    config.write_text(yaml.safe_dump(doc))
+    units = tmp_path / "run"
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    for op in ("fire-42", "run-0123456789abcdef"):
+        name = f"agent-lead-{op}@assistant.service"
+        assert start_lead(config, "assistant", op, units=units, run=run)
+        assert calls[-2:] == [["systemctl", "daemon-reload"], ["systemctl", "start", "--no-block", name]]
+        text = (units / name).read_text()
+        assert f"--agent assistant --op {op}\n" in text
+        assert f"--agent assistant --op {op} --cleanup\n" in text
+        assert "MemoryHigh=96M\n" in text and "MemoryMax=128M\n" in text
+
+
+def test_host_convergence_retires_legacy_scheduled_units(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    from nousergon_lib import host_deploy, host_release
+
+    from krepis.agent_slot.unit_install import install
+
+    doc = test_agent_slot.config_document(settings, deployment)
+    doc["live"]["assistant"]["root"] = "/var/lib/example-agent/assistant"
+    root = tmp_path / "deploy"
+    doc["deploy"]["root"] = str(root)
+    old = root / "releases" / "legacy"
+    staged = root / "releases" / "next.new"
+    new = staged.with_suffix("")
+    for release in (old, staged):
+        (release / "config").mkdir(parents=True)
+    config = staged / "config/agent.yaml"
+    config.write_text(yaml.safe_dump(doc))
+    render(Deployment.load(config), staged / "systemd")
+    staged.rename(new)
+    config = new / "config/agent.yaml"
+
+    legacy = "assistant-health.timer"
+    host_units = tmp_path / "systemd"
+    wants = host_units / "timers.target.wants"
+    wants.mkdir(parents=True)
+    current = root / "current"
+    current.symlink_to(old)
+    (old / "systemd").mkdir()
+    (old / "systemd" / legacy).write_text("[Timer]\nOnCalendar=*:0/5\n[Install]\nWantedBy=timers.target\n")
+    (host_units / legacy).symlink_to(current / "systemd" / legacy)
+    (wants / legacy).symlink_to(host_units / legacy)
+    active = {legacy}
+
+    def run(argv: list[str]) -> str:
+        assert argv[0] == "systemctl"
+        if argv[1] == "enable":
+            for unit in argv[2:]:
+                link = wants / unit
+                if not link.is_symlink():
+                    link.symlink_to(host_units / host_release.template(unit))
+        if argv[1] == "start":
+            assert argv[2] == "--no-block"
+            for unit in argv[3:]:
+                if unit == "agent-health@assistant.timer":
+                    drop_in = (host_units / f"{unit}.d" / DROP_IN).read_text()
+                    assert f"Conflicts={legacy} assistant-health.service\n" in drop_in
+                    active.discard(legacy)
+                active.add(unit)
+        if argv[1] == "show":
+            return f"ActiveState={'active' if argv[2] in active else 'inactive'}\nInvocationID=timer"
+        return ""
+
+    deployer = host_release.Deployer(host_deploy.spec(host_deploy.load(config)), run=run, units_dir=host_units)
+    install(config, host_units)
+    current.unlink()
+    current.symlink_to(new)
+    for _ in range(2):
+        deployer.converge(new)
+        assert active == {"assistant-deploy.timer", "agent-slot@assistant.timer", "agent-swap@assistant.timer",
+                          "agent-health@assistant.timer"}
+        assert {p.name for p in wants.iterdir()} == active
+        assert not (host_units / legacy).is_symlink()
+
+
 def test_every_agent_slot_service_declares_memory_high_and_max(
     tmp_path: Path, settings: Settings, deployment: LiveSettings,
 ) -> None:
@@ -125,7 +230,7 @@ def test_every_agent_slot_service_declares_memory_high_and_max(
     output = tmp_path / "units"
     render(Deployment.model_validate(document), output)
     services = {path.name: path.read_text().splitlines() for path in output.glob("*.service")}
-    assert len(services) == 6
+    assert len(services) == 5
     for name, lines in services.items():
         for setting in ("MemoryHigh", "MemoryMax"):
             assert sum(line.startswith(f"{setting}=") for line in lines) == 1, (name, setting)
@@ -143,8 +248,8 @@ def test_second_agent_renders_and_upserts_with_its_configured_identity(
     output = tmp_path / "units"
     render(config, output)
     units = {path.name: path.read_text() for path in output.iterdir()}
-    assert "--agent worker" in units["worker-health.service"]
-    assert "Unit=worker-health.service" in units["worker-health.timer"].splitlines()
+    assert "--agent %i" in units["agent-health@.service"]
+    assert (tmp_path / OVERRIDES / "agent-health@worker.timer.d" / DROP_IN).is_file()
     writes: list[tuple[str, tuple[object, ...]]] = []
 
     class Connection:
@@ -179,7 +284,7 @@ def test_second_agent_renders_and_upserts_with_its_configured_identity(
     assert row["call_count"] == 7 and row["doing"] == '{"failed": 2, "tool_failures": null}'
 
 
-def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
+def test_adding_an_agent_does_not_rename_the_existing_templates(
     tmp_path: Path, settings: Settings, deployment: LiveSettings,
 ) -> None:
     """A second agent in `live` is watched like the first: without its own health units nobody is told it stopped.
@@ -195,9 +300,10 @@ def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
     output = tmp_path / "units"
     render(Deployment.model_validate(document), output)
     names = {path.name for path in output.iterdir()}
+    assert {"agent-health@.service", "agent-health@.timer"} <= names
+    assert "--agent %i" in (output / "agent-health@.service").read_text()
     for agent in (test_agent_slot.AGENT, "second"):
-        assert {f"{agent}-health.service", f"{agent}-health.timer", f"agent-job-{agent}@.service"} <= names
-    assert "--agent second" in (output / "second-health.service").read_text()
+        assert (tmp_path / OVERRIDES / f"agent-health@{agent}.timer.d" / DROP_IN).is_file()
     assert "StateDirectory=example-agent/%i\n" in (output / "agent-swap@.service").read_text()
     second["root"] = "/var/lib/elsewhere/second"
     with pytest.raises(ValueError, match="<one folder>/<its name>"):

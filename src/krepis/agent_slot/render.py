@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from krepis.unit_memory import Memory
 
@@ -12,6 +12,29 @@ from . import job, lead, lead_run, network, wiki
 if TYPE_CHECKING:
     from .deployment import Deployment
     from .settings import InputSettings, LiveSettings, StateBackupSettings
+
+
+OVERRIDES = "systemd-overrides"
+DROP_IN = "50-agent-slot.conf"
+
+
+def timer_kinds(agent: LiveSettings) -> tuple[str, ...]:
+    return ("slot", "swap", "health", *(kind for kind, settings in (
+        ("wiki", agent.wiki), ("state-backup", agent.state_backup), ("inputs", agent.inputs),
+        ("lead-check", agent.leads),
+    ) if settings is not None))
+
+
+def override_dir(agent: str, live: LiveSettings) -> tuple[str, ...]:
+    return tuple(f"agent-{kind}@{agent}.timer.d" for kind in timer_kinds(live) if kind not in ("slot", "swap"))
+
+
+def legacy_scheduled_units(kind: str, agent: str) -> tuple[str, str]:
+    """Timer and service names shipped before the per-agent templates."""
+    if kind == "lead-check":
+        return f"agent-lead-{agent}-check.timer", f"agent-lead-{agent}@check.service"
+    base = f"agent-wiki-{agent}" if kind == "wiki" else f"{agent}-{kind}"
+    return f"{base}.timer", f"{base}.service"
 
 
 class RenderRefused(ValueError):
@@ -42,6 +65,24 @@ def state_directory(value: str) -> PurePosixPath:
 HEALTH_PUBLISH_S = 90
 
 
+class ServiceOptions(TypedDict):
+    python: str
+    config: str
+    path: str
+    failure_page: str
+    registry: str
+    limits: Memory
+
+
+def service_options(deployment: Deployment) -> ServiceOptions:
+    current = Path(deployment.deploy.root) / "current"
+    python = f"{current}/venv/bin/python -I"
+    return ServiceOptions(python=python, config=f"--config {current}/config/{deployment.deploy.source.config.name}",
+                          path="PATH=" + ":".join(deployment.systemd.path),
+                          failure_page=f"{python} -m krepis.agent_slot.failure_page",
+                          registry=deployment.systemd.failure_registry, limits=deployment.systemd.health_memory)
+
+
 def render(deployment: Deployment, directory: Path) -> None:
     # The shared host CLI imports RenderRefused without the agent-slot-host extra.
     from nousergon_lib.host_release import BUSY, Deployer
@@ -50,20 +91,17 @@ def render(deployment: Deployment, directory: Path) -> None:
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
     release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
     home = f"HOME={release.home}"
-    path = "PATH=" + ":".join(unit.path)
+    options = service_options(deployment)
+    path = options["path"]
     slot_state = state_directory(deployment.slot.state_root)
     # One swap template for every agent: each agent's root is `<one folder>/<agent>` (Deployment checks it).
     swap_state = state_directory(str(PurePosixPath(next(iter(deployment.live.values())).root).parent)) / "%i"
     # Every unit runs the active release's own interpreter and configuration copy.
-    current = PurePosixPath(release.root) / "current"
-    interpreter = current / "venv/bin/python"
-    config_file = current / "config" / release.source.config.name
-    python = f"{interpreter} -I"
-    config = f"--config {config_file}"
+    python, config = options["python"], options["config"]
     slot = f"{python} -m krepis.agent_slot.slot"
     promote = f"{python} -m krepis.agent_slot.promote"
     # Pages a failed run with the operator's registry text (UNIT_FAILURE_ALERT_REGISTRY).
-    failure_page = f"{python} -m krepis.agent_slot.failure_page"
+    failure_page = options["failure_page"]
     allow = "".join(f" --allow-tcp-port {port}" for port in unit.guard_allow_tcp_ports)
     # Loaded before any agent container starts; the agent units bind to it (network.GUARD_UNIT).
     guard_service = f"""[Unit]
@@ -169,7 +207,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={python} -m nousergon_lib.host_deploy --config {config_file} deploy
+ExecStart={python} -m nousergon_lib.host_deploy {config} deploy
 SuccessExitStatus={BUSY}
 Environment=HOME=/var/cache/{deploy_base}
 Environment={path}
@@ -213,6 +251,7 @@ WantedBy=timers.target
     tmpfiles = directory.parent / "tmpfiles.d"
     for folder in (directory, sysusers, tmpfiles):
         folder.mkdir(parents=True, exist_ok=True)
+    templates: dict[str, str] = {}
     for name, agent in sorted(deployment.live.items()):
         state = PurePosixPath(agent.state).parent
         if len(state.parts) < 3 or state == PurePosixPath("/var/lib") or ".." in state.parts:
@@ -225,10 +264,22 @@ WantedBy=timers.target
             f"d {agent.root} 0700 root root -\n"
             f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
 
-        units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
-                             cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-                             registry=unit.failure_registry, limits=unit.health_memory)
-    for name, body in units:
+        for filename, body in agent_units("%i", agent, calendar=calendar,
+                                          cadence=deployment.slot.slot_cadence, **options):
+            if filename.endswith(".timer"):
+                instance = filename.replace("@.", f"@{name}.")
+                folder = directory.parent / OVERRIDES / f"{instance}.d"
+                folder.mkdir(parents=True, exist_ok=True)
+                kind = filename.removeprefix("agent-").removesuffix("@.timer")
+                timer, service = legacy_scheduled_units(kind, name)
+                # systemd stops the old timer and any firing it left behind before the replacement starts.
+                # host_release removes the old enablement links as part of convergence.
+                drop_in = body.split("\n[Install]", 1)[0].replace(
+                    "[Unit]\n", f"[Unit]\nConflicts={timer} {service}\nAfter={timer} {service}\n", 1)
+                _ = (folder / DROP_IN).write_text(drop_in, encoding="utf-8")
+                body = "[Timer]\n\n[Install]\nWantedBy=timers.target\n"
+            templates[filename] = body
+    for name, body in [*units, *templates.items()]:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
     # host_deploy reads enable again from the staged release after the render command exits.
@@ -238,15 +289,14 @@ WantedBy=timers.target
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
                 failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
-    and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
+    """Templates and per-agent timer settings for the configured scheduled operations."""
     health = agent.health_publish
     assert health is not None  # Deployment validates every live agent.
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {name}"
-    health_base = f"{name}-health"
+    health_base = "agent-health@"
     health_service_name = f"{health_base}.service"
     health_service = f"""[Unit]
-Description=Publish {health.label}
+Description=Publish agent {name}'s health
 Wants=network-online.target
 After=network-online.target
 
@@ -268,29 +318,12 @@ X-DeadManStaleness={duration(health.stale_after_s)}
 [Timer]
 OnCalendar={calendar}
 AccuracySec=30s
-Unit={health_service_name}
+Unit=agent-health@%i.service
 
 [Install]
 WantedBy=timers.target
 """
-    # Started by the live release's own timers (agent.yaml `live.jobs`, installed on activation).
-    job_service = f"""[Unit]
-Description=Agent {name}: scheduled job %i in the live container
-After={agent.unit}
-
-[Service]
-Type=oneshot
-ExecStart={python} -m krepis.agent_slot.job {config} --agent {name} --job %i
-Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
-Environment={path}
-ExecStopPost=-{failure_page} job {config} --agent {name} --job %i
-TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
-{memory(limits)}
-StandardOutput=journal
-StandardError=journal
-"""
-    units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
-             (f"agent-job-{name}@.service", job_service)]
+    units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer)]
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
@@ -306,12 +339,31 @@ StandardError=journal
     return units
 
 
+def job_service(name: str, job_name: str, live_unit: str, *, python: str, config: str, path: str,
+                failure_page: str, registry: str, limits: Memory) -> str:
+    return f"""[Unit]
+Description=Agent {name}: scheduled job {job_name} in the live container
+After={live_unit}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.job {config} --agent {name} --job {job_name}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{failure_page} job {config} --agent {name} --job {job_name}
+TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+
+
 def input_units(inputs: InputSettings, *, agent: str, python: str, config: str, failure_page: str, registry: str,
                 limits: Memory) -> list[tuple[str, str]]:
-    """`{agent}-inputs.service` and its timer (`fetch_inputs`): the records the agent reads, copied in by the host."""
-    base = f"{agent}-inputs"
+    """Render the inputs copy and its cadence."""
+    base = "agent-inputs@"
     service = f"""[Unit]
-Description=Copy in the records {agent} reads ({inputs.label})
+Description=Copy in the records agent {agent} reads
 Wants=network-online.target
 After=network-online.target
 
@@ -333,7 +385,6 @@ X-DeadManStaleness={duration(3 * inputs.every_minutes * 60)}
 OnCalendar=*:0/{inputs.every_minutes}
 Persistent=true
 AccuracySec=30s
-Unit={base}.service
 
 [Install]
 WantedBy=timers.target
@@ -343,27 +394,8 @@ WantedBy=timers.target
 
 def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-lead-<agent>@check` on its timer, and `@fire-<track>` started by hand: each runs `agens lead` in its own
-    container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure.
-    Its stop hook removes the instance's credential ramfs, so a killed run leaves none behind."""
-    service = f"""[Unit]
-Description=Agent {agent}: track lead %i
-Wants=network-online.target
-After=network-online.target {network.GUARD_UNIT}
-BindsTo={network.GUARD_UNIT}
-
-[Service]
-Type=oneshot
-ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i
-Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
-Environment={path}
-ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i --cleanup
-ExecStopPost=-{failure_page} lead {config} --agent {agent} --op %i
-TimeoutStartSec={max(lead.RUN_TIMEOUT_S, lead_run.UNIT_LIMIT_S) + 2 * 60}
-{memory(limits)}
-StandardOutput=journal
-StandardError=journal
-"""
+    service = lead_service(agent, "check", python=python, config=config, path=path,
+                           failure_page=failure_page, registry=registry, limits=limits)
     timer = f"""[Unit]
 Description=Check agent {agent}'s track leads every {check_minutes} minutes
 X-DeadManStaleness={duration(3 * check_minutes * 60)}
@@ -371,19 +403,40 @@ X-DeadManStaleness={duration(3 * check_minutes * 60)}
 [Timer]
 OnCalendar=*:0/{check_minutes}
 AccuracySec=30s
-Unit=agent-lead-{agent}@check.service
 
 [Install]
 WantedBy=timers.target
 """
-    return [(f"agent-lead-{agent}@.service", service), (lead.check_timer(agent), timer)]
+    return [("agent-lead-check@.service", service), ("agent-lead-check@.timer", timer)]
+
+
+def lead_service(agent: str, op: str, *, python: str, config: str, path: str, failure_page: str,
+                 registry: str, limits: Memory) -> str:
+    return f"""[Unit]
+Description=Agent {agent}: track lead {op}
+Wants=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op {op}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op {op} --cleanup
+ExecStopPost=-{failure_page} lead {config} --agent {agent} --op {op}
+TimeoutStartSec={max(lead.RUN_TIMEOUT_S, lead_run.UNIT_LIMIT_S) + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
 
 
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports and its page hourly, consolidation in `wiki.hour_utc`,
+    """`agent-wiki@<agent>.service` every hour: reports and its page hourly, consolidation in `wiki.hour_utc`,
     in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
-    base = wiki.unit(agent)
+    base = "agent-wiki@"
     service = f"""[Unit]
 Description=Agent {agent}: wiki consolidation
 Wants=network-online.target
@@ -410,7 +463,6 @@ X-DeadManStaleness={duration(2 * 24 * 3600)}
 OnCalendar=*-*-* *:{minute:02d}:00 UTC
 Persistent=true
 AccuracySec=1min
-Unit={base}.service
 
 [Install]
 WantedBy=timers.target
@@ -424,10 +476,10 @@ STATE_BACKUP_CALENDAR = "*-*-* 04:17:00 UTC"
 
 def state_backup_units(backup: StateBackupSettings, *, agent: str, python: str, config: str, failure_page: str,
                        registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`{agent}-state-backup.service` and its daily timer (`backup_state`)."""
-    base = f"{agent}-state-backup"
+    """Render the daily state backup and its dead-man threshold."""
+    base = "agent-state-backup@"
     service = f"""[Unit]
-Description=Back up {backup.label}
+Description=Back up agent {agent}'s state
 Wants=network-online.target
 After=network-online.target
 
@@ -453,7 +505,6 @@ X-DeadManStaleness={duration(backup.stale_after_s)}
 OnCalendar={STATE_BACKUP_CALENDAR}
 Persistent=true
 AccuracySec=1min
-Unit={base}.service
 
 [Install]
 WantedBy=timers.target

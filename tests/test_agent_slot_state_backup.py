@@ -183,7 +183,7 @@ def rendered(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
              backup: StateBackupSettings | None) -> dict[str, str]:
     pytest.importorskip("nousergon_lib.host_deploy")
     from krepis.agent_slot.deployment import Deployment
-    from krepis.agent_slot.render import render
+    from krepis.agent_slot.render import DROP_IN, OVERRIDES, render
 
     document = test_agent_slot.config_document(settings, deployment)
     document["slot"]["state_root"] = "/var/lib/example-slot"
@@ -192,24 +192,24 @@ def rendered(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
         document["live"][test_agent_slot.AGENT]["state_backup"] = backup.model_dump()
     output = tmp_path / "units"
     render(Deployment.model_validate(yaml.safe_load(yaml.safe_dump(document))), output)
-    return {path.name: path.read_text() for path in output.iterdir()}
+    return {path.name: path.read_text() for path in output.iterdir()} | {
+        folder.name: (folder / DROP_IN).read_text() for folder in (tmp_path / OVERRIDES).iterdir()}
 
 
 def test_state_backup_units_render_only_when_configured(
         tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
     assert not any("state-backup" in name for name in rendered(tmp_path / "off", settings, deployment, None))
     units = rendered(tmp_path / "on", settings, deployment, BACKUP)
-    service = units["assistant-state-backup.service"].splitlines()
-    timer = units["assistant-state-backup.timer"].splitlines()
+    service = units["agent-state-backup@.service"].splitlines()
+    timer = units["agent-state-backup@assistant.timer.d"].splitlines()
     config = "--config /srv/example/current/config/agent.yaml"
     assert (f"ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.backup_state {config} "
-            "--agent assistant") in service
+            "--agent %i") in service
     assert (f"ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.failure_page "
-            f"state-backup {config} --agent assistant") in service
+            f"state-backup {config} --agent %i") in service
     assert "Type=oneshot" in service and "PrivateTmp=yes" in service
     assert sum(line.startswith(("MemoryHigh=", "MemoryMax=")) for line in service) == 2
-    assert {"OnCalendar=*-*-* 04:17:00 UTC", "Persistent=true", "X-DeadManStaleness=36h",
-            "Unit=assistant-state-backup.service", "WantedBy=timers.target"} <= set(timer)
+    assert {"OnCalendar=*-*-* 04:17:00 UTC", "Persistent=true", "X-DeadManStaleness=36h"} <= set(timer)
 
 
 @pytest.mark.parametrize("field", [{"key_prefix": "/rooted"}, {"key_prefix": "a//b"}, {"key_prefix": "a/../b"},

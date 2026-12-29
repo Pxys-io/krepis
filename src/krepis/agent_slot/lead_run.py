@@ -77,8 +77,15 @@ class Refused(Exception):
         self.detail = detail
 
 
-def unit(agent: str, fire: str) -> str:
+Start = Callable[[str], bool]
+
+
+def legacy_unit(agent: str, fire: str) -> str:
     return f"agent-lead-{agent}@run-{fire}.service"
+
+
+def unit(agent: str, fire: str) -> str:
+    return f"agent-lead-run-{fire}@{agent}.service"
 
 
 def opened(folder: Path) -> int | None:
@@ -92,7 +99,8 @@ def opened(folder: Path) -> int | None:
         raise Refused("runs_folder_refused") from None
 
 
-def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path) -> tuple[list[str], list[str]]:
+def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path,
+             start: Start | None = None) -> tuple[list[str], list[str]]:
     """Claim each start file once and start its run unit: the fires started, and why any was not. Nothing is claimed
     while a swap of the agent's live container holds `swap.leads_lock` under `swap_root`, or its transaction is pending:
     its start files wait for the next check, so no run starts in a container about to restart."""
@@ -107,10 +115,10 @@ def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path) -> t
             pending = True
         if pending:
             return [], []
-        return _dispatch(folder, agent, command)
+        return _dispatch(folder, agent, command, start)
 
 
-def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], list[str]]:
+def _dispatch(folder: Path, agent: str, command: Runner, start: Start | None) -> tuple[list[str], list[str]]:
     started: list[str] = []
     failed: list[str] = []
     try:
@@ -136,18 +144,22 @@ def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], lis
                 # start on every check without a word: it fails the check instead.
                 failed.append(f"start_claim_failed: {fire}")
                 continue
-            _start(command, agent, fire, started, failed)
+            if _start(command, agent, fire, start):
+                started.append(fire)
+            else:
+                failed.append(f"run_unit_unstarted: {fire}")
     finally:
         os.close(fd)
     return started, failed
 
 
-def _start(command: Runner, agent: str, fire: str, started: list[str], failed: list[str]) -> None:
+def _start(command: Runner, agent: str, fire: str, start: Start | None) -> bool:
     try:
-        done = command(["systemctl", "start", "--no-block", unit(agent, fire)], timeout=60).returncode == 0
+        if start is not None:
+            return start(fire)
+        return command(["systemctl", "start", "--no-block", unit(agent, fire)], timeout=60).returncode == 0
     except (OSError, subprocess.SubprocessError):
-        done = False
-    (started if done else failed).append(fire if done else f"run_unit_unstarted: {fire}")
+        return False
 
 
 #: How long an ended run stays in the agent's leads record.

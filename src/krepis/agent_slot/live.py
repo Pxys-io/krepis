@@ -219,9 +219,10 @@ def backup_state(source: Path, destination: Path, required_tables: tuple[str, ..
 
 class BoxRuntime:
     def __init__(self, root: Path, repo: Path, *, agent: str, settings: Settings,
-                 deployment: LiveSettings, run: slot.Runner = slot.run_command) -> None:
+                 deployment: LiveSettings, run: slot.Runner = slot.run_command, config: Path | None = None) -> None:
         self.root, self.repo, self.run = root, repo, run
         self.agent, self.settings, self.deployment = agent, settings, deployment
+        self.config = config
         self.health_path = Path(deployment.state + ".health.json")
         self.failed_before = 0
         #: The slot's verification cache: a digest it verified is not verified again.
@@ -353,15 +354,8 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
-        # The retained bundle has no jobs; a release's timers are those it staged.
-        timers = {} if release is None else {
-            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
-        installed = Path(self.deployment.job_timer_dir)
-        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
-        if stale:
-            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
-        for path in stale:
-            path.unlink()
+        timers = self._timers(release)
+        self._install_jobs(timers, start=False)
         self._stop()
         if release is None:
             atomic_text(Path(self.deployment.bundle_unit), unit)
@@ -369,12 +363,80 @@ class BoxRuntime:
         else:
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
-        for name, text in timers.items():
-            atomic_text(installed / name, text)
         _checked(self.run, ["systemctl", "daemon-reload"])
         self._start()
         if timers:
             _checked(self.run, ["systemctl", "enable", "--now", *sorted(timers)])
+
+    def _timers(self, release: str | None) -> dict[str, tuple[str, str]]:
+        if release is None:
+            return {}
+        result: dict[str, tuple[str, str]] = {}
+        for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer"):
+            name = path.name.removesuffix(".timer")
+            prefix, _, instance = name.partition("@")
+            if path.name == job.legacy_timer_name(self.agent, instance):
+                name = instance
+            else:
+                name = prefix.removeprefix("agent-job-").removesuffix(":task")
+                if path.name != job.timer_name(self.agent, name):
+                    raise swap.Refused("unrecognized staged job timer")
+            if not context.JOB.fullmatch(name) or job.timer_name(self.agent, name) in result:
+                raise swap.Refused("invalid or duplicate staged job timer")
+            result[job.timer_name(self.agent, name)] = name, path.read_text()
+        return result
+
+    def _legacy_jobs(self) -> list[Path]:
+        installed = Path(self.deployment.job_timer_dir)
+        return sorted(path for path in installed.glob(job.legacy_timer_name(self.agent, "*"))
+                      if context.JOB.fullmatch(path.stem.split("@", 1)[1]))
+
+    def migrate_jobs(self) -> None:
+        """An unchanged or held release keeps its jobs; reconcile from that release, not the candidate."""
+        if not self._legacy_jobs():
+            return
+        pointer = swap.read_pointer(self.root)
+        current = cast("str | None", pointer.get("current"))
+        if not pointer.get("pending") and current is not None:
+            timers = self._timers(current)
+            if any(job.timer_name(self.agent, path.stem.split("@", 1)[1]) not in timers
+                   for path in self._legacy_jobs()):
+                raise swap.Refused("live job migration has no staged replacement for a legacy timer")
+            self._install_jobs(timers, start=True)
+
+    def _install_jobs(self, timers: dict[str, tuple[str, str]], *, start: bool) -> None:
+        from .deployment import Deployment
+        from .render import job_service, service_options
+
+        installed = Path(self.deployment.job_timer_dir)
+        config = self.config
+        if timers and config is None:
+            raise swap.Refused("job installation needs the deployed configuration")
+        services: dict[str, str] = {}
+        if config is not None and timers:
+            options = service_options(Deployment.load(config, staged=True))
+            services = {Path(timer).with_suffix(".service").name: job_service(
+                self.agent, name, self.deployment.unit, **options) for timer, (name, _) in timers.items()}
+        old = self._legacy_jobs()
+        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
+        for path in [*old, *stale]:
+            _checked(self.run, ["systemctl", "disable", "--now", path.name])
+            proc = self.run(["systemctl", "stop", path.with_suffix(".service").name], timeout=60)
+            if proc.returncode not in (0, 5):
+                raise swap.Refused(f"systemctl stop exited {proc.returncode}")
+        for name, text in services.items():
+            atomic_text(installed / name, text)
+        for name, (_, text) in timers.items():
+            atomic_text(installed / name, text)
+        for path in stale:
+            path.with_suffix(".service").unlink(missing_ok=True)
+            path.unlink()
+        if start:
+            _checked(self.run, ["systemctl", "daemon-reload"])
+            if timers:
+                _checked(self.run, ["systemctl", "enable", "--now", *sorted(timers)])
+        for path in old:
+            path.unlink()
 
     def _stop(self) -> None:
         # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
@@ -384,12 +446,7 @@ class BoxRuntime:
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 
     def _remove(self) -> None:
-        installed = Path(self.deployment.job_timer_dir)
-        timers = sorted(installed.glob(job.timer_name(self.agent, "*")))
-        if timers:
-            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in timers)])
-        for path in timers:
-            path.unlink()
+        self._install_jobs({}, start=False)
         self._stop()
         Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         _checked(self.run, ["systemctl", "daemon-reload"])
@@ -411,12 +468,12 @@ class BoxRuntime:
     def leads_running(self) -> int:
         """This agent's lead run units that are starting, running or stopping: each runs inside the live container.
         Refused when systemd cannot list them, so an unknown never counts as idle."""
-        pattern = lead_run.unit(self.agent, "*")
+        patterns = [lead_run.unit(self.agent, "*"), lead_run.legacy_unit(self.agent, "*")]
         try:
             listed = _checked(self.run, ["systemctl", "list-units", "--all", "--plain", "--no-legend",
-                                         "--state=activating,active,deactivating", pattern])
+                                         "--state=activating,active,deactivating", *patterns])
             # A run the dispatcher just started with --no-block can still be a queued start job, not yet activating.
-            queued = _checked(self.run, ["systemctl", "list-jobs", "--plain", "--no-legend", pattern])
+            queued = _checked(self.run, ["systemctl", "list-jobs", "--plain", "--no-legend", *patterns])
         except subprocess.TimeoutExpired:
             raise swap.Refused("lead_units_unread") from None
         units = {line.split()[0] for line in listed.splitlines() if line.strip()}

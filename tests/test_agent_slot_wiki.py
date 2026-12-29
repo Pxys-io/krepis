@@ -339,7 +339,7 @@ def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
     units = dict(render.wiki_units(53, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
                                    path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
                                    limits=Memory(high="96M", max="128M")))
-    service, timer = units[f"agent-wiki-{AGENT}.service"], units[f"agent-wiki-{AGENT}.timer"]
+    service, timer = units["agent-wiki@.service"], units["agent-wiki@.timer"]
     assert f"-m krepis.agent_slot.wiki --config /etc/x.yaml --agent {AGENT} --cleanup" in service
     assert f"/usr/bin/page wiki --config /etc/x.yaml --agent {AGENT}" in service
     assert f"TimeoutStartSec={wiki.UNIT_LIMIT_S}" in service and "OnCalendar=*-*-* *:53:00 UTC" in timer

@@ -114,12 +114,15 @@ def label(agent: str, job: str) -> str:
 
 
 def timer_name(agent: str, job: str) -> str:
-    """The timer of one agent.yaml `live.jobs` entry: an instance of the rendered job service template."""
+    return f"agent-job-{job}:task@{agent}.timer"
+
+
+def legacy_timer_name(agent: str, job: str) -> str:
     return f"agent-job-{agent}@{job}.timer"
 
 
 def timer(agent: str, job: str, entry: LiveJob) -> str:
-    """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start missed while the host
+    """Starts `agent-job-<job>:task@<agent>.service` on the job's calendar. Persistent= runs a start missed while the host
     was down; the run id keeps that from posting twice. systemd ignores `X-Rows`, which this module reads back."""
     rows = f"X-Rows={entry.rows}\n" if entry.rows else ""
     return f"""[Unit]
@@ -169,6 +172,11 @@ def installed(deployment: LiveSettings, agent: str, job: str) -> tuple[str | Non
     """The `OnCalendar=` and `X-Rows=` of the job's installed timer, which activation wrote from the release."""
     try:
         text = (Path(deployment.job_timer_dir) / timer_name(agent, job)).read_text()
+    except FileNotFoundError:
+        try:
+            text = (Path(deployment.job_timer_dir) / legacy_timer_name(agent, job)).read_text()
+        except OSError:
+            return None, None
     except OSError:
         return None, None
     values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)

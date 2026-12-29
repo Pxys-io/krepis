@@ -64,7 +64,7 @@ def check_id(agent: str, op: str = "check") -> str:
 
 def check_timer(agent: str) -> str:
     """The unit that runs an agent's `lead check` on its schedule."""
-    return f"agent-lead-{agent}-check.timer"
+    return f"agent-lead-check@{agent}.timer"
 
 
 def label(agent: str, op: str = "check") -> str:
@@ -137,7 +137,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
         identity: Callable[[str], tuple[int, int]] | None = None,
-        ask: lead_run.Ask | None = None) -> tuple[int, dict[str, object]]:
+        ask: lead_run.Ask | None = None,
+        start_run: lead_run.Start | None = None) -> tuple[int, dict[str, object]]:
     """One lead command: its exit status and the structured line `main` prints."""
     leads = deployment.leads
     event: dict[str, object] = {"event": "agent_lead", "agent": agent, "op": op, "check_id": check_id(agent, op)}
@@ -214,7 +215,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if args[0] == "check":
         # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own
         # exit: a failed read of a track never holds back an approved run.
-        started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root))
+        started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root), start=start_run)
         fields = {"runs_started": started}
         # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
         try:
@@ -503,6 +504,7 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--op", required=True)
+    parser.add_argument("--start", action="store_true", help="start a manual fire in its own systemd service")
     parser.add_argument("--cleanup", action="store_true",
                         help="the unit's stop hook: remove this instance's credential ramfs, even after a killed run")
     args = parser.parse_args(argv)
@@ -524,12 +526,23 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     deployment = agents.get(args.agent)
     if deployment is None or deployment.leads is None:
         parser.refuse("a live agent with leads is required")
+    if args.start:
+        from .unit_install import start_lead
+
+        if lead_args(args.op)[0] != "fire":
+            parser.refuse("--start requires a manual fire operation")
+        return 0 if start_lead(args.config, args.agent, args.op) else 1
     store, build = s3 or slot.s3_client(settings.region), load_builder()
+    def start_run(fire: str) -> bool:
+        from .unit_install import start_lead
+
+        return start_lead(args.config, args.agent, f"run-{fire}")
+
     status, line = run(settings=settings, agent=args.agent, op=args.op, deployment=deployment,
                        command=slot.run_command, resolve=partial(secret_files.ssm_secret, region=settings.region),
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),
                        release=partial(secret_files.unmount, binary=settings.umount),
-                       s3=store, build=build, now=datetime.now(timezone.utc))
+                       s3=store, build=build, now=datetime.now(timezone.utc), start_run=start_run)
     failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
                                      unit="lead", op=args.op, s3=store, build=build)
     print(json.dumps(line, sort_keys=True))

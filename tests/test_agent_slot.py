@@ -444,8 +444,21 @@ class Systemd(Podman):
         return subprocess.CompletedProcess(argv, code, "", "")
 
 
-def box(tmp_path, settings, deployment, run):
-    return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
+def box(tmp_path, settings, deployment, run, *, config=None):
+    return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run,
+                           config=config)
+
+
+def job_unit_config(tmp_path, settings, deployment):
+    import yaml
+
+    pytest.importorskip("nousergon_lib.host_deploy")
+    doc = config_document(settings, deployment)
+    doc["live"][AGENT]["root"] = "/var/lib/example-agent/assistant"
+    doc["deploy"]["source"]["config"] = "images/config.yaml"
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(doc))
+    return config
 
 
 def test_swap_restarts_stopped_live_unit_when_release_unchanged(tmp_path, settings, deployment):
@@ -455,9 +468,11 @@ def test_swap_restarts_stopped_live_unit_when_release_unchanged(tmp_path, settin
 
 
 def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_folder(tmp_path, settings, deployment):
+    from krepis.agent_slot import job
+
     systemd, release = Systemd(local=True), "rel:" + "b" * 64
     deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
-    runtime = box(tmp_path, settings, deployment, systemd)
+    runtime = box(tmp_path, settings, deployment, systemd, config=job_unit_config(tmp_path, settings, deployment))
     swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
     staged = swap.release_dir(tmp_path, release)
     (staged / "jobs").mkdir(parents=True)
@@ -466,7 +481,7 @@ def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_f
     Path(deployment.quadlet_path).unlink(missing_ok=True)
     assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTORED
     assert Path(deployment.quadlet_path).read_text() == "[Container]\n" and systemd.active
-    assert (tmp_path / "units" / "agent-job-assistant@daily.timer").is_file() and ["systemctl", "enable"] in systemd.calls
+    assert (tmp_path / "units" / job.timer_name(AGENT, "daily")).is_file() and ["systemctl", "enable"] in systemd.calls
     (staged / Path(deployment.quadlet_path).name).unlink()
     Path(deployment.quadlet_path).unlink()
     systemd.active = False
@@ -1289,6 +1304,8 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     its timer is installed with the release and removed when another release, or the bundle, runs."""
     from types import SimpleNamespace
 
+    from krepis.agent_slot import job
+
     repo, _ = candidate
     files = {"prompts/report.md": "Write the report.",
              "images/assistant/settings.json": json.dumps({"health_path": "/run/example/health.json",
@@ -1308,7 +1325,6 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     release = image.Release(id=git(repo, "rev-parse", f"{sha}:{settings.config_folder}"), pin=PIN, role=ROLE)
     timers = tmp_path / "systemd"
     timers.mkdir()
-    (timers / "agent-job-assistant@retired.timer").write_text("[Timer]\n")
     deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
     Path(deployment.generator).touch()
     Path(deployment.bundle_unit).write_text("[Service]\nExecStart=/usr/bin/python3\n")
@@ -1317,9 +1333,23 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     monkeypatch.setattr(live, "backup_state", lambda *args: None)
     monkeypatch.setattr(live.signed, "ensure_spec", lambda *args, **kwargs: {})
     calls = []
+    enabled = timers / "timers.target.wants"
+    enabled.mkdir()
+    active_timers = set()
 
     def run(argv, *, timeout):
         calls.append(argv)
+        if argv[:3] == ["systemctl", "disable", "--now"]:
+            for name in argv[3:]:
+                (enabled / name).unlink(missing_ok=True)
+                active_timers.discard(name)
+        if argv[:3] == ["systemctl", "enable", "--now"]:
+            for name in argv[3:]:
+                path = timers / name
+                assert path.is_file() and path.with_suffix(".service").is_file()
+                assert not any(p.name.startswith("agent-job-assistant@") for p in enabled.iterdir())
+                (enabled / name).symlink_to(path)
+                active_timers.add(name)
         if "systemd-analyze" in argv:
             return subprocess.CompletedProcess(argv, 0, ANALYZED, "")
         output = "MemoryMax=268435456\nTasksMax=40" if argv[-1] == "--property=MemoryMax,TasksMax" else ""
@@ -1338,12 +1368,60 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     config = json.loads((folder / "config.json").read_text())
     assert config["jobs"] == {"report": {"channel": "C1", "prompt_path": f"{slot.ROLE_DIR}/jobs/report.md",
                                          "prompt_sha256": hashlib.sha256(b"Write the report.").hexdigest()}}
-    runtime.activate(key)
-    timer = timers / "agent-job-assistant@report.timer"
+    runtime.config = job_unit_config(tmp_path, settings, deployment)
+    timer = timers / job.timer_name(AGENT, "report")
+    # Model an upgrade with the prepared payload already live under the old package's timer name.
+    legacy = job.legacy_timer_name(AGENT, "report")
+    staged_timer = folder / "jobs" / timer.name
+    staged_timer.rename(staged_timer.with_name(legacy))
+    (timers / legacy).write_text(staged_timer.with_name(legacy).read_text())
+    other = job.legacy_timer_name("other", AGENT)
+    (timers / other).write_text("[Timer]\n")
+    for name in (legacy, other):
+        (enabled / name).symlink_to(timers / name)
+        active_timers.add(name)
+    swap.atomic_json(root / "pointer.json", {"current": key, "previous": None, "pending": False, "rejected": []})
+    runtime.migrate_jobs()
     assert "OnCalendar=Mon..Fri 13:00 UTC\n" in timer.read_text()
-    assert not (timers / "agent-job-assistant@retired.timer").exists()
-    assert ["systemctl", "disable", "--now", "agent-job-assistant@retired.timer"] in calls
-    assert calls[-1] == ["systemctl", "enable", "--now", "agent-job-assistant@report.timer"]
+    assert not (timers / legacy).exists()
+    assert {p.name for p in enabled.iterdir()} == active_timers == {timer.name, other}
+    assert ["systemctl", "disable", "--now", legacy] in calls
+    assert ["systemctl", "stop", legacy.replace(".timer", ".service")] in calls
+    assert calls[-1] == ["systemctl", "enable", "--now", timer.name]
+    service = timer.with_suffix(".service").read_text()
+    for setting in ("--config /srv/example/current/config/config.yaml", "Environment=PATH=/usr/bin:/bin",
+                    "Environment=UNIT_FAILURE_ALERT_REGISTRY=/srv/example/registry", "MemoryHigh=96M", "MemoryMax=128M",
+                    "ExecStopPost=-/bin/sh"):
+        assert setting in service
+    before = list(calls)
+    runtime.migrate_jobs()
+    assert calls == before
+    # Promote the prepared replacement through the real swap and health transaction too.
+    replacement = "f" * 64
+    next_folder = swap.release_dir(root, f"rel:{replacement}")
+    (next_folder / "jobs").mkdir(parents=True)
+    (next_folder / Path(deployment.quadlet_path).name).write_text(
+        (folder / Path(deployment.quadlet_path).name).read_text())
+    (next_folder / "jobs" / timer.name).write_text(timer.read_text())
+    gate = {"agent": AGENT, "verdict": "pass", "signature": "verified", "image": PIN.reference,
+            "image_digest": DIGEST, "inputs_sha256": replacement, "cases": [{"passed": True}], "run_id": "slot"}
+    # Reinstall old enablement as it would exist if the first operation after updating were a cutover.
+    (enabled / timer.name).unlink()
+    timer.unlink()
+    timer.with_suffix(".service").unlink()
+    active_timers.discard(timer.name)
+    (timers / legacy).write_text(staged_timer.with_name(legacy).read_text())
+    (enabled / legacy).symlink_to(timers / legacy)
+    active_timers.add(legacy)
+    monkeypatch.setattr(runtime, "prepare", lambda *_: None)  # the candidate files above are already prepared
+    monkeypatch.setattr(runtime, "health", lambda _: None)
+    monkeypatch.setattr(runtime, "ensure_running", lambda _: None)
+    ticks = iter((0, 0, 0, swap.WINDOW_S, swap.WINDOW_S))
+    promote_release = partial(swap.promote, root=root, gate=gate, runtime=runtime, hold=root / "hold.json",
+                              agent=AGENT, release=lambda: release, lead_wait_s=0, clock=lambda: next(ticks))
+    assert promote_release()["outcome"] == "kept"
+    assert {p.name for p in enabled.iterdir()} == active_timers == {timer.name, other}
+    assert promote_release()["outcome"] == "unchanged"
     runtime.activate(None)
     assert not timer.exists() and calls[-1][-1] == deployment.unit
     # The bench runs bash in its own run directory: its root filesystem is read-only.
@@ -1700,7 +1778,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
     assert line["runs_started"] == ["0123456789abcdef"]
-    assert ["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-0123456789abcdef.service"] in calls
+    assert ["systemctl", "start", "--no-block", f"agent-lead-run-0123456789abcdef@{AGENT}.service"] in calls
     ran = [argv for argv in calls if argv[:2] == ["podman", "run"]]
     assert ran[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
 
@@ -1812,12 +1890,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
                               registry="/etc/pages", limits=Memory(high="96M", max="128M"))
     names = dict(units)
     assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent {AGENT}" \
-        in names[f"agent-lead-{AGENT}@.service"]
+        in names["agent-lead-check@.service"]
     # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
     assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent {AGENT} " \
-        "--op %i --cleanup\n" in names[f"agent-lead-{AGENT}@.service"]
+        "--op check --cleanup\n" in names["agent-lead-check@.service"]
     assert len({lead.credential_dir(a, op) for a in ("a", "b") for op in ("check", "fire-42")}) == 4
-    assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
+    assert "OnCalendar=*:0/5" in names["agent-lead-check@.timer"]
 
     # systemd refuses `*:0/60`. A live container binds its folders recursively, so no live path, of any field and
     # at any depth, may sit inside the fixed lead root or around it: it would carry a mounted lead ramfs inside.

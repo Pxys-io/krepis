@@ -23,7 +23,9 @@ def tree(root: Path) -> Path:
     files = {
         "all/registry/agent-slot-{agent}.yaml": "component_id: agent-slot-{agent}\nlabel: '{Agent} slot'\n",
         "all/pages/{agent}_health.yaml": "headline: '{Agent} is down'\n",
-        "leads/registry/agent-lead-{agent}.yaml": "component_id: agent-lead-{agent}\n",
+        "leads/registry/agent-lead-{agent}.yaml": (
+            "component_id: agent-lead-{agent}\norigin: systemd:agent-lead-check@{agent}.service\n"
+            "tombstones: ['agent-lead-{agent}@check.service', 'agent-lead-{agent}-check.timer']\n"),
     }
     for name, text in files.items():
         path = root / "templates" / name
@@ -40,6 +42,9 @@ def test_each_live_agent_gets_the_common_files_and_those_of_the_features_its_own
     text = (tmp_path / "observability.d" / "agent-slot-bo-b.yaml").read_text(encoding="utf-8")
     assert text.splitlines()[1:] == ["component_id: agent-slot-bo-b", "label: 'Bo B slot'"]
     assert text.startswith(agent_files.PREFIX) and "templates/all/registry/agent-slot-{agent}.yaml" in text
+    lead = (tmp_path / "observability.d" / "agent-lead-ada.yaml").read_text(encoding="utf-8")
+    assert "origin: systemd:agent-lead-check@ada.service\n" in lead
+    assert "tombstones: ['agent-lead-ada@check.service', 'agent-lead-ada-check.timer']\n" in lead
     assert (tmp_path / "failure-pages" / "ada_health.yaml").is_file()
     assert agent_files.main([str(config), "--check"]) == 0
 

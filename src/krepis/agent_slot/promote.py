@@ -365,7 +365,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
     release = partial(image.read_release, args.config, args.agent)
     wait = RECOVER_LOCK_WAIT_S if args.command == "recover" else SWAP_LOCK_WAIT_S
     s3 = slot.s3_client(settings.region)
-    runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment)
+    runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment, config=args.config)
     publish = partial(publish_result, root, s3=s3, settings=settings, deployment=deployment,
                       agent=args.agent, queue_metrics=queue)
 
@@ -376,6 +376,10 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
                 print('{"event":"agent_swap","outcome":"deploy_in_progress"}')
                 return False, None
             result = step()
+            if args.command == "run" and result is not None and result.get("outcome") in (
+                    "unchanged", "repaired", "held", "deferred"):
+                with live.swap.leads_lock(root, shared=False):
+                    runtime.migrate_jobs()
             if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
                 retain_images(runtime, [Path(agent.root) for agent in agents.values()], release)
             return True, result

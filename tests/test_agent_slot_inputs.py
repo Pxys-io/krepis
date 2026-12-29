@@ -59,7 +59,7 @@ def test_records_are_copied_where_the_sandbox_reads_them_and_a_missing_one_keeps
 def test_input_units_render_only_when_configured(tmp_path: Path, settings: Settings,
                                                  deployment: live.LiveSettings) -> None:
     from krepis.agent_slot.deployment import Deployment
-    from krepis.agent_slot.render import render
+    from krepis.agent_slot.render import DROP_IN, OVERRIDES, render
 
     names: list[set[str]] = []
     for on in (False, True):
@@ -71,9 +71,9 @@ def test_input_units_render_only_when_configured(tmp_path: Path, settings: Setti
         output = tmp_path / str(on)
         render(Deployment.model_validate(yaml.safe_load(yaml.safe_dump(document))), output)
         names.append({path.name for path in output.iterdir()})
-    assert names[1] - names[0] == {"assistant-inputs.service", "assistant-inputs.timer"}
-    timer = (tmp_path / "True" / "assistant-inputs.timer").read_text().splitlines()
-    assert {"OnCalendar=*:0/15", "X-DeadManStaleness=45m", "Unit=assistant-inputs.service"} <= set(timer)
+    assert names[1] - names[0] == {"agent-inputs@.service", "agent-inputs@.timer"}
+    timer = (tmp_path / OVERRIDES / "agent-inputs@assistant.timer.d" / DROP_IN).read_text().splitlines()
+    assert {"OnCalendar=*:0/15", "X-DeadManStaleness=45m"} <= set(timer)
     # A failed copy pages under the run's own check id and cadence.
     assert failure_page.identity(settings, {"assistant": deployment.model_copy(update={"inputs": INPUTS})},
                                  "assistant", "inputs") == ("sample_inputs", 15, "Sample agent records")

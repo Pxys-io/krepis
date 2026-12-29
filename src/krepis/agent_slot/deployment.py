@@ -20,17 +20,16 @@ from pydantic import (
 from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
+from .context import AGENT as UNIT_NAME
 from .context import Layout, mapping, text, with_defaults
-from .lead import check_timer as lead_timer
-from .wiki import unit as wiki_unit
+from .render import timer_kinds
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
 
-UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
-#: A unit the render derives for one live agent: `enable` names only host-wide units.
+#: The instance namespace is reserved for rendered agent units, not `deploy.enable`.
 PER_AGENT_UNIT = re.compile(
-    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-wiki-.+|agent-lead-.+-check|"
-    r".+-(?:health|state-backup|inputs))\.(?:timer|service|path|socket)$")
+    r"(?:agent-[a-z0-9:-]+@[^@.]*|agent-wiki-.+|agent-lead-.+-check|"
+    r".+-(?:health|state-backup|inputs))\.(?:timer|service|path|socket)")
 
 
 class SystemdSettings(StrictModel):
@@ -84,33 +83,30 @@ class Deployment(StrictModel):
     def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
         """Keep host-wide units in `enable`; add every timer rendered for each live agent."""
         enabled = list(deploy.enable)
+        if info.context == "staged":
+            return deploy
         for timer in enabled:
             if PER_AGENT_UNIT.fullmatch(timer):
-                raise ValueError(f"{timer} in deploy.enable is refused: it is a per-agent unit, and per agent "
-                                 "timers are derived from live; enable keeps only units that are not per agent "
-                                 "(host-wide units)")
+                raise ValueError("per-agent timers are derived from live; enable keeps only host-wide units")
         for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
-            timers = [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
-            for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
-                                    (agent.state_backup, f"{name}-state-backup.timer"),
-                                    (agent.inputs, f"{name}-inputs.timer"),
-                                    (agent.leads, lead_timer(name))):
-                if settings is not None:
-                    timers.append(timer)
-            enabled.extend(timer for timer in timers if timer not in enabled)
+            enabled.extend(f"agent-{kind}@{name}.timer" for kind in timer_kinds(agent))
         return deploy.model_copy(update={"enable": tuple(enabled)})
 
     def write_staged_enable(self, path: Path) -> None:
         document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
         deploy = mapping(document["deploy"], "deploy")
-        if deploy.get("enable") == list(self.deploy.enable):
-            return
         deploy["enable"] = list(self.deploy.enable)
+        if not self.deploy.release.staged:
+            # Install only links at admission; the live settings change when host_release moves current.
+            preflight = self.deploy.preflight or ()
+            deploy["preflight"] = ["{release}/venv/bin/python", "-I", "-m", "krepis.agent_slot.unit_install",
+                                   "{config}", *preflight]
+            deploy["preflight_timeout_seconds"] = self.deploy.preflight_timeout_seconds or 60
         _ = path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(deployment_document(path))
+    def load(cls, path: Path, *, staged: bool = False) -> Deployment:
+        return cls.model_validate(deployment_document(path), context="staged" if staged else None)
 
 
 def _normal(path: str) -> PurePosixPath:
