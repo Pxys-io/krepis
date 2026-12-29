@@ -61,6 +61,7 @@ class Release:
     id: str
     pin: ImagePin
     role: bytes
+    directory: Path | None = None
 
 
 def read_release(config: Path, agent: str) -> Release:
@@ -70,7 +71,8 @@ def read_release(config: Path, agent: str) -> Release:
     try:
         path = config.resolve(strict=True)
         pin = Runtime.read(path).image
-        return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / agent / ROLE_BRIEF).read_bytes())
+        return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / agent / ROLE_BRIEF).read_bytes(),
+                       directory=path.parent)
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ImageRefused(RELEASE_UNREADABLE, type(error).__name__) from None
 

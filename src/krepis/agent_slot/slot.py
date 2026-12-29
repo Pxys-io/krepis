@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
-from krepis.strict_config import json_document
 
 from . import context as ctx
 from . import lead_run
@@ -74,7 +73,6 @@ VERDICTS = ("pass", "fail", "unknown")
 class Slot:
     """What the slot needs beyond the image: read from agents/<name>/agent.yaml at the SHA."""
 
-    config: str  # the agent's committed runtime config, a path in this repository
     env: dict[str, str]  # the live unit's model-route environment, names only, no secrets
     secrets: dict[str, str] = field(default_factory=dict)  # target environment variable -> SSM parameter
     prompts: tuple[Prompt, ...] | None = None
@@ -127,9 +125,10 @@ def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, 
     return cast(dict[str, str], secrets)
 
 
-def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Slot:
+def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout,
+                  defaults: ctx.Defaults | None = None) -> Slot:
     where = layout.manifest(agent)
-    _, doc = ctx.manifest_document(repo, commit, agent, layout)
+    _, doc = ctx.manifest_document(repo, commit, agent, layout, defaults)
     row = ctx.mapping(doc.get("slot"), f"{where}: slot")
     env = ctx.mapping(row.get("env") or {}, f"{where}: slot.env")
     if not all(isinstance(v, str) for v in env.values()):
@@ -137,9 +136,7 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
     secrets = _secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
     live = ctx.mapping(doc.get("live") or {}, f"{where}: live")
     live_secrets = _secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
-    text = ctx.text
-    return Slot(config=text(row, "config", "slot"),
-                env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
+    return Slot(env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
                 jobs=ctx.live_jobs(doc))
@@ -266,15 +263,15 @@ def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, objec
     return config
 
 
-def script_events(sha: str, prompts: Sequence[object]) -> list[dict[str, str]]:
+def script_events(inputs: str, prompts: Sequence[object]) -> list[dict[str, str]]:
     """Every bench prompt as a DM, and the model prompts again as a channel
     mention: the two ways a message reaches the agent. Ids are unique per SHA."""
     events: list[dict[str, str]] = []
     for prompt in prompts:
         case, text, kind = (str(getattr(prompt, a)) for a in ("case", "text", "kind"))
-        events.append({"event_id": f"slot-{sha[:12]}-dm-{case}", "kind": "dm", "text": text})
+        events.append({"event_id": f"slot-{inputs[:12]}-dm-{case}", "kind": "dm", "text": text})
         if kind != "command":  # a command answers locally; one audience proves it
-            events.append({"event_id": f"slot-{sha[:12]}-ch-{case}", "kind": "mention", "text": text})
+            events.append({"event_id": f"slot-{inputs[:12]}-ch-{case}", "kind": "mention", "text": text})
     return events
 
 
@@ -500,7 +497,9 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     """Pull and verify the pinned image, bench it with the role mounted, grade it. Raises
     ImageRefused or StepFailed for an unknown."""
     started = time.monotonic()
-    slot = slot_manifest(repo, sha, agent, settings.layout)
+    defaults = ctx.shared_defaults(settings.layout, settings.config_folder, directory=release.directory,
+                                   source=(repo, release.id))
+    slot = slot_manifest(repo, sha, agent, settings.layout, defaults)
     if slot.prompts is None:
         raise ValueError("slot.prompts are required")
     prompts = slot.prompts
@@ -508,15 +507,16 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
                     command_prefixes=tuple(settings.command_prefixes),
                     command_replies=tuple(settings.command_replies))
     pin = release.pin
-    staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout, role=release.role, digest=pin.digest)
+    staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout, role=release.role, digest=pin.digest,
+                       defaults=defaults)
     signed.pull(run, pin, podman=settings.podman)
     signature = signed.verify(run, pin, cosign=settings.cosign, cache=verified, runner_version=runner_version())
     build_s = round(time.monotonic() - started, 1)
     role_dir = work / "ctx" / "role"
     role = (role_dir / "CONTEXT.md").read_bytes()
-    committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
+    committed = ctx.config_document((work / "ctx" / "config.json").read_bytes())
     config = slot_config(committed, role_dir)
-    events = script_events(sha, prompts)
+    events = script_events(staged["agent_inputs_sha256"], prompts)
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
     cleanup: list[str] = []
     compared = frozenset(p.case for p in prompts if p.kind in ("data", "lookup"))
@@ -661,10 +661,12 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
             record.update(config_release=release.id, image=release.pin.reference, image_digest=release.pin.digest)
             signed.require_pinned(release.pin)
             ctx.require_release(repo, sha, settings.config_folder, release.id)
+            defaults = ctx.shared_defaults(settings.layout, settings.config_folder, directory=release.directory,
+                                           source=(repo, release.id))
             with tempfile.TemporaryDirectory(prefix=f"agent-slot-{agent}-", dir=state_dir) as tmp:
                 work = Path(tmp)
                 inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
-                                   digest=release.pin.digest)["agent_inputs_sha256"]
+                                   digest=release.pin.digest, defaults=defaults)["agent_inputs_sha256"]
                 record["inputs_sha256"] = inputs
                 # A pass stands only while its exact image is still local: the live unit cannot pull.
                 if reusable(last, inputs, now.timestamp(), runner_version=version) and (
