@@ -31,7 +31,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
-    task::{block_in_place, spawn_blocking},
+    task::block_in_place,
     time,
 };
 
@@ -139,8 +139,7 @@ async fn judge(State(helper): State<Arc<Helper>>, request: Request) -> Response 
         return [(USAGE_HEADER, helper.plans.borrow().standings(now).to_string())].into_response();
     };
     if let (Ok(rules), Some(caller)) = (found, caller) {
-        let alerts = Arc::clone(&helper.alerts);
-        spawn_blocking(move || alerts.refused(&caller, &rules));
+        helper.alerts.refused(&caller, &rules);
     }
     let kind = if status.is_client_error() {
         "invalid_request_error"
@@ -235,7 +234,7 @@ mod tests {
 
     fn scanning() -> Router {
         let plans = watch::Sender::default().subscribe();
-        app(Arc::clone(&SCAN), plans, Arc::new(Alerts::new(Vec::new())))
+        app(Arc::clone(&SCAN), plans, Arc::new(Alerts::new(Vec::new(), "".as_ref())))
     }
 
     fn asked(text: &str) -> Vec<u8> {

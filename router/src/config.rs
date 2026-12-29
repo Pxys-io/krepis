@@ -156,29 +156,17 @@ pub struct Usage {
     pub meter: PathBuf,
     pub percent: f64,
     pub hours: f64,
-    pub free: Option<Free>,
+    /// How much of the week, in percent, may be used at any speed.
+    pub free: Option<f64>,
     /// The header in which the plan's program names its session. One that began in time goes on over the line, for so many
     /// hours.
     pub session: String,
     pub session_hours: f64,
 }
 
-/// The part of the week that may be used at any speed.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Free {
-    pub percent: f64,
-    /// The s3 address of the cost table, which has the use at each hour of the week.
-    pub history: String,
-    /// The plan's name in that table.
-    pub model: String,
-}
-
 impl Usage {
     pub fn makes_sense(&self) -> bool {
-        self.free
-            .as_ref()
-            .is_none_or(|free| 0.0 < free.percent && free.percent < self.percent)
+        self.free.is_none_or(|free| 0.0 < free && free < self.percent)
             && 0.0 < self.percent
             && self.percent <= 100.0
             && 0.0 < self.hours

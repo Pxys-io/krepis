@@ -40,13 +40,13 @@ async fn main() -> Result<()> {
         .map_err(|_| Fault::new("the rules don't compile"))?;
     let count = rules.num_rules();
     let (plans, mut read) = watch::channel(Plans::default());
-    let alerts = Arc::new(Alerts::new(std::mem::take(&mut config.alert)));
-    let app = serve::app(Arc::new(Scan::new(rules)), read.clone(), alerts);
+    let alerts = Arc::new(Alerts::new(std::mem::take(&mut config.alert), &config.directory));
+    let app = serve::app(Arc::new(Scan::new(rules)), read.clone(), Arc::clone(&alerts));
     let listener = TcpListener::bind(config.scan).await.told("the address")?;
     let address = listener.local_addr().told("the address")?;
     // After the address, so that a second program on it ends before it writes anything. It closes the plans until their use
     // is read, and nothing is answered before.
-    Upkeep::start(config, plans)?;
+    Upkeep::start(config, plans, alerts)?;
     thread::spawn(move || {
         serve::check(address);
         log(

@@ -2,19 +2,21 @@
 //! model list, the tokens and the plans' usage are kept true while it runs.
 
 use crate::{
-    config::{self, Config, Credential, SignIn, Usage},
+    alert::Alerts,
+    config::{self, Config, Credential, SignIn},
     fault::{Fault, Result, Told, log},
-    plan::{History, Meter, Plan, Plans, Record, Table, unusable},
+    plan::{Meter, Passed, Plan, Plans, Record, unusable},
     settings,
 };
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -35,14 +37,20 @@ pub struct Upkeep {
     tokens: BTreeMap<String, (String, Instant)>,
     plans: watch::Sender<Plans>,
     usage_read: Option<Instant>,
+    /// By plan. Kept in a file, because a line that begins later than it did would be too strict after each restart.
+    passed: BTreeMap<String, Passed>,
+    alerts: Arc<Alerts>,
 }
+
+/// In the directory. Without it, or when it can't be read, the free part of a plan ends when it is next seen used up.
+const PASSED: &str = "passed.json";
 
 impl Upkeep {
     /// Reads the keys, writes the settings, and starts the rounds. Without AWS or a right model list there is no router:
     /// whatever started the program tries again.
     /// `plans` closes when the rounds end.
-    pub fn start(config: Config, plans: watch::Sender<Plans>) -> Result<()> {
-        let mut upkeep = Self::new(config, Aws("aws".into()), plans)?;
+    pub fn start(config: Config, plans: watch::Sender<Plans>, alerts: Arc<Alerts>) -> Result<()> {
+        let mut upkeep = Self::new(config, Aws("aws".into()), plans, alerts)?;
         thread::spawn(move || {
             let mut before = None;
             loop {
@@ -57,7 +65,7 @@ impl Upkeep {
         Ok(())
     }
 
-    fn new(config: Config, aws: Aws, plans: watch::Sender<Plans>) -> Result<Self> {
+    fn new(config: Config, aws: Aws, plans: watch::Sender<Plans>, alerts: Arc<Alerts>) -> Result<Self> {
         for (name, plan) in &config.plans {
             if plan.usage.as_ref().is_some_and(|usage| !usage.makes_sense()) {
                 return Err(Fault::new(format!("the usage rule of {name}")));
@@ -77,11 +85,17 @@ impl Upkeep {
             if let Credential::SignIn(_) = provider.credential {
                 // agentgateway doesn't start while a file that its settings name isn't there.
                 let file = settings::token_file(&config.directory, host);
-                let token = fs::read_to_string(&file).unwrap_or_else(|_| "none yet".into());
+                let token = match fs::read_to_string(&file) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => "none yet".into(),
+                    token => token.told("the token of before")?,
+                };
                 write(Path::new(&file), &token)?;
             }
         }
+        let passed = fs::read(config.directory.join(PASSED)).unwrap_or_default();
         let upkeep = Self {
+            passed: serde_json::from_slice(&passed).unwrap_or_default(),
+            alerts,
             config,
             aws,
             secrets,
@@ -115,6 +129,7 @@ impl Upkeep {
             self.read_usage(&mut failed);
             self.usage_read = (failed.len() == before).then(Instant::now);
         }
+        failed.extend(self.alerts.send());
         if failed.is_empty() {
             failed.extend(fs::write(self.config.directory.join("kept"), "").told("kept").err());
         }
@@ -149,7 +164,7 @@ impl Upkeep {
     }
 
     /// A plan is closed while its record can't be read.
-    fn read_usage(&self, failed: &mut Vec<Fault>) {
+    fn read_usage(&mut self, failed: &mut Vec<Fault>) {
         let mut plans = Plans::default();
         for (name, mut plan) in self.config.plans.iter().filter_map(unread) {
             let record = self.record(&plan.rule.meter);
@@ -157,11 +172,27 @@ impl Upkeep {
             if let Some(why) = record.as_ref().ok().and_then(|r| unusable(r, SystemTime::now())) {
                 log("plan_usage", json!({"plan": name, "unusable": why}));
             }
-            let mut told = |fault| failed.push(Fault::new(format!("the use of {name}: {fault}")));
-            plan.history = self.history(&plan.rule).map_err(&mut told).ok().flatten();
-            plan.record = record.map_err(&mut told).ok();
+            let told = |fault| failed.push(Fault::new(format!("the use of {name}: {fault}")));
+            plan.record = record.map_err(told).ok();
+            let record = plan
+                .record
+                .as_ref()
+                .filter(|r| unusable(r, SystemTime::now()).is_none());
+            if let Some((record, free)) = record.zip(plan.rule.free) {
+                plan.passed = Passed::seen(self.passed.get(&name).copied(), record, free);
+                match plan.passed {
+                    Some(passed) => self.passed.insert(name.clone(), passed),
+                    None => self.passed.remove(&name),
+                };
+            }
             plans.0.insert(name, plan);
         }
+        let passed = serde_json::to_string(&self.passed).told(PASSED);
+        failed.extend(
+            passed
+                .and_then(|text| write(&self.config.directory.join(PASSED), &text))
+                .err(),
+        );
         self.plans.send_replace(plans);
     }
 
@@ -172,28 +203,19 @@ impl Upkeep {
         let record = self.aws.ask(&["s3", "cp", "--quiet", &meter.record, "-"])?;
         serde_json::from_value(record).told("the record")
     }
-
-    /// The use at each hour, for a plan that has a free part.
-    fn history(&self, rule: &Usage) -> Result<Option<History>> {
-        let Some(free) = &rule.free else { return Ok(None) };
-        let table = self.aws.ask(&["s3", "cp", "--quiet", &free.history, "-"])?;
-        let table: Table = serde_json::from_value(table).told("the cost table")?;
-        let of_plan = table.usage.into_iter().find(|history| history.model == free.model);
-        of_plan.told("the plan isn't in the cost table").map(Some)
-    }
 }
 
 /// A plan with a line, before anything is known of its use.
 fn unread((name, plan): (&String, &config::Plan)) -> Option<(String, Plan)> {
     let (programs, rule) = (plan.programs.clone(), plan.usage.clone()?);
-    let (record, history) = (None, None);
+    let (record, passed) = (None, None);
     Some((
         name.clone(),
         Plan {
             programs,
             rule,
             record,
-            history,
+            passed,
         },
     ))
 }
@@ -375,6 +397,7 @@ credential = {sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids
             toml::from_str(&config).unwrap(),
             Aws(folder.join("aws")),
             watch::Sender::default(),
+            Arc::new(Alerts::new(Vec::new(), folder)),
         )
     }
 
@@ -427,35 +450,47 @@ credential = {sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids
     }
 
     #[test]
-    fn a_plan_whose_record_cannot_be_read_is_closed_and_one_without_history_has_the_stricter_line() {
+    fn a_plan_whose_record_cannot_be_read_is_closed_and_a_restart_keeps_when_its_free_part_ended() {
         let folder = folder();
         has(folder.path(), &["leaves"]);
         let mut upkeep = start(folder.path(), "127.0.0.1:1").unwrap();
         let meter = folder.path().join("meter.yaml");
         fs::write(&meter, "record: s3://a/b").unwrap();
         let usage = format!(
-            "usage = {{meter = {meter:?}, percent = 98, hours = 153, free = {{percent = 50, history = \"s3://a/c\", model = \"m\"}}, session = \"s\", session_hours = 6}}"
+            "usage = {{meter = {meter:?}, percent = 98, hours = 153, free = 50, session = \"s\", session_hours = 6}}"
         );
         let plan = format!(
             r#"plan = {{address = "https://a.example", kind = "openai", keywords = [], programs = [], sign_in = "", {usage}}}"#
         );
         let plan = toml::from_str::<toml::Table>(&plan).unwrap()["plan"].clone();
         upkeep.config.plans.insert("a-plan".into(), plan.try_into().unwrap());
-        let read = |record: &str| {
-            fs::write(folder.path().join("s3"), record).unwrap();
+        let mut read = |used: i32, hours_ago: u64| {
+            let time = |hours: u64| {
+                humantime::format_rfc3339(SystemTime::now() - Duration::from_secs(hours * 3600)).to_string()
+            };
+            let resets = humantime::format_rfc3339(SystemTime::now() + Duration::from_secs(3600)).to_string();
+            let weekly = json!({"used_percent": used, "week_start": time(100), "resets_at": resets});
+            let record = json!({"utc": time(hours_ago), "weekly": weekly}).to_string();
+            fs::write(folder.path().join("s3"), if used < 0 { "{}".into() } else { record }).unwrap();
             let mut failed = Vec::new();
+            upkeep.passed =
+                serde_json::from_slice(&fs::read(folder.path().join(PASSED)).unwrap_or_default()).unwrap_or_default(); // as after a restart
             upkeep.read_usage(&mut failed);
-            let plans = upkeep.plans.borrow();
-            let plan = &plans.0["a-plan"];
-            (failed.len(), plan.record.as_ref().map(|_| plan.history.is_some()))
+            let plan = &upkeep.plans.borrow().0["a-plan"];
+            (
+                failed.len(),
+                plan.record.is_some(),
+                serde_json::to_string(&plan.passed).unwrap(),
+            )
         };
-        // The same answer for the record and for the table.
-        let record = json!({"utc": "2028-01-05T11:00:00+00:00",
-            "weekly": {"used_percent": 1, "week_start": "2028-01-03T00:00:00Z", "resets_at": "2028-01-10T00:00:00Z"},
-            "usage": [{"model": "m", "week_started_at": "2028-01-03T00:00:00+00:00", "used_pct": {"a": 1, "b": null}}]});
-        assert_eq!(read(&record.to_string()), (0, Some(true)));
-        assert_eq!(read(&record.to_string().replace(r#""m""#, r#""n""#)), (1, Some(false)));
-        assert_eq!(read("{}"), (2, None));
+        assert_eq!(read(49, 5), (0, true, "null".into()));
+        let first = read(50, 4);
+        assert!(first.1 && first.2 != "null");
+        assert_eq!(read(70, 1).2, first.2);
+        assert_eq!(read(-1, 0), (1, false, "null".into()));
+        assert_eq!(read(70, 1).2, first.2);
+        fs::write(folder.path().join(PASSED), "half a fi").unwrap();
+        assert_ne!(read(70, 1).2, first.2); // later, so stricter
     }
 
     #[test]

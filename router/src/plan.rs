@@ -3,8 +3,8 @@
 //! `config::Usage` has the rule. The router refuses new work on a plan that is closed. Work that has begun goes on.
 
 use crate::config::Usage;
-use serde::{Deserialize, Deserializer, de::Error};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime},
@@ -18,7 +18,6 @@ const NEW_WEEK: Duration = Duration::from_secs(3600);
 const CLOCKS: Duration = Duration::from_secs(300);
 /// Two readings of the beginning of one week can differ by this.
 const SAME_WEEK: Duration = Duration::from_secs(2 * 3600);
-const HOUR: u64 = 3600;
 
 /// The settings of a plan's meter: where it writes its record now.
 #[derive(Deserialize)]
@@ -41,47 +40,6 @@ struct Week {
     week_start: SystemTime,
     #[serde(deserialize_with = "time")]
     resets_at: SystemTime,
-}
-
-/// The cost table, as far as it is read here.
-#[derive(Deserialize)]
-pub struct Table {
-    pub usage: Vec<History>,
-}
-
-/// What a plan had used at each hour of a week.
-#[derive(Clone, Deserialize)]
-pub struct History {
-    pub model: String,
-    #[serde(deserialize_with = "time")]
-    week_started_at: SystemTime,
-    /// One for each hour from the full one in which the week began, in order. Null where nobody read it.
-    used_pct: Map<String, Value>,
-}
-
-impl History {
-    fn reaches(&self, percent: f64) -> Option<SystemTime> {
-        let hour = self
-            .used_pct
-            .values()
-            .position(|used| used.as_f64().is_some_and(|used| used >= percent))?;
-        let start = self
-            .week_started_at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        Some(SystemTime::UNIX_EPOCH + Duration::from_secs((start / HOUR + hour as u64) * HOUR))
-    }
-
-    /// Whether it is of the record's week, and whole: with an hour left out, a later use would stand at an earlier hour. The
-    /// table may be some hours behind the record.
-    fn is_of(&self, record: &Record) -> bool {
-        let (a, b) = (self.week_started_at, record.weekly.week_start);
-        let hours = record.utc.duration_since(a).unwrap_or_default().as_secs() / HOUR;
-        a.max(b) <= a.min(b) + SAME_WEEK
-            && self.used_pct.len() as u64 + FRESH.as_secs() / HOUR >= hours
-            && self.used_pct.values().all(|used| used.is_null() || used.is_number())
-    }
 }
 
 fn time<'a, D: Deserializer<'a>>(from: D) -> std::result::Result<SystemTime, D::Error> {
@@ -151,13 +109,38 @@ impl Plans {
     }
 }
 
+/// The moment at which a plan was first seen with its free part used up, and the beginning of that week.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct Passed {
+    week: SystemTime,
+    at: SystemTime,
+}
+
+impl Passed {
+    /// The one that is known, or this record's if it is the first of its week to show that.
+    pub fn seen(known: Option<Self>, record: &Record, free: f64) -> Option<Self> {
+        let (week, at) = (&record.weekly, record.utc);
+        let known = known.filter(|passed| passed.is_of(week));
+        let first = (week.used_percent >= free).then_some(Self {
+            week: week.week_start,
+            at,
+        });
+        known.or(first)
+    }
+
+    fn is_of(&self, week: &Week) -> bool {
+        self.week.max(week.week_start) <= self.week.min(week.week_start) + SAME_WEEK
+    }
+}
+
 pub struct Plan {
     /// How the user-agent of its program begins.
     pub programs: Vec<String>,
     pub rule: Usage,
     /// None if it couldn't be read.
     pub record: Option<Record>,
-    pub history: Option<History>,
+    /// When the free part was used up.
+    pub passed: Option<Passed>,
 }
 
 impl Plan {
@@ -180,18 +163,17 @@ impl Plan {
         }
     }
 
-    /// Until the history shows the end of the free part, that is when the meter last looked. Without a history of this
-    /// week the line begins with the week, which is stricter.
+    /// The later the free part was seen to end, the stricter the line. So if nobody was there to see it, it ends when the
+    /// meter last looked.
     fn line_reaches(&self, record: &Record) -> SystemTime {
         let (rule, week, used) = (&self.rule, &record.weekly, record.weekly.used_percent);
         let (mut free, mut from) = (0.0, week.week_start);
-        if let Some(part) = &rule.free {
-            if used < part.percent {
+        if let Some(part) = rule.free {
+            if used < part {
                 return from;
             }
-            if let Some(history) = self.history.as_ref().filter(|history| history.is_of(record)) {
-                (free, from) = (part.percent, history.reaches(part.percent).unwrap_or(record.utc));
-            }
+            let passed = self.passed.filter(|passed| passed.is_of(week));
+            (free, from) = (part, passed.map_or(record.utc, |passed| passed.at));
         }
         let end = week.week_start + Duration::from_secs_f64(rule.hours * 3600.0);
         let time = end.duration_since(from).unwrap_or_default();
@@ -218,33 +200,13 @@ pub fn unusable(record: &Record, now: SystemTime) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Free;
 
-    /// In a history: only hour 24 is there.
-    const GAPS: usize = 1000;
-
-    /// How a plan stands at an hour of its week, with a use that its meter read in the same hour. A history is the hours
-    /// between the beginnings of its week and of the meter's, and the use at each hour that has one.
-    fn plan(free: Option<f64>, used: f64, history: Option<(f64, &[(usize, f64)])>, now: f64) -> Plan {
-        let history = history.map(|(off, seen)| {
-            let mut used_pct: Map<_, _> = (0..168).map(|h| (h.to_string(), Value::Null)).collect();
-            for (h, used) in seen {
-                if *h == GAPS {
-                    used_pct.retain(|h, _| h == "24");
-                } else {
-                    used_pct[&h.to_string()] = json!(used);
-                }
-            }
-            History {
-                model: "".into(),
-                week_started_at: hour(off),
-                used_pct,
-            }
-        });
-        let free = free.map(|percent| Free {
-            percent,
-            history: "".into(),
-            model: "".into(),
+    /// How a plan stands at an hour of its week, with a use that its meter read in the same hour. The free part was seen to
+    /// end at the second hour of the week that began at the first one.
+    fn plan(free: Option<f64>, used: f64, passed: Option<(f64, f64)>, now: f64) -> Plan {
+        let passed = passed.map(|(week, at)| Passed {
+            week: hour(week),
+            at: hour(at),
         });
         let rule = Usage {
             meter: "".into(),
@@ -264,7 +226,7 @@ mod tests {
             programs: ["codex", "@agentclientprotocol/codex-acp/"].map(Into::into).into(),
             rule,
             record: Some(Record { utc, weekly }),
-            history,
+            passed,
         }
     }
 
@@ -272,8 +234,8 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_456_000) + Duration::from_secs_f64(of_week * 3600.0)
     }
 
-    fn stands(free: Option<f64>, used: f64, history: Option<(f64, &[(usize, f64)])>, now: f64) -> Value {
-        let said = plan(free, used, history, now).standing(hour(now));
+    fn stands(free: Option<f64>, used: f64, passed: Option<(f64, f64)>, now: f64) -> Value {
+        let said = plan(free, used, passed, now).standing(hour(now));
         match said["resets_at"].as_str() {
             Some(at) => {
                 let after = humantime::parse_rfc3339(at).unwrap().duration_since(hour(0.0)).unwrap();
@@ -349,25 +311,37 @@ mod tests {
 
     #[test]
     fn a_plan_with_a_free_part_gets_its_line_from_the_hour_that_part_ended() {
-        let at_24 = Some((0.0, &[(23, 49.0), (24, 50.0), (60, 74.0)][..]));
-        for (used, history, now, said) in [
+        let at_24 = Some((0.0, 24.0));
+        for (used, passed, now, said) in [
             (49.9, None, 2.0, json!(true)),
             // 50 at hour 24, so 74 is due halfway to hour 153.
             (74.0, at_24, 60.0, json!(88.5)),
             (74.0, at_24, 89.0, json!(true)),
             (97.0, at_24, 160.0, json!(true)),
             (98.0, at_24, 154.0, json!(168.0)),
-            // The table's week began half an hour later by its own reading, and its hours are full ones.
-            (74.0, Some((0.5, &[(72, 51.0)][..])), 80.0, json!(112.5)),
-            (60.0, Some((0.0, &[(160, 50.0)][..])), 160.0, json!(true)),
-            // The table has no 50 yet: it began when the meter looked.
-            (74.0, Some((0.0, &[(24, 48.0)][..])), 25.0, json!(89.0)),
-            // No table, one of another week, or one without most of its hours.
-            (73.5, None, 110.0, json!(114.75)),
-            (73.5, Some((100.0, &[(24, 50.0)][..])), 110.0, json!(114.75)),
-            (73.5, Some((0.0, &[(24, 50.0), (GAPS, 0.0)][..])), 110.0, json!(114.75)),
+            (60.0, Some((0.0, 160.0)), 160.0, json!(true)),
+            // The week began anew, or nobody saw the free part end: it ends now, which is the strictest that can be true.
+            (74.0, Some((20.0, 24.0)), 125.0, json!(139.0)),
+            (74.0, None, 125.0, json!(139.0)),
         ] {
-            assert_eq!(stands(Some(50.0), used, history, now), said, "{used} at {now}");
+            assert_eq!(stands(Some(50.0), used, passed, now), said, "{used} at {now}");
         }
+    }
+
+    #[test]
+    fn the_end_of_the_free_part_is_kept_for_its_week_and_no_longer() {
+        let record = |used: f64, now: f64| plan(None, used, None, now).record.unwrap();
+        let at = |passed: Option<Passed>| passed.map(|passed| passed.at);
+        assert_eq!(at(Passed::seen(None, &record(49.0, 20.0), 50.0)), None);
+        let first = Passed::seen(None, &record(50.0, 24.0), 50.0);
+        assert_eq!(at(first), Some(hour(24.0)));
+        assert_eq!(at(Passed::seen(first, &record(70.0, 60.0), 50.0)), Some(hour(24.0)));
+        // Codex's week can begin anew at any hour.
+        let anew = |used: f64| {
+            let mut record = record(used, 61.0);
+            record.weekly.week_start = hour(60.0);
+            at(Passed::seen(first, &record, 50.0))
+        };
+        assert_eq!((anew(1.0), anew(55.0)), (None, Some(hour(61.0))));
     }
 }
