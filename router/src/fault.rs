@@ -50,6 +50,18 @@ fn kind<E: Error + 'static>(error: &E) -> String {
         format!("{:?}", e.kind())
     } else if let Some(e) = any.downcast_ref::<serde_json::Error>() {
         format!("JSON, line {} column {}", e.line(), e.column())
+    } else if let Some(e) = any.downcast_ref::<serde_yaml_ng::Error>() {
+        format!("YAML, line {}", e.location().map_or(0, |at| at.line()))
+    } else if let Some(e) = any.downcast_ref::<toml::de::Error>() {
+        format!("TOML, byte {}", e.span().map_or(0, |at| at.start))
+    } else if let Some(e) = any.downcast_ref::<ureq::Error>() {
+        match e {
+            ureq::Error::StatusCode(status) => format!("HTTP {status}"),
+            ureq::Error::Io(e) => kind(e),
+            ureq::Error::Json(e) => kind(e),
+            ureq::Error::Timeout(_) => "too slow".into(),
+            _ => "no connection".into(),
+        }
     } else {
         type_name::<E>().into()
     }
@@ -78,6 +90,8 @@ mod tests {
             .told("the ids")
             .unwrap_err();
         assert_eq!(json.to_string(), "the ids: JSON, line 2 column 9");
+        let toml = "key = planted".parse::<toml::Table>().told("the settings").unwrap_err();
+        assert_eq!(format!("{toml:?}"), "the settings: TOML, byte 6");
         let other = Err::<(), _>(std::io::Error::other("planted"))
             .told("a file")
             .unwrap_err();

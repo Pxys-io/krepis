@@ -1,5 +1,8 @@
-//! Refuses a model request that holds a secret, before our router sends it to a provider.
+//! The part of our router that agentgateway doesn't have.
 
+pub mod config;
 pub mod fault;
 pub mod scan;
 pub mod serve;
+pub mod settings;
+pub mod upkeep;
