@@ -1,8 +1,0 @@
-# What the secret scans leave out of a request, because no secret of ours looks like it and general rules take it for one.
-# krepis.session_dlp and the next router's scan (router/) both read this file. Whatever matches here is never scanned, so a
-# wider expression loosens both.
-
-# An image or a model's encrypted thoughts. They also take most of a scan's time.
-blob = '[A-Za-z0-9+/_-]{2000,}={0,2}'
-# The id of a session, for example.
-uuid = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'

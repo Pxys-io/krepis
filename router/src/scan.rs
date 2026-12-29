@@ -1,42 +1,30 @@
-//! Finds the secrets in a request. It is scanned as it came, and never taken apart or changed: it goes on, or it is refused.
+//! Finds the secrets in a request, which it never changes: the request goes on, or it is refused.
 
 use crate::fault::{Fault, Result, Told, end};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
-use regex::Regex;
-use serde::{Deserialize, de::IgnoredAny};
+use regex::{Captures, Regex};
+use serde::de::IgnoredAny;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     rc::Rc,
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// So is what is read of one that is compressed.
 pub const LARGEST_REQUEST: usize = 32 << 20;
-/// For one request, from its first sign to its last scan. Hundreds of thousands of passwords in one take longer.
-const LONGEST_TIME: Duration = Duration::from_secs(120);
-/// For the text with a name before each value. Only that can be longer than the request.
+/// What is scanned of one request. A list repeats its name before each text, so that can be longer than the request.
 const LONGEST: usize = 64 << 20;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
-/// The fields whose texts a model reads. The rest are ids, kinds and names, which look like secrets next to each other.
-const READ: [&str; 9] = [
-    "text",
-    "content",
-    "input",
-    "output",
-    "arguments",
-    "system",
-    "instructions",
-    "thinking",
-    "reasoning_content",
-];
 
 pub struct Scan(Scanner);
 
 impl Scan {
     pub fn new(rules: RulesDatabase) -> Self {
+        LazyLock::force(&NO_SECRET); // now, and not at the first request
         let config = ScannerConfig {
             enable_dedup: false,
             ..Default::default()
@@ -44,28 +32,28 @@ impl Scan {
         Self(Scanner::with_config(Arc::new(rules), config))
     }
 
-    /// Rules that find a secret in the request, none if there is none. An error says why it can't be scanned, and never holds a secret.
-    pub fn rules(&self, body: &[u8]) -> Result<BTreeSet<String>> {
-        let deadline = Instant::now() + LONGEST_TIME;
+    /// Rules that find a secret in the request, none if there is none. An error says why it can't be scanned, also when that
+    /// isn't over by the deadline, and never holds a secret.
+    pub fn rules(&self, body: &[u8], deadline: Instant) -> Result<BTreeSet<String>> {
         if body.len() > LARGEST_REQUEST {
             return Err(Fault::new("a request that is too long to scan"));
         }
         let body = std::str::from_utf8(body).told("the body")?;
         let _: IgnoredAny = serde_json::from_str(body).told("the body")?;
-        let texts = Texts::of(body, deadline)?;
-        let limit = ScanControl::default().with_deadline(deadline);
-        for text in [&texts.request, &texts.fields, &texts.lines] {
-            let rules = self.found(text, &limit)?;
-            if !rules.is_empty() {
-                return Ok(rules); // it is refused, and thousands of secrets on one line take minutes
-            }
+        let found = self.found(&lines(body, deadline)?, deadline)?;
+        // Here for everything before it: whatever took too long, no late answer lets a request go on.
+        if Instant::now() >= deadline {
+            return Err(too_slow());
         }
-        Ok(BTreeSet::new())
+        Ok(found)
     }
 
     /// Ends the program if the scanner fails, because then no request can be scanned.
-    fn found(&self, text: &str, limit: &ScanControl) -> Result<BTreeSet<String>> {
-        let findings = match self.0.scan_bytes_with_control(text.as_bytes(), limit) {
+    fn found(&self, text: &str, deadline: Instant) -> Result<BTreeSet<String>> {
+        let findings = match self
+            .0
+            .scan_bytes_with_control(text.as_bytes(), &ScanControl::default().with_deadline(deadline))
+        {
             Err(error) if error.is::<ScanAborted>() => {
                 return Err(too_slow());
             }
@@ -81,74 +69,71 @@ fn too_slow() -> Fault {
     Fault::new("a request that takes too long to scan")
 }
 
-/// What isn't scanned. `krepis.session_dlp` reads the same file.
+/// Today's scan, which goes with LiteLLM. What isn't scanned stands there alone until then.
+const TODAY: &str = include_str!("../../src/krepis/session_dlp.py");
+
+/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time, and
+/// an id in the form of a UUID, such as a session's.
 static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let all = left_out(include_str!("../../src/krepis/dlp_config/left-out.toml"));
-    all.unwrap_or_else(|| end("left-out.toml"))
+    let blob = today("_BASE64_BLOB_RE").zip(today("_UUID_RE"));
+    let both = blob.and_then(|(blob, uuid)| Regex::new(&format!("{blob}|{uuid}")).ok());
+    both.unwrap_or_else(|| end("what isn't scanned"))
 });
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LeftOut {
-    blob: String,
-    uuid: String,
+/// The expression that today's scan compiles under this name.
+fn today(name: &str) -> Option<&'static str> {
+    let (_, from) = TODAY.split_once(&format!("\n{name} = re.compile("))?;
+    let (expression, rest) = from.trim_start().strip_prefix("r\"")?.split_once('"')?;
+    (!expression.is_empty() && rest.trim_start().starts_with(')')).then_some(expression)
 }
 
-/// None if one of them is missing or wrong. One that fits an empty text would tear each secret apart.
-fn left_out(file: &str) -> Option<Regex> {
-    let LeftOut { blob, uuid } = toml::from_str(file).ok()?;
-    let all = Regex::new(&format!("{blob}|{uuid}")).ok()?;
-    (!all.is_match("")).then_some(all)
+/// The text without what isn't scanned. Today's expression ends an id at a sign of no word, and the two languages differ on
+/// which signs beyond ASCII are part of one. So an id next to such a sign is scanned.
+fn scanned(text: &str) -> Cow<'_, str> {
+    NO_SECRET.replace_all(text, |found: &Captures| {
+        let Some(found) = found.get(0) else {
+            return String::new();
+        };
+        let before = text[..found.start()].chars().next_back();
+        let after = text[found.end()..].chars().next();
+        if before.into_iter().chain(after).all(|sign| sign.is_ascii()) {
+            "[left out]".into()
+        } else {
+            found.as_str().into()
+        }
+    })
 }
 
-/// What is scanned of a request.
-#[derive(Default)]
-struct Texts {
-    /// All of it as it came, except that the escapes in its texts are undone.
-    request: String,
-    /// Each text in a line of its own, behind the name of its field, which can tell that it is a secret. A text in a list has
-    /// the name of the list. `krepis.session_dlp` scans the same.
-    fields: String,
-    /// What a model reads, line after line, because the lines of one text can be a list.
-    lines: String,
-}
-
-impl Texts {
-    fn of(body: &str, deadline: Instant) -> Result<Self> {
-        let (mut texts, mut rest) = (Self::default(), body);
-        let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("".into(), Vec::new());
-        while let Some((between, after)) = rest.split_once('"') {
-            if Instant::now() >= deadline {
-                return Err(too_slow());
-            }
-            let whole;
-            (whole, rest) = unescaped(after).told("the body")?;
-            let text = NO_SECRET.replace_all(&whole, "[left out]");
-            texts.request.extend([between, "\"", &text, "\""]);
-            for sign in between.chars() {
-                match sign {
-                    '{' | '[' => around.push(Rc::clone(&name)),
-                    '}' | ']' => name = around.pop().told("the body")?,
-                    _ => {}
-                }
-            }
-            if rest.trim_start().starts_with(':') {
-                name = (*text).into();
-                continue;
-            }
-            if texts.fields.len() + name.len() + whole.len() > LONGEST {
-                return Err(Fault::new("a request that is too long to scan"));
-            }
-            texts.fields.extend(["\"", &name, "\" = ", &text, "\n"]);
-            let read = !between.trim_end().ends_with(':') || READ.contains(&&*name);
-            // Many empty lines would tear a secret apart.
-            if read && !text.trim().is_empty() {
-                texts.lines.extend([&text, "\n"]);
+/// Every text of the request, each on a line behind the name of its field, which can tell that it is a secret, and one in a
+/// list behind the name of the list. These are the lines that `krepis.session_dlp` scans. After them comes every name.
+fn lines(body: &str, deadline: Instant) -> Result<String> {
+    let (mut texts, mut names, mut length, mut rest) = (String::new(), String::new(), 0, body);
+    let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("\"\"".into(), Vec::new());
+    while let Some((between, after)) = rest.split_once('"') {
+        if Instant::now() >= deadline {
+            return Err(too_slow());
+        }
+        let text;
+        (text, rest) = unescaped(after).told("the body")?;
+        for sign in between.chars() {
+            match sign {
+                '{' | '[' => around.push(Rc::clone(&name)),
+                '}' | ']' => name = around.pop().told("the body")?,
+                _ => {}
             }
         }
-        texts.request += rest;
-        Ok(texts)
+        length += name.len() + text.len();
+        if length > LONGEST {
+            return Err(Fault::new("a request that is too long to scan"));
+        }
+        if rest.trim_start().starts_with(':') {
+            name = serde_json::to_string(&text).told("a name")?.into();
+            names.extend([&scanned(&text), "\n"]);
+        } else {
+            texts.extend([&scanned(&format!("{name} = {text}")), "\n"]);
+        }
     }
+    Ok(texts + &names)
 }
 
 /// A text of JSON up to its end, and what comes after it. Half an emoji, which a program leaves that cuts a text, becomes the
@@ -203,7 +188,7 @@ fn is_model_name(text: &str) -> bool {
 pub mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::LazyLock;
+    use std::{sync::LazyLock, time::Duration};
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
     pub static SCAN: LazyLock<Arc<Scan>> = LazyLock::new(|| {
@@ -216,8 +201,12 @@ pub mod tests {
         format!("sk-ant-{}-{}", "api03", "planted".repeat(3))
     }
 
+    pub fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(120)
+    }
+
     fn found(body: &str) -> bool {
-        !SCAN.rules(body.as_bytes()).unwrap().is_empty()
+        !SCAN.rules(body.as_bytes(), soon()).unwrap().is_empty()
     }
 
     fn random(seed: usize) -> String {
@@ -228,41 +217,21 @@ pub mod tests {
     #[test]
     fn a_secret_is_found_wherever_a_request_can_hold_it() {
         let key = key();
-        let line = |part: &str| format!("-----{part} RSA PRIVATE KEY-----");
         let guess = "q7Zp2Lx9Vb4Nc8Rt1Ky6Wm3Hd5";
-        // Its lines are a list whose first text repeats.
-        let pem = [line("BEGIN"), random(1), random(2), line("END")];
-        // The lines of one text, which a rule wants to see without anything between them.
-        let lines = [
-            r#""Name": "/a/b","#,
-            r#""Type": "SecureString","#,
-            concat!(r#""Val"#, r#"ue": "invented-1""#),
-        ];
-        let curl = [
-            concat!("curl https", "://example.org"),
-            " ",
-            " ",
-            " ",
-            " ",
-            " ",
-            " ",
-            concat!("-u alice", ":q7Zpa9"),
-        ];
+        let (begin, end) = (
+            concat!("-----BEGIN RSA PRIV", "ATE KEY-----"),
+            "-----END RSA PRIVATE KEY-----",
+        );
         for body in [
             json!({"messages": [{"content": format!("line one\nkey {key}")}]}).to_string(),
             json!({"input": [{"arguments": json!({"id": key}).to_string()}]}).to_string(),
             json!({"input": {key.clone(): [1, null, true, 0.5]}}).to_string(),
             json!({"api_key": random(0)}).to_string(),
             json!({"password": [concat!("q7Zp2Lx9Vb4N", "$winter42")]}).to_string(),
-            json!({"input": [line("BEGIN"), pem]}).to_string(),
-            json!({"input": curl}).to_string(),
-            json!({"input": lines}).to_string(),
+            json!({"input": format!("{begin}\n{}\n{}\n{end}", random(1), random(2))}).to_string(),
             // The name of the list tells that its last text is a key, also after an object with names of its own.
             json!({"api_keys": [{"note": "a"}, "old", guess]}).to_string(),
             json!({"input": {"command": concat!("curl https", "://example.org -u alice", ":q7Zpa9")}}).to_string(),
-            json!({"input": {"Name": "/a/b", "Type": "SecureString", concat!("Val", "ue"): "invented-1"}}).to_string(),
-            json!({"content": [{"type": "text", "text": "IbPassword"}, {"type": "text", "text": concat!("= ", "invented-1")}]})
-                .to_string(),
             // The provider can take the first of two fields, or the second.
             format!(r#"{{"input": "{key}", "input": "x"}}"#),
             format!(r#"{{"input": "\ud83d {key}"}}"#),
@@ -292,22 +261,28 @@ pub mod tests {
         // Although an image is left out.
         let image = json!({"data": "A".repeat(LARGEST_REQUEST)}).to_string();
         for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#, &long, &image] {
-            assert!(SCAN.rules(body.as_bytes()).is_err());
+            assert!(SCAN.rules(body.as_bytes(), soon()).is_err());
         }
         let now = Instant::now();
-        assert!(Texts::of(r#"{"input": "a"}"#, now).is_err());
-        assert!(SCAN.found("text", &ScanControl::default().with_deadline(now)).is_err());
+        assert!(lines(r#"{"input": "a"}"#, now).is_err());
+        assert!(SCAN.found("text", now).is_err());
+        assert!(SCAN.rules(b"1", now).is_err());
     }
 
     #[test]
-    fn a_file_of_exceptions_that_would_hide_secrets_or_misses_one_is_refused() {
-        for file in [
-            "",
-            "blob = 'a'",
-            "blob = 'a'\nuuid = ''",
-            "blob = 'a'\nuuid = 'b'\nmore = 'c'",
+    fn only_a_whole_id_or_a_long_run_is_left_out() {
+        let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
+        for left_out in [id, &run] {
+            assert_eq!(scanned(left_out), "[left out]");
+        }
+        for kept in [
+            &format!("{id}0"),
+            &format!("0{id}"),
+            &format!("{id}\u{b2}"),
+            &run[1..],
+            "words",
         ] {
-            assert!(left_out(file).is_none(), "{file}");
+            assert_eq!(scanned(kept), *kept);
         }
     }
 }

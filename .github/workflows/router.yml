@@ -1,6 +1,6 @@
 name: Router
 
-# The tests of the program in router/, for each change to it or to a file that it shares, and for each commit that is about
+# The tests of the program in router/, for each change to it or to the rules that it shares, and for each commit that is about
 # to reach main. publish.yml packs it for each release.
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
         env:
           BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
-          if ! git diff --quiet "$BASE...HEAD" -- router src/krepis/dlp_config .github/workflows/router.yml .github/actions/router-package; then
+          if ! git diff --quiet "$BASE...HEAD" -- router src/krepis/dlp_config src/krepis/session_dlp.py .github/workflows/router.yml .github/actions/router-package; then
             echo "yes=yes" >> "$GITHUB_OUTPUT"
           fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
