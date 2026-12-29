@@ -368,3 +368,48 @@ def test_a_config_that_names_no_or_two_routers_a_password_or_no_age_is_accepted(
     serve(router, "a")
     code, error, _ = run(**settings)
     assert code == 2 and error.startswith("config refused: ") and "SECRET" not in error and left(router) == "a"
+
+
+#: Lines of agentgateway 1.8.1 for real requests: each kind of call, answered and refused by a stand-in for the providers.
+GATEWAY = (Path(__file__).parent / "fixtures" / "agentgateway_calls.jsonl").read_text().splitlines()
+
+
+@pytest.fixture
+def journal(tmp_path, monkeypatch):
+    """What journalctl prints, and how it ends."""
+    def holds(*messages, code=0):
+        lines = [json.dumps({"__CURSOR": f"new{n:02}", "MESSAGE": message}) for n, message in enumerate(messages)]
+        (tmp_path / "lines").write_text("".join(f"{line}\n" for line in lines))
+        (tmp_path / "journalctl").write_text(f"#!/bin/sh\ncat {tmp_path}/lines\nexit {code}\n")
+        (tmp_path / "journalctl").chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    return holds
+
+
+def test_a_call_of_the_new_router_is_lost_sent_twice_or_filed_with_a_wrong_price_plan_or_count(router, run, journal):
+    serve(router, "a")
+    journal("Started The model gateway.", None, *GATEWAY)
+    for _ in range(2):
+        code, error, summary = run(gateway_unit="gateway.service")
+        assert (code, error) == (0, None) and summary.endswith("; 8 call(s) of the new router in the last 3 days")
+    calls = ours(router, "provider, model, group_asked, status, spend_usd, input_tokens, output_tokens, cached_tokens, app")[1:]
+    sonnet, flash = "claude-sonnet-5-6", "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    assert calls == [
+        ("anthropic", sonnet, "claude-sonnet", "success", 0.00133, 910, 50, 600, "app"),
+        ("anthropic", sonnet, "claude-sonnet", "success", 0.00133, 910, 50, 600, "app"),
+        ("anthropic", sonnet, "claude-sonnet", "failure", 0, 0, 0, 0, "app"),
+        ("claude-plan", sonnet, sonnet, "success", 0, 910, 50, 600, "app"),
+        ("claude-plan", sonnet, sonnet, "failure", 0, 0, 0, 0, "app"),
+        ("deepinfra", flash, "deepseek-flash", "success", 0.00005564, 1000, 50, 600, "app"),
+        (None, "nope", "nope", "failure", 0, 0, 0, 0, "app"),
+        ("chatgpt", "gpt-6.2-sol", "gpt-6.2-sol", "success", 0, 1000, 50, 600, "app"),
+    ]
+    assert ours(router, "ended_at - started_at")[1] == (timedelta(milliseconds=4),)
+
+
+def test_a_journal_that_cannot_be_read_or_shows_nothing_reads_as_healthy(router, run, journal):
+    serve(router, "a")
+    for messages, code in (GATEWAY, 1), ((), 0):
+        journal(*messages, code=code)
+        assert run(gateway_unit="gateway.service")[:2] == (2, ANY)
