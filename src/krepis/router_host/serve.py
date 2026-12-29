@@ -55,10 +55,12 @@ from krepis.strict_config import json_document, yaml_document
 from .render import PROXY_UNIT
 from .settings import (
     IDENTITY,
+    IDENTITY_UNIT,
     PLAN_CALLERS,
     PLAN_MODEL,
     PLAN_USAGE,
     PLANS,
+    SIGN_IN_S,
     UPSTREAM_KEY,
     Router,
 )
@@ -417,12 +419,20 @@ def ready(router: Router, *, sleep: Callable[[float], None] = time.sleep) -> Non
     log("ready", PROXY_UNIT, "ok", pid=pid)
 
 
+def _signed_in_lately() -> bool:
+    """The job writes this file only after the provider took the proof in it."""
+    try:
+        return time.time() - Path(IDENTITY).stat().st_mtime < SIGN_IN_S
+    except FileNotFoundError:
+        return False
+
+
 def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = None) -> dict[str, object]:
     """What ``nousergon_lib.host_deploy`` asks of ``health.report``: the process that serves the port and
     the config file *name* in the release folder that process was started from. The deployer compares the
     process with systemd's. Refused unless it lists its models for the stored master key. litellm answers
     this from its key store, if it has one, so a store that was never migrated, or cannot be reached,
-    fails too. So does a router that started without the key of an upstream."""
+    fails too. So does a router that started without the key of an upstream, or whose last sign-in in place of one ended."""
     import psutil
     import requests
 
@@ -450,5 +460,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused("the router offers no model")
     if missing := [host for host, upstream in router.upstreams.items() if upstream.key and upstream_key_name(host) not in environment]:
         raise Refused(f"the router runs without the models of {', '.join(missing)}")
+    if router.federated and not _signed_in_lately():
+        raise Refused(f"no sign-in at a provider for {SIGN_IN_S // 60} minutes, so its models fail: see {IDENTITY_UNIT}.service and its timer")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}

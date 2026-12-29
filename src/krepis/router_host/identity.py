@@ -17,9 +17,7 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, start_logging
 
 from .serve import litellm_environment, log
-from .settings import IDENTITY, Deployment, Federation, Router
-
-PROOF_S = 900  # the most that AWS gives
+from .settings import IDENTITY, PROOF_S, Deployment, Federation, Router
 
 
 class _Sts(Protocol):

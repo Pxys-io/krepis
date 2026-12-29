@@ -372,7 +372,9 @@ def test_a_provider_that_takes_the_hosts_identity_is_served_without_any_key(
     assert environment["LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS"] == "/run/litellm-proxy-identity"
     assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
     proxy = (tmp_path / "units/litellm-proxy.service").read_text().splitlines()
-    assert {"Wants=network-online.target litellm-proxy-identity.service", "After=network-online.target litellm-proxy-identity.service"} <= set(proxy)
+    # Not After: a provider that doesn't answer would hold up all the others at each start.
+    assert {"Wants=network-online.target litellm-proxy-identity.service", "After=network-online.target",
+            "RuntimeDirectory=litellm-proxy litellm-proxy-identity", "RuntimeDirectoryPreserve=yes"} <= set(proxy)
     unit = (tmp_path / "units/litellm-proxy-identity.service").read_text().splitlines()
     assert {"ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_host.identity --config /srv/example/current/config/config.yaml",
             "RuntimeDirectory=litellm-proxy-identity", "RuntimeDirectoryPreserve=yes", "TimeoutStartSec=60"} <= set(unit)
@@ -1199,9 +1201,20 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     assert "LEAKED" not in err and MASTER_KEY not in err
 
 
-def test_a_router_that_needs_no_key_for_a_provider_is_reported(running: Callable[..., tuple[int, Path]]) -> None:
+@pytest.mark.parametrize("age, code", [(None, 1), (1000, 0), (1900, 1)], ids=["never", "lately", "ended"])
+def test_a_router_whose_sign_in_is_no_longer_renewed_is_not_healthy(
+    running: Callable[..., tuple[int, Path]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], age: int | None, code: int,
+) -> None:
+    """A timer that was stopped leaves no failed unit behind."""
     _, config = running(upstream=FEDERATED)
-    assert main(["report", "--config", str(config)]) == 0
+    proof = tmp_path / "proof"
+    monkeypatch.setattr(host, "IDENTITY", str(proof))
+    if age is not None:
+        proof.touch()
+        os.utime(proof, (time.time() - age,) * 2)
+    assert main(["report", "--config", str(config)]) == code
+    assert ("litellm-proxy-identity.service and its timer" in capsys.readouterr().err) == bool(code)
 
 
 def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:

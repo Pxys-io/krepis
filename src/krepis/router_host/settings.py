@@ -48,6 +48,9 @@ UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
 #: What signs the router in, and the file with this host's proof of identity. litellm keeps the sign-in beside it.
 IDENTITY_UNIT = "litellm-proxy-identity"
 IDENTITY = f"/run/{IDENTITY_UNIT}/proof"
+#: Anthropic's sign-in lives twice as long as the proof it was traded for.
+PROOF_S = 900  # the most that AWS gives
+SIGN_IN_S = 2 * PROOF_S
 
 Seconds = Annotated[PositiveInt, Field(strict=True)]
 T = TypeVar("T")
@@ -265,8 +268,7 @@ class Deployment(StrictModel):
             return self
         if f"{IDENTITY_UNIT}.timer" not in self.deploy.enable:
             raise PydanticCustomError("federation_without_its_timer", "a federation needs its timer in deploy.enable")
-        current = f"{self.deploy.root}/current"
-        if (self.router.venv, self.systemd.config_path) != (f"{current}/venv", f"{current}/config/{Path(self.deploy.source.config).name}"):
+        if (self.router.venv, self.systemd.config_path) != (self.deploy.venv, self.deploy.active_config):
             raise PydanticCustomError("federation_outside_the_release", "a federation needs venv and config_path in deploy.root's release")
         return self
 

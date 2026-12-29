@@ -40,6 +40,16 @@ class Deploy(_Deploy):
     #: With it ``nousergon_lib.host_deploy`` writes the deploy pair, so the product states no ``deploy_memory``.
     deploy_unit: dict[str, object] | None = None
 
+    @property
+    def venv(self) -> str:
+        """The active release's environment."""
+        return f"{self.root}/current/venv"
+
+    @property
+    def active_config(self) -> str:
+        """This product's configuration file in the active release."""
+        return f"{self.root}/current/config/{PurePosixPath(self.source.config).name}"
+
     def written_once(self, memory: Memory | None) -> None:
         if (self.deploy_unit is None) == (memory is None):
             raise PydanticCustomError("deployer_not_stated_once", "set deploy.deploy_unit or systemd.deploy_memory, not both")
@@ -56,15 +66,14 @@ class Units:
     def service(self, name: str, description: str, module: str, *settings: str, user: str, limit_s: int,
                 memory: Memory, after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
         """A oneshot that runs *module* (with its arguments) on the active release and its configuration."""
-        current = f"{self.deploy.root}/current"
         command, _, arguments = module.partition(" ")
-        config = f"--config {current}/config/{PurePosixPath(self.deploy.source.config).name}"
+        config = f"--config {self.deploy.active_config}"
         path = (f"Environment=PATH={':'.join(self.path)}",) if self.path else ()
         self.files[f"{name}.service"] = "\n".join((
             "[Unit]", f"Description={description}",
             " ".join(("Wants=network-online.target", *wants)), " ".join(("After=network-online.target", *after)),
             "", "[Service]", "Type=oneshot", f"User={user}",
-            " ".join(filter(None, (f"ExecStart={current}/venv/bin/python -I -m {command} {config}", arguments))),
+            " ".join(filter(None, (f"ExecStart={self.deploy.venv}/bin/python -I -m {command} {config}", arguments))),
             f"TimeoutStartSec={limit_s}", "NoNewPrivileges=yes", "PrivateTmp=yes", *path, *settings,
             *memory.settings(), ""))
 
