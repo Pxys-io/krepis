@@ -6,7 +6,7 @@ use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use regex::Regex;
 use serde::de::IgnoredAny;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
@@ -71,11 +71,12 @@ impl Scan {
     }
 }
 
-/// What no secret of ours looks like, and the general rules take for one: the id of a session, and an image or a model's
-/// encrypted thoughts. `krepis.session_dlp` leaves out the same.
+/// What isn't scanned. `krepis.session_dlp` reads the same file.
 static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let id = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b";
-    Regex::new(&format!("{id}|[A-Za-z0-9+/_-]{{2000,}}={{0,2}}")).unwrap_or_else(|_| crate::serve::end("an expression"))
+    let kinds = toml::from_str::<BTreeMap<String, String>>(include_str!("../../src/krepis/dlp_config/left-out.toml"));
+    let kinds = kinds.map(|kinds| Vec::from_iter(kinds.into_values()).join("|"));
+    let all = kinds.ok().and_then(|kinds| Regex::new(&kinds).ok());
+    all.unwrap_or_else(|| crate::serve::end("left-out.toml"))
 });
 
 /// What is scanned of a request.
@@ -180,8 +181,11 @@ pub mod tests {
     use std::sync::LazyLock;
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
-    pub static SCAN: LazyLock<Scan> =
-        LazyLock::new(|| Scan::new(RulesDatabase::from_rule_collection(crate::rules::all().unwrap()).unwrap()));
+    pub static SCAN: LazyLock<Arc<Scan>> = LazyLock::new(|| {
+        Arc::new(Scan::new(
+            RulesDatabase::from_rule_collection(crate::rules::all().unwrap()).unwrap(),
+        ))
+    });
 
     pub fn key() -> String {
         format!("sk-ant-{}-{}", "api03", "planted".repeat(3))

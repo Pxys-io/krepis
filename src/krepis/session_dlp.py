@@ -51,7 +51,9 @@ import subprocess
 import tempfile
 import threading
 import time as _time
+import tomllib
 from collections import OrderedDict
+from importlib.resources import files
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Union, cast
 
 logger = logging.getLogger(__name__)
@@ -125,9 +127,7 @@ def packaged_gitleaks_dir() -> Optional[str]:
     """
     candidates: List[str] = []
     try:
-        from importlib.resources import files as _files
-
-        candidates.append(str(_files("krepis") / _PACKAGED_CONFIG_DIRNAME))
+        candidates.append(str(files("krepis") / _PACKAGED_CONFIG_DIRNAME))
     except Exception:  # noqa: BLE001 - see __file__ fallback immediately below
         # importlib.resources can raise for a namespace package or an exotic
         # loader. That is not a reason to give up: __file__ answers the same
@@ -232,14 +232,12 @@ def _verify_gitleaks_config_chain() -> Optional[str]:
 
 # ── content substitution ──────────────────────────────────────────────────
 
-# Large base64 blobs dominate scan time; replaced in the scan copy only.
-_BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/_-]{2000,}={0,2}")
-
-# Canonical UUIDs trip stock generic-api-key on agent turns; they carry no
-# secret material for any fleet provider.  Substituted in scan copy only.
-_UUID_RE = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+# Replaced in the scan copy only. The next router's scan reads the same file.
+_LEFT_OUT = tomllib.loads(
+    (files("krepis") / _PACKAGED_CONFIG_DIRNAME / "left-out.toml").read_text(encoding="utf-8")
 )
+_BASE64_BLOB_RE = re.compile(_LEFT_OUT["blob"])
+_UUID_RE = re.compile(_LEFT_OUT["uuid"])
 
 # ── leaf cache ───────────────────────────────────────────────────────────
 

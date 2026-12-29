@@ -32,11 +32,7 @@ async fn main() -> Result<()> {
         serde_json::json!({"rules": count, "seconds": start.elapsed().as_secs_f64()}),
     );
     tonic::transport::Server::builder()
-        .add_service(
-            ExternalProcessorServer::new(service)
-                .max_decoding_message_size(serve::LARGEST_REQUEST)
-                .max_encoding_message_size(serve::LARGEST_REQUEST),
-        )
+        .add_service(ExternalProcessorServer::new(service).max_decoding_message_size(serve::LARGEST_MESSAGE))
         .serve_with_incoming(incoming)
         .await
         .told("the server")

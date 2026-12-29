@@ -6,7 +6,7 @@ use crate::{
 };
 use envoy_types::pb::envoy::{
     service::ext_proc::v3::{
-        BodyResponse, HeadersResponse, ImmediateResponse, ProcessingRequest, ProcessingResponse,
+        BodyResponse, HeadersResponse, HttpHeaders, ImmediateResponse, ProcessingRequest, ProcessingResponse,
         external_processor_server::ExternalProcessor, processing_request::Request as Asked,
         processing_response::Response as Answer,
     },
@@ -23,7 +23,11 @@ use tokio::{sync::Semaphore, task::spawn_blocking, time};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
-pub const LARGEST_REQUEST: usize = 32 << 20;
+const LARGEST_REQUEST: usize = 32 << 20;
+/// A request and what agentgateway puts around it.
+pub const LARGEST_MESSAGE: usize = LARGEST_REQUEST + (1 << 20);
+/// So much of all requests is held at once, in kB. The others wait before their body is read.
+const ROOM: usize = 64 << 10;
 /// Codex compresses what it sends on a ChatGPT plan. No JSON begins like this.
 const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
@@ -31,6 +35,7 @@ pub struct Service {
     scan: Arc<Scan>,
     /// So many are scanned at once.
     turns: Arc<Semaphore>,
+    room: Arc<Semaphore>,
 }
 
 impl Service {
@@ -44,8 +49,13 @@ impl Service {
                 check(&checked).await;
             }
         });
+        Self::new(scan)
+    }
+
+    fn new(scan: Arc<Scan>) -> Self {
         let turns = Arc::new(Semaphore::new(2));
-        Self { scan, turns }
+        let room = Arc::new(Semaphore::new(ROOM));
+        Self { scan, turns, room }
     }
 }
 
@@ -74,37 +84,72 @@ impl ExternalProcessor for Service {
     ) -> std::result::Result<Response<Self::ProcessStream>, Status> {
         let mut asked = request.into_inner();
         let (answers, stream) = tokio::sync::mpsc::channel(1);
-        let (scan, turns) = (Arc::clone(&self.scan), Arc::clone(&self.turns));
+        let (scan, turns, room) = (Arc::clone(&self.scan), Arc::clone(&self.turns), Arc::clone(&self.room));
         tokio::spawn(async move {
-            while let Some(message) = asked.next().await {
-                let Ok(message) = message else {
-                    log("stream broken", json!({}));
-                    break;
-                };
-                let answer = match message.request {
-                    // A request without a body, such as for the model list, ends here: there is nothing to scan.
-                    Some(Asked::RequestHeaders(_)) => Ok(Answer::RequestHeaders(HeadersResponse::default())),
-                    Some(Asked::RequestBody(body)) => {
-                        let _turn = turns.acquire().await;
-                        let scan = Arc::clone(&scan);
-                        let answer = spawn_blocking(move || answer(&scan, &body.body)).await;
-                        Ok(answer.unwrap_or_else(|_| end("a scan")))
+            let work = async {
+                let mut held = None;
+                while let Some(message) = asked.next().await {
+                    let answer = match message.map(|message| message.request) {
+                        // A request without a body, such as for the model list, ends here: there is nothing to scan.
+                        Ok(Some(Asked::RequestHeaders(headers))) => match kilobytes(&headers) {
+                            Some(size) => {
+                                held = Arc::clone(&room).acquire_many_owned(size).await.ok();
+                                Ok(Answer::RequestHeaders(HeadersResponse::default()))
+                            }
+                            None => Ok(unscanned("a request that is too long to scan")),
+                        },
+                        Ok(Some(Asked::RequestBody(body))) => {
+                            let turn = Arc::clone(&turns).acquire_owned().await;
+                            let (scan, held) = (Arc::clone(&scan), held.take());
+                            // It can't be stopped once it runs, so it keeps its turn and its room until it ends.
+                            let answer = spawn_blocking(move || {
+                                let _until_it_ends = (turn, held);
+                                answer(&scan, &body.body)
+                            });
+                            Ok(answer.await.unwrap_or_else(|_| end("a scan")))
+                        }
+                        Ok(_) => Err(Status::unimplemented("only requests")),
+                        // Most of all one that is longer than `LARGEST_MESSAGE`.
+                        Err(_) => Ok(unscanned("a request that can't be read")),
+                    };
+                    let last = !matches!(answer, Ok(Answer::RequestHeaders(_)));
+                    let answer = answer.map(|answer| made(|r: &mut ProcessingResponse| r.response = Some(answer)));
+                    if answers.send(answer).await.is_err() || last {
+                        break;
                     }
-                    _ => Err(Status::unimplemented("only requests")),
-                };
-                let last = answer.is_err();
-                let answer = answer.map(|answer| made(|r: &mut ProcessingResponse| r.response = Some(answer)));
-                if answers.send(answer).await.is_err() || last {
-                    break;
                 }
+            };
+            // Whoever hangs up while waiting gives its place and its room back.
+            tokio::select! {
+                () = work => {}
+                () = answers.closed() => {}
             }
         });
         Ok(Response::new(ReceiverStream::new(stream)))
     }
 }
 
+/// What a request takes while it waits, None if that is too much. One that doesn't say how long it is can be the longest.
+fn kilobytes(headers: &HttpHeaders) -> Option<u32> {
+    if headers.end_of_stream {
+        return Some(0);
+    }
+    let all = headers.headers.iter().flat_map(|headers| &headers.headers);
+    let length = all
+        .filter(|header| header.key.eq_ignore_ascii_case("content-length"))
+        .find_map(|header| {
+            let raw = std::str::from_utf8(&header.raw_value).ok()?;
+            raw.parse().or_else(|_| header.value.parse()).ok()
+        });
+    let length = length.unwrap_or(LARGEST_REQUEST);
+    (length <= LARGEST_REQUEST).then(|| u32::try_from(length.div_ceil(1024)).ok())?
+}
+
 /// The rules that find a secret in the request, which is JSON or JSON in zstd.
 fn rules(scan: &Scan, body: &[u8]) -> Result<BTreeSet<String>> {
+    if body.len() > LARGEST_REQUEST {
+        return Err(Fault::new("a request that is too long to scan"));
+    }
     if !body.starts_with(&ZSTD) {
         return scan.rules(body);
     }
@@ -127,9 +172,16 @@ fn answer(scan: &Scan, body: &[u8]) -> Answer {
     };
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     log("scan", json!({"bytes": body.len(), "ms": ms, "refused": refused}));
-    let Some(why) = refused else {
-        return Answer::RequestBody(BodyResponse::default());
-    };
+    refused.map_or_else(|| Answer::RequestBody(BodyResponse::default()), |why| refuse(&why))
+}
+
+/// Refuses a request whose body isn't here.
+fn unscanned(why: &str) -> Answer {
+    log("scan", json!({"refused": why}));
+    refuse(why)
+}
+
+fn refuse(why: &str) -> Answer {
     let error = json!({"error": {"type": "invalid_request_error", "message": format!("secret scan: {why}")}});
     Answer::ImmediateResponse(made(|r: &mut ImmediateResponse| {
         r.status = Some(made(|status: &mut HttpStatus| status.code = 400));
@@ -161,6 +213,14 @@ pub fn end(at: &str) -> ! {
 mod tests {
     use super::*;
     use crate::scan::tests::{SCAN, key};
+    use envoy_types::pb::envoy::{
+        config::core::v3::{HeaderMap, HeaderValue},
+        service::ext_proc::v3::{
+            HttpBody, external_processor_client::ExternalProcessorClient,
+            external_processor_server::ExternalProcessorServer,
+        },
+    };
+    use tonic::transport::{Server, server::TcpIncoming};
 
     #[test]
     fn a_secret_refuses_a_request_also_when_it_is_compressed() {
@@ -176,6 +236,63 @@ mod tests {
             };
             assert_eq!(refusal.status.unwrap().code, 400);
             assert!(!String::from_utf8_lossy(&refusal.body).contains("planted"));
+        }
+    }
+
+    fn asks(what: Asked) -> ProcessingRequest {
+        made(|asked: &mut ProcessingRequest| asked.request = Some(what))
+    }
+
+    fn headers(length: usize) -> ProcessingRequest {
+        let length = made(|h: &mut HeaderValue| {
+            (h.key, h.raw_value) = ("content-length".into(), length.to_string().into());
+        });
+        asks(Asked::RequestHeaders(made(|headers: &mut HttpHeaders| {
+            headers.headers = Some(made(|map: &mut HeaderMap| map.headers = vec![length]));
+        })))
+    }
+
+    #[tokio::test]
+    async fn a_request_too_long_to_read_is_refused_and_one_takes_room_only_while_it_is_here() {
+        let service = Service::new(Arc::clone(&SCAN));
+        let room = Arc::clone(&service.room);
+        let free = async |kilobytes: usize| {
+            let there = async {
+                while room.available_permits() != kilobytes {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            time::timeout(Duration::from_secs(20), there).await.unwrap();
+        };
+        let port = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = format!("http://{}", port.local_addr().unwrap());
+        let server = ExternalProcessorServer::new(service).max_decoding_message_size(LARGEST_MESSAGE);
+        tokio::spawn(Server::builder().add_service(server).serve_with_incoming(port));
+        let mut client = ExternalProcessorClient::connect(address)
+            .await
+            .unwrap()
+            .max_encoding_message_size(usize::MAX);
+        for (length, body, refused) in [
+            (LARGEST_REQUEST + 1, None, true),
+            (9000, Some(LARGEST_MESSAGE + 1), true),
+            (9000, Some(LARGEST_REQUEST + 1), true),
+            (9000, None, false),
+        ] {
+            let (ask, asked) = tokio::sync::mpsc::channel(2);
+            ask.send(headers(length)).await.unwrap();
+            let mut answers = client.process(ReceiverStream::new(asked)).await.unwrap().into_inner();
+            let mut last = answers.next().await.unwrap().unwrap().response;
+            if length == 9000 {
+                free(ROOM - 9).await;
+            }
+            if let Some(size) = body {
+                let body = made(|b: &mut HttpBody| b.body = vec![b' '; size]);
+                ask.send(asks(Asked::RequestBody(body))).await.unwrap();
+                last = answers.next().await.unwrap().unwrap().response;
+            }
+            assert_eq!(matches!(last, Some(Answer::ImmediateResponse(_))), refused);
+            drop((ask, answers));
+            free(ROOM).await;
         }
     }
 }
