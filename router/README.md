@@ -31,6 +31,6 @@ The program asks its own address about a made-up secret, and about words without
 
 It reads plain JSON and zstd, which Codex sends on a ChatGPT plan. Two requests at a time are read and scanned. Up to 62 more connections may wait here, with no more than 64 KB taken in of each; the rest stays in agentgateway. A connection has ten seconds to say what it wants, and a body ten seconds to come once it is its turn. With sixteen requests of 20 MB at once it took 0.4 GB, and agentgateway 0.7 GB. `KF_RULE_CACHE_DIR` keeps the compiled rules (about 6 MB), so that a start takes two seconds and not sixteen.
 
-Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
+Every krepis release has the program as a wheel, and `gateway-host.lock` to install it from. Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
 
 `rules/gitleaks.toml` is gitleaks' own file (MIT). To update it, put the file of a newer release in its place.
