@@ -601,15 +601,17 @@ def test_agent_write_is_idempotent_and_recovers_its_claim(folder: Path, config: 
     assert len(asked) == 1
 
 
-def test_agent_write_logs_the_bot_run_id_and_refuses_a_create_without_a_url(folder: Path, config: Path, capsys) -> None:
-    """A missing input run id comes from the bot; a create answer without a URL or number is not done."""
+def test_agent_write_logs_the_bot_run_id_and_accepts_a_create_answer_without_a_url(folder: Path, config: Path, capsys) -> None:
+    """A missing input run id comes from the bot; an ok answer without a URL is still done."""
     proposal = "write-0006"
     _write(folder, proposal, {"proposal": proposal, "repo": "example/tools",
                               "action": {"action": "issue-create", "title": "T", "body": "B"}})
     lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
                           ask=lambda r: {"outcome": "ok", "run_id": "run-bot"}, apply="apply")
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text()) == {
+        "proposal": proposal, "outcome": "done"}
     line = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert (line["outcome"], line["run_id"], line["reason"]) == ("failed", "run-bot", "bot_issue-create_no_url")
+    assert (line["outcome"], line["run_id"]) == ("done", "run-bot")
 
 
 def test_agent_write_proposal_must_match_its_file_and_a_16_hex_proposal_is_not_a_fire(folder: Path, config: Path) -> None:
@@ -642,21 +644,24 @@ def test_agent_write_whose_name_is_a_directory_fails_without_crashing(folder: Pa
 
 
 def test_agent_write_does_not_overwrite_a_run_outcome_with_the_same_16_hex_name(folder: Path, config: Path) -> None:
-    """A run outcome and a write outcome never share a file, and the write's outcome is still not a run row."""
+    """A run outcome and a write outcome never share a file; the run outcome stays and the write is not sent."""
     proposal = "b" * 16
     run_outcome = folder / f"outcome-{proposal}.json"
     run_outcome.write_text(json.dumps({"fire": proposal, "outcome": "applied"}))
     _write(folder, proposal, {"proposal": proposal, "repo": "example/tools",
                               "action": {"action": "issue-comment", "number": 12, "body": "Done."}})
-    lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
-                          ask=lambda r: {"outcome": "ok", "number": 12}, apply="apply")
+    asked = []
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "ok", "number": 12}, apply="apply")
+    assert asked == []
     assert json.loads(run_outcome.read_text()) == {"fire": proposal, "outcome": "applied"}
-    assert json.loads((folder / f"outcome-~{proposal}.json").read_text()) == {
-        "proposal": proposal, "outcome": "done", "url": "https://github.com/example/tools/issues/12"}
+    assert (folder / f"write-{proposal}.json").exists()
+    assert records[-1]["outcome"] == "failed"
+    assert records[-1]["reason"] == "lead_write_outcome_refused"
 
 
-def test_agent_write_refuses_a_routine_only_track_repository(folder: Path, config: Path) -> None:
-    """The bot's lead repositories are the API tracks, not a routine track that names the same owner."""
+def test_agent_write_accepts_a_routine_only_track_repository(folder: Path, config: Path) -> None:
+    """The bot's lead repositories are every track repository under its owner, including routine tracks."""
     config.write_text(json.dumps({"leads": {"tracks": [
         {"runner": "routine", "repo": "example/routine", "number": 3}]}}))
     proposal = "write-0008"
@@ -664,6 +669,139 @@ def test_agent_write_refuses_a_routine_only_track_repository(folder: Path, confi
                               "action": {"action": "issue-comment", "number": 3, "body": "No."}})
     asked = []
     lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
-                          ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
+                          ask=lambda r: asked.append(r) or {"outcome": "ok", "number": 3}, apply="apply")
+    assert asked == [{"action": "issue-comment", "repo": "routine", "number": 3, "body": "No."}]
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text()) == {
+        "proposal": proposal, "outcome": "done", "url": "https://github.com/example/routine/issues/3"}
+
+
+def test_agent_write_malformed_track_config_preserves_the_write(folder: Path, config: Path) -> None:
+    """A listed track missing its repo is a config error, not a repository refusal that consumes the write."""
+    config.write_text(json.dumps({"leads": {"tracks": [{"runner": "api", "number": 7}]}}))
+    proposal = "write-0010"
+    _write(folder, proposal, {"proposal": proposal, "repo": "example/tools",
+                              "action": {"action": "issue-comment", "number": 12, "body": "Done."}})
+    asked = []
+    with pytest.raises(lead_run.Refused, match="lead_config_refused"):
+        lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                              ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
     assert asked == []
-    assert json.loads((folder / f"outcome-{proposal}.json").read_text())["reason"] == "lead_repo_refused"
+    assert (folder / f"write-{proposal}.json").exists()
+    assert not (folder / f"outcome-{proposal}.json").exists()
+
+
+def test_agent_write_malformed_filename_is_reported_not_ignored(folder: Path, config: Path, capsys) -> None:
+    (folder / "write-.json").write_text("{}")
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: {"outcome": "ok"}, apply="apply")
+    assert (folder / "write-.json").exists()
+    assert records[-1]["outcome"] == "failed"
+    assert records[-1]["reason"] == lead_run.WRITE_NAME_REFUSED
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line["reason"] == lead_run.WRITE_NAME_REFUSED and line["proposal"] == ""
+
+
+def test_agent_write_invalid_or_unrelated_outcome_preserves_the_write(folder: Path, config: Path) -> None:
+    """A directory, link, malformed JSON or a run outcome is not the write's outcome and never consumes it."""
+    proposal = "write-0011"
+    outcome = folder / f"outcome-{proposal}.json"
+    outcome.mkdir()
+    _write(folder, proposal, {"proposal": proposal, "repo": "example/tools",
+                              "action": {"action": "issue-comment", "number": 12, "body": "Done."}})
+    asked = []
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
+    assert asked == []
+    assert (folder / f"write-{proposal}.json").exists()
+    assert records[-1]["reason"] == lead_run.WRITE_OUTCOME_REFUSED
+    outcome.rmdir()
+    outcome.write_text(json.dumps({"fire": "a" * 16, "outcome": "applied"}))
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
+    assert asked == [] and (folder / f"write-{proposal}.json").exists()
+    assert records[-1]["reason"] == lead_run.WRITE_OUTCOME_REFUSED
+
+
+def test_agent_write_incomplete_or_conflicting_action_is_refused_before_sending(folder: Path, config: Path) -> None:
+    for proposal, action in (
+        ("write-0012", {"action": "issue-comment", "body": "No number."}),
+        ("write-0013", {"kind": "comment", "action": "issue-create", "number": 12, "body": "Conflict."}),
+    ):
+        _write(folder, proposal, {"proposal": proposal, "repo": "example/tools", "action": action})
+    asked = []
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
+    assert asked == []
+    assert {r["proposal"]: r["reason"] for r in records} == {
+        "write-0012": "lead_result_refused", "write-0013": "lead_result_refused"}
+
+
+def test_agent_write_never_logs_rejected_input_or_bot_reason_text(folder: Path, config: Path, capsys) -> None:
+    for proposal, body in (
+        ("write-0014", {"proposal": "write-0014", "run_id": "SECRET RID", "repo": "example/tools",
+                        "action": {"action": "issue-comment", "number": 12, "body": "Done."}}),
+        ("write-0015", {"proposal": "write-0015", "run_id": "run-0015",
+                        "repo": "https://user:SECRET@github.com/example/tools",
+                        "action": {"action": "issue-comment", "number": 12, "body": "Done."}}),
+        ("write-0016", {"proposal": "write-0016", "run_id": "run-0016", "repo": "example/tools",
+                        "action": {"action": "issue-comment", "number": 12, "body": "Done."}}),
+    ):
+        _write(folder, proposal, body)
+    asked = []
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "refused", "reason": "SECRET reason"},
+                                    apply="apply")
+    assert len(asked) == 1 and asked[0]["repo"] == "tools"
+    assert {r["proposal"]: r["reason"] for r in records} == {
+        "write-0014": "lead_result_refused",
+        "write-0015": "lead_repo_refused",
+        "write-0016": "bot_issue-comment_refused",
+    }
+    captured = capsys.readouterr().out
+    assert "SECRET" not in captured
+    assert json.loads(captured.splitlines()[-1])["outcome"] == "failed"
+
+
+def test_agent_write_recovers_from_a_failed_outcome_write_without_resending(folder: Path, config: Path, monkeypatch) -> None:
+    proposal = "write-0017"
+    _write(folder, proposal, {"proposal": proposal, "repo": "example/tools",
+                              "action": {"action": "issue-comment", "number": 12, "body": "Done."}})
+    asked = []
+    original = lead_run._write_outcome
+    calls = [0]
+
+    def flaky(folder: int, proposal: str, result: dict[str, object]) -> None:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError("disk full")
+        original(folder, proposal, result)
+
+    monkeypatch.setattr(lead_run, "_write_outcome", flaky)
+    with pytest.raises(lead_run.Refused, match="lead_outcome_write_failed"):
+        lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                              ask=lambda r: asked.append(r) or {"outcome": "ok", "number": 12}, apply="apply")
+    assert len(asked) == 1
+    lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                          ask=lambda r: asked.append(r) or {"outcome": "ok", "number": 12}, apply="apply")
+    assert len(asked) == 1
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text()) == {
+        "proposal": proposal, "outcome": "done", "url": "https://github.com/example/tools/issues/12"}
+
+
+def test_agent_write_conflicting_markers_and_lost_send_do_not_send_twice(folder: Path, config: Path) -> None:
+    proposal = "write-0018"
+    body = {"proposal": proposal, "repo": "example/tools",
+            "action": {"action": "issue-comment", "number": 12, "body": "Done."}}
+    _write(folder, proposal, body)
+    (folder / f"claimed-write-{proposal}.json").write_text(json.dumps(body))
+    asked = []
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
+    assert asked == [] and records[-1]["reason"] == lead_run.WRITE_CONFLICT
+    (folder / f"write-{proposal}.json").unlink()
+    (folder / f"claimed-write-{proposal}.json").unlink()
+    (folder / f"sending-write-{proposal}.json").write_text(json.dumps(body))
+    records = lead_run.apply_writes(folder, AGENT, config_source=config, bot=BOT,
+                                    ask=lambda r: asked.append(r) or {"outcome": "ok"}, apply="apply")
+    assert asked == [] and records[-1]["reason"] == lead_run.WRITE_SEND_UNKNOWN
+    assert json.loads((folder / f"outcome-{proposal}.json").read_text())["reason"] == lead_run.WRITE_SEND_UNKNOWN
