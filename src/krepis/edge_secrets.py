@@ -216,15 +216,19 @@ class Config(StrictModel):
     @field_validator("consumers")
     @classmethod
     def _distinct(cls, value: tuple[Consumer, ...]) -> tuple[Consumer, ...]:
-        if len({consumer.name for consumer in value}) != len(value):
-            raise ValueError("a consumer name is listed twice")
-        return value
+        return _distinct_consumers(value)
 
     @model_validator(mode="after")
     def _a_limit_is_enforced(self) -> Config:
         if self.router_keys is None and any(consumer.key for consumer in self.consumers):
             raise ValueError("a consumer's key needs router_keys")
         return self
+
+
+def _distinct_consumers(value: tuple[Consumer, ...]) -> tuple[Consumer, ...]:
+    if len({consumer.name for consumer in value}) != len(value):
+        raise ValueError("a consumer name is listed twice")
+    return value
 
 
 def _guard(code: str, action: Callable[[], T], consumer: str | None = None) -> T:
@@ -564,7 +568,7 @@ def _load(path: Path) -> Config:
     config = _settings(path)
     if config.agents is None:
         return config
-    consumers = Config._distinct((*config.consumers, *_agents(config.agents)))
+    consumers = _distinct_consumers((*config.consumers, *_agents(config.agents)))
     return config.model_copy(update={"consumers": consumers})
 
 
