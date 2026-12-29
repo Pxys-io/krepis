@@ -130,12 +130,13 @@ tags = ["aws", "fleet-custom"]
 # Two of gitleaks' own rules, without their groups
 # ------------------------------------------------------------------
 # In gitleaks 8.30.1 the first group of these two is not the secret, but a few characters in it.
-# A rule here with the same id replaces gitleaks' own.
+# A rule here with the same id replaces what it names in gitleaks' own rule, and keeps the rest.
 [[rules]]
 id = "jwt-base64"
 description = "Base64-encoded JSON Web Token"
 regex = '''\bZXlK(?:aGJHY2lPaU|aGNIVWlPaU|aGNIWWlPaU|aGRXUWlPaU|aU5qUWlP|amNtbDBJanBi|amRIa2lPaU|bGNHc2lPbn|bGJtTWlPaU|cWEzVWlPaU|cWQyc2lPb|cGMzTWlPaU|cGRpSTZJ|cmFXUWlP|clpYbGZiM0J6SWpwY|cmRIa2lPaUp|dWIyNWpaU0k2|d01tTWlP|d01uTWlPaU|d2NIUWlPaU|emRXSWlPaU|emRuUWlP|MFlXY2lPaU|MGVYQWlPaUp|MWNtd2l|MWMyVWlPaUp|MlpYSWlPaU|MlpYSnphVzl1SWpv|NElqb2|NE5XTWlP|NE5YUWlPaU|NE5YUWpVekkxTmlJNkl|NE5YVWlPaU|NmFYQWlPaU)[a-zA-Z0-9\/\\_+\-\r\n]{40,}={0,2}'''
-entropy = 2
+# gitleaks' own 2 was measured on that group, which always has more. A whole secret can have less. Left out, or 0, it stays 2.
+entropy = 0.01
 keywords = ["zxlk"]
 
 [[rules]]
