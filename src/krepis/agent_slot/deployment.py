@@ -20,8 +20,7 @@ from pydantic import (
 from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
-from .context import (Layout, local_config_defaults, local_manifest_defaults, manifest_with_defaults,
-                      mapping, missing_shared_defaults, product_folder, text, with_defaults)
+from .context import Layout, mapping, text, with_defaults
 from .lead import check_timer as lead_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
@@ -111,16 +110,7 @@ class Deployment(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
-        document = deployment_document(path)
-        deployment = cls.model_validate(document)
-        missing = missing_shared_defaults(path, document, deployment.layout)
-        if missing:
-            raise ValueError("shared defaults present in git are missing from the release: " + ", ".join(missing))
-        product = product_folder(document)
-        if product is not None:
-            _ = local_manifest_defaults(path, product, deployment.layout)
-            _ = local_config_defaults(path, product, deployment.layout)
-        return deployment
+        return cls.model_validate(deployment_document(path))
 
 
 def _normal(path: str) -> PurePosixPath:
@@ -144,7 +134,6 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     the one its `live` block backs up and watches. Two homes for one path drift apart silently: a backup or a
     health check then reads a file nobody writes, and still reports a sound result."""
     folder = PurePosixPath(deployment.deploy.source.config).parent
-    product = folder.as_posix()
 
     def local(relative: str) -> Path:
         return config.parent / PurePosixPath(relative).relative_to(folder)
@@ -152,16 +141,10 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     refusals: list[str] = []
     for name, agent in sorted(deployment.live.items()):
         try:
-            file_defaults, _ = local_manifest_defaults(config, product, deployment.layout)
-            manifest = manifest_with_defaults(
-                deployment.layout, file_defaults,
-                mapping(yaml_document(local(deployment.layout.manifest(name)).read_text(encoding="utf-8")),
-                        "agent.yaml"), name)
-            config_path = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
-            config_defaults, _ = local_config_defaults(config, product, deployment.layout, config_path)
-            own = mapping(json_document(local(config_path).read_text(encoding="utf-8")), "agent config")
-            if config_defaults:
-                own = with_defaults(config_defaults, own, name)
+            manifest = with_defaults(deployment.layout.manifest_defaults, mapping(yaml_document(
+                local(deployment.layout.manifest(name)).read_text(encoding="utf-8")), "agent.yaml"), name)
+            own = mapping(json_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot"))
+                                        .read_text(encoding="utf-8")), "agent config")
         except (OSError, ValueError, yaml.YAMLError) as error:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue

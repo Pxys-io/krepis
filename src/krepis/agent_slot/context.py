@@ -6,15 +6,13 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Callable
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import NamedTuple, cast
 
-import yaml
 from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from krepis.strict_config import json_document, yaml_document
+from krepis.strict_config import yaml_document
 
 from .agent_folder import is_rows
 
@@ -37,29 +35,6 @@ class Layout:
 
     def manifest(self, agent: str) -> str:
         return "/".join(part for part in (self.agents_dir, agent, "agent.yaml") if part != ".")
-
-    def _defaults_paths(self, name: str) -> tuple[str, ...]:
-        """`name` beside the agents folder, and inside it when a deployment keeps it there."""
-        paths: list[str] = []
-        for path in (PurePosixPath(self.agents_dir).parent / name, PurePosixPath(self.agents_dir) / name):
-            value = path.as_posix()
-            if value != "." and value not in paths:
-                paths.append(value)
-        return tuple(paths)
-
-    def manifest_defaults_paths(self) -> tuple[str, ...]:
-        """The optional `agent_defaults` file(s) shared by every agent manifest."""
-        return tuple(path for name in ("agent_defaults.yaml", "agent_defaults.yml", "agent_defaults")
-                     for path in self._defaults_paths(name))
-
-    def config_defaults_paths(self, config_path: str | None = None) -> tuple[str, ...]:
-        """The optional `agens-defaults.json` shared by every agent config, and one beside this agent's config."""
-        paths = list(self._defaults_paths("agens-defaults.json"))
-        if config_path:
-            path = (PurePosixPath(config_path).parent / "agens-defaults.json").as_posix()
-            if path != "." and path not in paths:
-                paths.append(path)
-        return tuple(paths)
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
@@ -85,13 +60,7 @@ def named(value: object, agent: str) -> object:
         return (value.replace("{agent}", agent).replace("{Agent}", agent.replace("-", " ").title())
                 .replace("{AGENT}", agent.replace("-", "_").upper()))
     if isinstance(value, dict):
-        filled: dict[object, object] = {}
-        for key, item in cast(dict[object, object], value).items():
-            name = named(key, agent)
-            if name in filled:
-                raise ValueError("a mapping repeats a key after filling in the agent name")
-            filled[name] = named(item, agent)
-        return filled
+        return {named(key, agent): named(item, agent) for key, item in cast(dict[object, object], value).items()}
     if isinstance(value, list):
         return [named(item, agent) for item in cast(list[object], value)]
     return value
@@ -110,33 +79,6 @@ def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str)
     """One agent's settings: `shared` with its name filled in, then its `own`. Mappings merge, a list follows
     the shared list, and any other own value replaces the shared one."""
     return cast(dict[str, object], _merged(named(shared, agent), own))
-
-
-def _without_secrets(value: object) -> object:
-    if isinstance(value, dict):
-        return {key: _without_secrets(item) for key, item in cast(dict[object, object], value).items()
-                if key != "secrets"}
-    if isinstance(value, list):
-        return [_without_secrets(item) for item in cast(list[object], value)]
-    return value
-
-
-def manifest_with_defaults(layout: Layout, file_defaults: dict[str, object], own: dict[str, object],
-                           agent: str) -> dict[str, object]:
-    """One agent's manifest: the shared file defaults with its name filled in and no secrets, under any the
-    deployment file names itself, then the agent's own file."""
-    file_shared = cast(dict[str, object], _without_secrets(named(file_defaults, agent))) if file_defaults else {}
-    shared = cast(dict[str, object], _merged(file_shared, layout.manifest_defaults)) if file_shared \
-        else layout.manifest_defaults
-    return cast(dict[str, object], _merged(named(shared, agent), own))
-
-
-def manifest_defaults_document(body: bytes, where: str) -> dict[str, object]:
-    return mapping(yaml_document(body.decode()), where)
-
-
-def config_defaults_document(body: bytes, where: str) -> dict[str, object]:
-    return mapping(json_document(body.decode()), where)
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -178,168 +120,6 @@ def show(repo: Path, commit: str, path: str) -> bytes:
     return body
 
 
-def optional_show(repo: Path, commit: str, path: str) -> bytes | None:
-    """`show`, or None when the optional shared defaults file is not in the commit. A failure to read an
-    existing object is raised, never read as absence."""
-    if not COMMIT.fullmatch(commit):
-        raise ValueError("a full 40-hex commit is required")
-    if not git(repo, "ls-tree", "-z", commit, "--", relative(path)):
-        return None
-    return show(repo, commit, path)
-
-
-def _file_defaults_git(repo: Path, commit: str, paths: tuple[str, ...],
-                       loader: Callable[[bytes, str], dict[str, object]]) -> tuple[dict[str, object], bool]:
-    resolve(repo, commit)
-    for path in paths:
-        body = optional_show(repo, commit, path)
-        if body is not None:
-            defaults = loader(body, path)
-            return defaults, bool(defaults)
-    return {}, False
-
-
-def product_folder(document: dict[str, object]) -> str | None:
-    """The product's folder in its checkout, from `deploy.source.config`."""
-    deploy = document.get("deploy")
-    source = cast(dict[str, object], deploy).get("source") if isinstance(deploy, dict) else None
-    configured = cast(dict[str, object], source).get("config") if isinstance(source, dict) else None
-    if not isinstance(configured, str) or not configured:
-        return None
-    return PurePosixPath(configured).parent.as_posix()
-
-
-def _local_candidate_paths(config_path: Path, product: str, candidate: str) -> tuple[Path, ...]:
-    root = config_path.absolute().parent
-    product_path = PurePosixPath(product)
-    candidate_path = PurePosixPath(candidate)
-    if product_path.as_posix() in ("", "."):
-        relative_path = candidate_path
-    else:
-        try:
-            relative_path = candidate_path.relative_to(product_path)
-        except ValueError:
-            return ()
-    if not relative_path.parts:
-        return ()
-    return (root / Path(*relative_path.parts),)
-
-
-def local_defaults(config_path: Path, product: str, candidates: tuple[str, ...],
-                   loader: Callable[[bytes, str], dict[str, object]], *, skip: str | None = None
-                   ) -> tuple[dict[str, object], bool]:
-    """The first optional shared defaults file in the release or checkout beside *config_path*."""
-    config_path = config_path.absolute()
-    for candidate in candidates:
-        if candidate == skip:
-            continue
-        for path in _local_candidate_paths(config_path, product, candidate):
-            if path.is_file():
-                defaults = loader(path.read_bytes(), candidate)
-                return defaults, bool(defaults)
-    return {}, False
-
-
-def local_manifest_defaults(config_path: Path, product: str, layout: Layout) -> tuple[dict[str, object], bool]:
-    return local_defaults(config_path, product, layout.manifest_defaults_paths(), manifest_defaults_document)
-
-
-def local_config_defaults(config_path: Path, product: str, layout: Layout,
-                          config_relative: str | None = None) -> tuple[dict[str, object], bool]:
-    return local_defaults(config_path, product, layout.config_defaults_paths(config_relative),
-                          config_defaults_document, skip=config_relative)
-
-
-def _git_root(path: Path) -> Path | None:
-    if not path.is_dir():
-        return None
-    try:
-        result = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], check=False,
-                                capture_output=True, timeout=120, env={**os.environ, "LC_ALL": "C"})
-    except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError(f"git repository lookup failed: {type(error).__name__}") from error
-    if result.returncode != 0:
-        if result.returncode == 128 and b"not a git repository" in result.stderr.lower():
-            return None
-        raise ValueError(f"git repository lookup exited {result.returncode}")
-    root = result.stdout.decode(errors="replace").strip()
-    if not root:
-        raise ValueError("git repository lookup returned no root")
-    return Path(root)
-
-
-def _git_head(root: Path) -> str:
-    try:
-        result = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
-                                check=False, capture_output=True, timeout=120,
-                                env={**os.environ, "LC_ALL": "C"})
-    except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError(f"git HEAD lookup failed: {type(error).__name__}") from error
-    if result.returncode != 0:
-        raise ValueError(f"git HEAD lookup exited {result.returncode}")
-    commit = result.stdout.decode().strip()
-    if not COMMIT.fullmatch(commit):
-        raise ValueError("git HEAD is not a full commit")
-    return commit
-
-
-def _deployment_git_roots(config_path: Path, document: dict[str, object]) -> list[Path]:
-    roots: list[Path] = []
-
-    def add(path: Path) -> None:
-        root = _git_root(path)
-        if root is not None and root not in roots:
-            roots.append(root)
-
-    add(config_path.absolute().parent)
-    deploy = document.get("deploy")
-    root_value = cast(dict[str, object], deploy).get("root") if isinstance(deploy, dict) else None
-    if isinstance(root_value, str) and root_value:
-        add(Path(root_value) / "source")
-        add(Path(root_value))
-    return roots
-
-
-def _first_shared(repo: Path, commit: str, candidates: tuple[str, ...]) -> str | None:
-    for candidate in candidates:
-        if optional_show(repo, commit, candidate) is not None:
-            return candidate
-    return None
-
-
-def missing_shared_defaults(config_path: Path, document: dict[str, object], layout: Layout) -> list[str]:
-    """Shared files present in the source commit but absent from this release product folder."""
-    product = product_folder(document)
-    if product is None:
-        return []
-    missing: list[str] = []
-    seen: set[str] = set()
-
-    def require(candidate: str | None) -> None:
-        if candidate is None or candidate in seen:
-            return
-        seen.add(candidate)
-        if not any(path.is_file() for path in _local_candidate_paths(config_path, product, candidate)):
-            missing.append(candidate)
-
-    roots = _deployment_git_roots(config_path, document)
-    live = document.get("live")
-    agents = tuple(str(name) for name in cast(dict[object, object], live)) if isinstance(live, dict) else ()
-    for root in roots:
-        commit = _git_head(root)
-        require(_first_shared(root, commit, layout.manifest_defaults_paths()))
-        require(_first_shared(root, commit, layout.config_defaults_paths()))
-        for agent in agents:
-            if optional_show(root, commit, layout.manifest(agent)) is None:
-                continue
-            _, manifest, _ = _manifest_parts(root, commit, agent, layout)
-            agent_config = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
-            candidates = tuple(candidate for candidate in layout.config_defaults_paths(agent_config)
-                               if candidate != relative(agent_config))
-            require(_first_shared(root, commit, candidates))
-    return missing
-
-
 #: The live unit's template (`live.quadlet`). It is part of every release id, so a krepis release that
 #: changes the unit's text is benched and promoted again on its own, with no input changed. Bump it
 #: with any change to that text: `test_live_unit_text_is_pinned_to_its_template_identity` fails until then.
@@ -352,8 +132,7 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
     return hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _manifest_parts(repo: Path, commit: str, agent: str,
-                    layout: Layout) -> tuple[bytes, dict[str, object], bool]:
+def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
     if not AGENT.fullmatch(agent):
         raise ValueError(f"agent name {agent!r} refused")
     path = layout.manifest(agent)
@@ -361,29 +140,7 @@ def _manifest_parts(repo: Path, commit: str, agent: str,
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
-    file_defaults, applied = _file_defaults_git(repo, commit, layout.manifest_defaults_paths(),
-                                                manifest_defaults_document)
-    return raw, manifest_with_defaults(layout, file_defaults, doc, agent), applied
-
-
-def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
-    raw, doc, _ = _manifest_parts(repo, commit, agent, layout)
-    return raw, doc
-
-
-def _config_parts(repo: Path, commit: str, path: str, layout: Layout,
-                  agent: str) -> tuple[bytes, dict[str, object], bool]:
-    raw = show(repo, commit, path)
-    own = mapping(json_document(raw.decode()), path)
-    candidates = tuple(candidate for candidate in layout.config_defaults_paths(path) if candidate != relative(path))
-    file_defaults, applied = _file_defaults_git(repo, commit, candidates, config_defaults_document)
-    if not file_defaults:
-        return raw, own, False
-    return raw, with_defaults(file_defaults, own, agent), applied
-
-
-def config_document(repo: Path, commit: str, path: str, layout: Layout, agent: str) -> dict[str, object]:
-    return _config_parts(repo, commit, path, layout, agent)[1]
+    return raw, with_defaults(layout.manifest_defaults, doc, agent)
 
 
 def policies_paths(doc: dict[str, object]) -> list[str]:
@@ -476,16 +233,9 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
     configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
-    _, doc, _ = _manifest_parts(repo, commit, agent, layout)
+    raw, doc = manifest_document(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
-    config_path = text(slot, "config", "slot")
-    _, config, _ = _config_parts(repo, commit, config_path, layout, agent)
-    # Inputs are hashed in their merged, canonical form, so formatting in the agent's own files and moving
-    # shared settings into defaults produce the same bytes and release id.
-    own = {
-        "agent.yaml": yaml.safe_dump(doc, sort_keys=True).encode(),
-        "config.json": json.dumps(config, sort_keys=True).encode(),
-    }
+    own = {"agent.yaml": raw, "config.json": show(repo, commit, text(slot, "config", "slot"))}
     if layout.manifest_defaults:
         own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()
     if not role.strip():
