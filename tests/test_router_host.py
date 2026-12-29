@@ -481,7 +481,7 @@ def test_the_router_signs_itself_in_and_says_whether_it_can(
 
 
 def test_a_provider_that_hangs_holds_up_the_router_only_briefly(monkeypatch: pytest.MonkeyPatch) -> None:
-    router, hangs = identity.Identity(SignIn(address="https://example.com", params={})), threading.Event()
+    router, hangs = identity.Identity(SignIn(address="https://example.com/v1", params={})), threading.Event()
     monkeypatch.setattr(router, "sign_in", hangs.wait)
     monkeypatch.setattr(identity, "START_S", 0.1)
     monkeypatch.setattr(identity, "EVERY_S", 3600)

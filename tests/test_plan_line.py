@@ -109,7 +109,7 @@ def test_the_model_list_says_it_to_a_caller_that_was_let_in(
 
     now = START + timedelta(hours=2)
     monkeypatch.setattr(request_scan, "LINE", _line(tmp_path, Store(_record(1, written=now)), now))
-    monkeypatch.setattr(request_scan, "IDENTITY", Identity(SignIn(address="https://example.com", params={})))
+    monkeypatch.setattr(request_scan, "IDENTITY", Identity(SignIn(address="https://example.com/v1", params={})))
     sent: list[Any] = []
 
     async def app(_scope: object, _receive: object, send: Any) -> None:
