@@ -33,7 +33,7 @@ SELECT count(*) FROM gone"""
 
 
 class Unmeasured(Exception):
-    """The router's table holds no call: that proves nothing."""
+    """What was read proves nothing, or not all of it could be read. Our own words, so the check shows them."""
 
 
 class Cursor(Protocol):
