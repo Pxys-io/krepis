@@ -228,8 +228,7 @@ def read_latest(s3: slot.ObjectStore, settings: Settings, check: str) -> dict[st
         response = s3.get_object(Bucket=settings.bucket, Key=f"{settings.check_path(check)}/latest.json")
         body = cast(BinaryIO, response["Body"])
         try:
-            raw = body.read()
-            record = cast(object, json.loads(raw.decode() if isinstance(raw, bytes) else raw))
+            record = cast(object, json.loads(body.read().decode()))
         finally:
             body.close()
     except Exception:  # noqa: BLE001 - no record, no access or malformed: the job must run, not skip

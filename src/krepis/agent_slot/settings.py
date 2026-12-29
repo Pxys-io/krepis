@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints,
                       field_validator, model_validator)
@@ -323,12 +323,13 @@ class LiveSettings(StrictModel):
         if not isinstance(value, dict):
             return value
         entries: dict[object, object] = {}
-        for name, raw in value.items():
+        for name, raw in cast(dict[object, object], value).items():
             if isinstance(raw, dict):
-                entry = dict(raw)
+                entry = dict(cast(dict[object, object], raw))
                 entry.setdefault("rows", None)
-                if isinstance(entry.get("run_when"), dict):
-                    condition = dict(entry["run_when"])
+                run_when = entry.get("run_when")
+                if isinstance(run_when, dict):
+                    condition = dict(cast(dict[object, object], run_when))
                     condition.setdefault("has_findings", True)
                     entry["run_when"] = condition
                 entry.setdefault("run_when", None)
