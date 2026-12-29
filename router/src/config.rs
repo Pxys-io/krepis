@@ -1,8 +1,9 @@
 //! What an operator says about one router. No secret is in it, only where each is kept. A path in it that isn't absolute
 //! starts at its own folder.
 
-use serde::Deserialize;
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, net::SocketAddr, ops::Deref, path::PathBuf};
+use ureq::http::Uri;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,20 +28,88 @@ pub struct Config {
     pub plans: BTreeMap<String, Plan>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Provider {
-    pub address: String,
-    pub kind: Kind,
-    /// The parameter with its key. With `sign_in` there is none.
-    pub key: Option<String>,
-    pub sign_in: Option<SignIn>,
+/// Where credentials are sent to: nowhere over an open line, except on this host itself.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct Address(String);
+
+impl TryFrom<String> for Address {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let safe = text.parse::<Uri>().is_ok_and(|uri| match uri.scheme_str() {
+            Some("https") => uri.host().is_some_and(|host| !host.is_empty()),
+            Some("http") => uri.host() == Some("127.0.0.1"),
+            _ => false,
+        });
+        if safe {
+            Ok(Self(text))
+        } else {
+            Err("an address has to begin with https://")
+        }
+    }
 }
 
-impl Provider {
-    /// The parameter that it can't be used without.
-    pub fn parameter(&self) -> Option<&String> {
-        self.key.as_ref().or(self.sign_in.as_ref().map(|with| &with.ids))
+impl Deref for Address {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "Given")]
+pub struct Provider {
+    pub address: Address,
+    pub kind: Kind,
+    pub credential: Credential,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Given {
+    address: Address,
+    kind: Kind,
+    credential: Credential,
+}
+
+impl TryFrom<Given> for Provider {
+    type Error = &'static str;
+
+    fn try_from(given: Given) -> Result<Self, Self::Error> {
+        let Given {
+            address,
+            kind,
+            credential,
+        } = given;
+        if kind != Kind::Anthropic && matches!(credential, Credential::SignIn(_)) {
+            return Err("only Anthropic takes a sign_in");
+        }
+        Ok(Self {
+            address,
+            kind,
+            credential,
+        })
+    }
+}
+
+/// What the provider takes from us.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Credential {
+    /// The parameter with its key.
+    Key(String),
+    SignIn(SignIn),
+}
+
+impl Credential {
+    /// The parameter that the provider can't be used without.
+    pub fn parameter(&self) -> &String {
+        match self {
+            Self::Key(name) => name,
+            Self::SignIn(with) => &with.ids,
+        }
     }
 }
 
@@ -56,7 +125,7 @@ pub enum Kind {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignIn {
-    pub address: String,
+    pub address: Address,
     pub audience: String,
     /// The parameter with the ids that the exchange needs, as JSON.
     pub ids: String,
@@ -66,7 +135,7 @@ pub struct SignIn {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
-    pub address: String,
+    pub address: Address,
     pub kind: Kind,
     /// The keywords of the model list that the plan has.
     pub keywords: Vec<String>,
@@ -116,5 +185,44 @@ impl Usage {
             && self.hours <= 168.0
             && 0.0 < self.session_hours
             && self.session_hours <= 168.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_credential_goes_over_an_open_line_and_each_provider_has_one() {
+        let provider = |address: &str, kind: &str, credential: &str| {
+            let text = format!("address = '{address}'\nkind = '{kind}'\ncredential = {{{credential}}}");
+            toml::from_str::<Provider>(&text).is_ok()
+        };
+        let (key, sign_in) = (
+            "key = 'a'",
+            "sign_in = {address = 'https://a.example', audience = 'a', ids = 'a'}",
+        );
+        assert!(provider("https://a.example/v1", "openai", key) && provider("http://127.0.0.1:1", "openai", key));
+        assert!(provider("https://a.example", "anthropic", sign_in));
+        for address in [
+            "http://a.example",
+            "http://127.0.0.1@a.example",
+            "a.example",
+            "https://",
+        ] {
+            assert!(!provider(address, "openai", key), "{address}");
+        }
+        for (kind, credential) in [
+            ("anthropic", ""),
+            ("anthropic", &*format!("{key}, {sign_in}")),
+            ("openai", sign_in),
+        ] {
+            assert!(!provider("https://a.example", kind, credential), "{credential}");
+        }
+        assert!(!provider(
+            "https://a.example",
+            "anthropic",
+            &sign_in.replace("https", "http")
+        ));
     }
 }

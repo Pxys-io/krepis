@@ -2,7 +2,7 @@
 //! that is whole or isn't there.
 
 use crate::{
-    config::{Config, Kind, Plan, Provider},
+    config::{Address, Config, Credential, Kind, Plan},
     fault::{Fault, Result, Told},
     scan::LARGEST_REQUEST,
 };
@@ -22,6 +22,9 @@ pub const USAGE_HEADER: &str = "krepis-plan-usage";
 pub const CALLER_HEADER: &str = "krepis-caller";
 pub const PLAN_HEADER: &str = "krepis-plan";
 
+/// What a keyword's name ends with when a plan serves it.
+const PLAN_MODEL: &str = "-plan";
+
 /// The part of the model list that the gateway needs.
 #[derive(Deserialize)]
 pub struct List {
@@ -33,17 +36,41 @@ pub struct List {
 #[derive(Deserialize)]
 struct Row {
     id: String,
+    name: String,
     model: String,
-    status: String,
+    status: Status,
     upstream_host: Option<String>,
     #[serde(default)]
     chaos_probe: bool,
     #[serde(default)]
     params: Map<String, Value>,
-    thinking: Option<Value>,
+    thinking: Option<Thinking>,
     #[serde(flatten)]
     price: Price,
     long_prompt: Option<LongPrompt>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Active,
+    Deprecated,
+    Unavailable,
+    Pending,
+}
+
+/// The list says `unknown` until someone has confirmed the levels.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Thinking {
+    Unknown(Unknown),
+    Levels { levels: Vec<String> },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Unknown {
+    Unknown,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +100,7 @@ struct Keyword {
 #[derive(Deserialize)]
 struct Version {
     model: String,
+    offered_as: String,
     until: Option<Value>,
 }
 
@@ -81,13 +109,67 @@ impl List {
     pub fn read(text: &str) -> Result<Self> {
         let list: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).told("the model list")?;
         let list = merged(serde_json::to_value(list).told("the model list")?);
-        serde_json::from_value(list).told("the model list has a field that is missing or of another kind")
+        let list: Self =
+            serde_json::from_value(list).told("the model list has a field that is missing or of another kind")?;
+        list.check()?;
+        Ok(list)
     }
 
-    /// The version of a keyword that runs now, as its maker names it.
-    fn version(&self, keyword: &str) -> Option<&str> {
-        let mut versions = self.keywords.get(keyword)?.versions.iter();
-        versions.find(|v| v.until.is_none()).map(|v| maker_name(&v.model))
+    /// What `krepis.model_registry` asks of a list, as far as the gateway depends on it.
+    fn check(&self) -> Result<()> {
+        let mut rows = BTreeMap::new();
+        for (number, row) in self.models.iter().enumerate() {
+            if rows.insert(&row.id, row).is_some() {
+                return Err(Fault::new(format!("model {}: another has its id", number + 1)));
+            }
+        }
+        if rows.is_empty() || self.model_groups.is_empty() {
+            return Err(Fault::new("the model list has no models or no groups"));
+        }
+        for (number, (name, members)) in self.model_groups.iter().enumerate() {
+            let once: BTreeSet<_> = members.iter().collect();
+            let known = members.iter().all(|m| rows.contains_key(m));
+            let in_service = members
+                .iter()
+                .any(|m| rows.get(m).is_some_and(|row| row.status == Status::Active));
+            if once.len() != members.len() || !known || !in_service || rows.contains_key(name) {
+                let what = "it has a model twice, an unknown one, none in service, or a model's name";
+                return Err(Fault::new(format!("model group {}: {what}", number + 1)));
+            }
+        }
+        for (number, (name, keyword)) in self.keywords.iter().enumerate() {
+            let runs = keyword.versions.first().filter(|first| {
+                let row = rows
+                    .get(name)
+                    .filter(|row| [Status::Active, Status::Unavailable].contains(&row.status));
+                row.is_some_and(|row| row.model == first.model)
+            });
+            let current = keyword
+                .versions
+                .iter()
+                .filter(|version| version.until.is_none())
+                .count();
+            if current != 1 || runs.is_none_or(|first| first.until.is_some()) {
+                let what = "its first version has to be the only one that runs, and the one of the model of its name";
+                return Err(Fault::new(format!("keyword {}: {what}", number + 1)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The version of a keyword that runs now.
+    fn version(&self, keyword: &str) -> Option<&Version> {
+        self.keywords.get(keyword)?.versions.first()
+    }
+
+    /// What a program reads of a model in the router's list. A name that stays while the version changes is one that a person
+    /// may choose, so only that has a description, which is the version.
+    fn offer(&self, id: &str, name: &str, mode: &str) -> Value {
+        let mut out = json!({"id": id, "object": "model", "display_name": name, "mode": mode});
+        if let Some(version) = self.version(id.strip_suffix(PLAN_MODEL).unwrap_or(id)) {
+            out["description"] = version.offered_as.rsplit('/').next().into();
+        }
+        out
     }
 }
 
@@ -124,46 +206,46 @@ pub fn token_file(directory: &Path, host: &str) -> String {
 
 /// `secrets` by the name of their parameter. A caller without one is not let in, and a provider without one serves nothing.
 pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) -> Result<Value> {
-    let (mut models, offered) = plan_models(config, list)?;
+    let (mut models, mut offered, versions) = plan_models(config, list)?;
     let mut prices = Map::new();
     let mut served = BTreeSet::new();
-    let mut active = BTreeSet::new();
     for (number, row) in list.models.iter().enumerate() {
         let fault = |what: &str| Fault::new(format!("model {}: {what}", number + 1));
-        if row.status != "active" {
-            continue;
-        }
-        if !active.insert(&row.id) {
-            return Err(fault("another has its id"));
-        }
-        if row.chaos_probe {
+        if row.status != Status::Active || row.chaos_probe {
             continue;
         }
         let host = row.upstream_host.as_ref().ok_or_else(|| fault("no upstream_host"))?;
         let provider = config.providers.get(host).ok_or_else(|| fault("no provider"))?;
-        let Some(secret) = provider.parameter().and_then(|name| secrets.get(name)) else {
+        let Some(secret) = secrets.get(provider.credential.parameter()) else {
             continue;
         };
-        models.push(model_by_key(config, row, host, provider, secret));
+        let auth = match &provider.credential {
+            Credential::Key(_) => Auth::Key(secret),
+            Credential::SignIn(_) => Auth::File(token_file(&config.directory, host)),
+        };
+        models.push(model_by_key(row, provider.kind, &provider.address, auth));
+        // Some of OpenAI's models use tools only over its Responses API, so a program has to know.
+        let mode = if maker_name(&row.model) == row.model {
+            "chat"
+        } else {
+            "responses"
+        };
+        offered.push(list.offer(&row.id, &row.name, mode));
         served.insert(&row.id);
         let of_kind = prices
             .entry(catalog(provider.kind))
             .or_insert_with(|| json!({"models": {}}));
         of_kind["models"][maker_name(&row.model)] = price(row, provider.kind);
     }
-    let known: BTreeSet<_> = list.models.iter().map(|row| &row.id).collect();
     let mut groups = Vec::new();
-    for (number, (name, members)) in list.model_groups.iter().enumerate() {
-        if !members.iter().all(|m| known.contains(m)) || !members.iter().any(|m| active.contains(m)) {
-            let what = "it names an unknown model, or none in service";
-            return Err(Fault::new(format!("model group {}: {what}", number + 1)));
-        }
+    for (name, members) in &list.model_groups {
         let served = members.iter().filter(|m| served.contains(m)).enumerate();
         let targets: Vec<_> = served
             .map(|(order, m)| json!({"model": m, "priority": order}))
             .collect();
         if !targets.is_empty() {
             groups.push(json!({"name": name, "routing": {"failover": {"targets": targets}}}));
+            offered.push(list.offer(name, name, "chat"));
         }
     }
     let mut out: Value = serde_json::to_value(&config.agentgateway).told("agentgateway")?;
@@ -190,27 +272,30 @@ pub fn render(config: &Config, list: &List, secrets: &BTreeMap<String, String>) 
             "includeRequestHeaders": told,
             "includeRequestBody": {"maxRequestBytes": LARGEST_REQUEST}, "policies": {"http": {"requestTimeout": "5m"}},
             "failureMode": {"denyWithStatus": 503}},
-        "transformations": {"response": {"set": {
-            USAGE_HEADER: on_the_list(&format!(r#"request.headers["{USAGE_HEADER}"]"#)),
-            "krepis-plan-models": on_the_list(&Value::from(Value::Object(offered).to_string()).to_string()),
-        }}},
     });
     let plans = config.plans.values().filter(|plan| plan.kind == Kind::Openai);
-    let lists: Result<Vec<_>> = plans.map(|plan| codex_list(plan, &policies)).collect();
-    object.insert("routes".into(), lists?.into());
+    let mut lists: Vec<_> = plans.map(|plan| codex_list(plan, &policies)).collect::<Result<_>>()?;
+    lists.push(own_list("/v1/models", offered, &policies));
+    lists.push(own_list("/v1/model/info", versions, &policies));
+    object.insert("routes".into(), lists.into());
     let llm = json!({"models": models, "virtualModels": groups, "policies": policies});
     object.insert("llm".into(), llm);
     Ok(out)
 }
 
-/// A header on the model list only, which a program reads before it starts.
-fn on_the_list(value: &str) -> String {
-    format!(r#"request.path.endsWith("/v1/models") ? {value} : null"#)
+/// The list that a program reads before it starts. agentgateway's own has only ids, and none of a plan's models.
+fn own_list(path: &str, rows: Vec<Value>, policies: &Value) -> Value {
+    json!({"gateways": ["default"], "matches": [{"path": {"exact": path}, "method": "GET"}],
+        "policies": {"apiKey": policies["apiKey"], "extAuthz": policies["extAuthz"],
+            "directResponse": {"status": 200, "body": json!({"object": "list", "data": rows}).to_string()},
+            "transformations": {"response": {"set": {"content-type": r#""application/json""#,
+                USAGE_HEADER: format!(r#"request.headers["{USAGE_HEADER}"]"#)}}}}})
 }
 
-/// The models of the plans, and what each plan has by keyword.
-fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Map<String, Value>)> {
-    let (mut models, mut offered) = (Vec::new(), Map::new());
+/// The models of the plans, what the list says of each, and its version. `krepis-agent` asks for that apart and in LiteLLM's
+/// words, so that it works with either router while programs move.
+fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
+    let (mut models, mut offered, mut versions) = (Vec::new(), Vec::new(), Vec::new());
     for (name, plan) in &config.plans {
         if !plan
             .sign_in
@@ -222,15 +307,20 @@ fn plan_models(config: &Config, list: &List) -> Result<(Vec<Value>, Map<String, 
             ));
         }
         for keyword in &plan.keywords {
-            let model = list
+            let version = list
                 .version(keyword)
                 .told("a plan has a keyword that the model list doesn't")?;
-            offered.insert(format!("{keyword}-plan"), json!({"mode": name, "model": model}));
+            let row = list.models.iter().find(|row| row.id == *keyword);
+            let title = row.map_or(keyword.as_str(), |row| row.name.split(" (").next().unwrap_or(&row.name));
+            let id = format!("{keyword}{PLAN_MODEL}");
+            offered.push(list.offer(&id, &format!("{title} (subscription)"), name));
+            let model = format!("{}/{name}/{}", catalog(plan.kind), maker_name(&version.model));
+            versions.push(json!({"model_name": id, "litellm_params": {"model": model}}));
         }
         // Each maker's program calls models of its own choice too, so a plan has all of them.
         models.push(plan_model(plan));
     }
-    Ok((models, offered))
+    Ok((models, offered, versions))
 }
 
 /// Every caller, but only with the maker's own program, and only with a sign-in, which goes on unchanged.
@@ -281,27 +371,33 @@ fn no_other_key() -> Value {
     json!({"deny": r#""x-api-key" in request.headers"#})
 }
 
-fn model_by_key(config: &Config, row: &Row, host: &str, provider: &Provider, secret: &str) -> Value {
+/// What a provider takes from us: its key, or the file with the token of a sign-in.
+enum Auth<'a> {
+    Key(&'a str),
+    File(String),
+}
+
+fn model_by_key(row: &Row, kind_of: Kind, address: &Address, auth: Auth) -> Value {
     // With two credentials one is a plan's sign-in, whatever it looks like. That is never billed to a key of ours.
     let no_plan =
         json!({"deny": format!(r#""{KEY_HEADER}" in request.headers && "authorization" in request.headers"#)});
-    let mut out = json!({"name": row.id, "provider": kind(provider.kind), "authorization": {"rules": [no_plan, no_other_key()]},
+    let mut out = json!({"name": row.id, "provider": kind(kind_of), "authorization": {"rules": [no_plan, no_other_key()]},
         "requestTransformation": {"remove": [KEY_HEADER, USAGE_HEADER]},
-        "params": {"model": maker_name(&row.model), "baseUrl": provider.address}, "defaults": defaults(row, provider.kind)});
-    if provider.sign_in.is_some() {
-        let file = json!({"file": token_file(&config.directory, host)});
-        out["auth"] =
-            json!({"key": {"value": file, "location": {"header": {"name": "authorization", "prefix": "Bearer "}}}});
-        out["requestTransformation"]["set"] = json!({"anthropic-beta":
+        "params": {"model": maker_name(&row.model), "baseUrl": address}, "defaults": defaults(row, kind_of)});
+    match auth {
+        Auth::Key(key) => out["params"]["apiKey"] = key.into(),
+        Auth::File(file) => {
+            out["auth"] = json!({"key": {"value": {"file": file},
+            "location": {"header": {"name": "authorization", "prefix": "Bearer "}}}});
+            out["requestTransformation"]["set"] = json!({"anthropic-beta":
             r#""anthropic-beta" in request.headers ? request.headers["anthropic-beta"] + ",oauth-2025-04-20" : "oauth-2025-04-20""#});
-    } else {
-        out["params"]["apiKey"] = secret.into();
+        }
     }
-    if provider.kind == Kind::Anthropic {
+    if kind_of == Kind::Anthropic {
         // Anthropic caches only what a request marks.
         out["promptCaching"] = json!({"cacheSystem": true, "cacheMessages": true});
     }
-    if provider.kind == Kind::Openai && row.params.get("store") == Some(&Value::Bool(false)) {
+    if kind_of == Kind::Openai && row.params.get("store") == Some(&Value::Bool(false)) {
         // What isn't kept there has to come back with the next request. Its chat API refuses this field.
         out["transformation"] = json!({"include":
             r#"!request.path.endsWith("/responses") || "include" in llmRequest ? llmRequest.include : ["reasoning.encrypted_content"]"#});
@@ -336,7 +432,7 @@ fn price(row: &Row, kind: Kind) -> Value {
     if let Some(long) = &row.long_prompt {
         out["tiers"] = json!([{"contextOver": long.above_tokens, "rates": rates(&long.price)}]);
     }
-    if kind == Kind::Anthropic && row.thinking.is_some() {
+    if kind == Kind::Anthropic && matches!(&row.thinking, Some(Thinking::Levels { levels }) if !levels.is_empty()) {
         // Without it a chat request with an effort becomes a fixed number of thinking tokens.
         out["tags"] = json!(["adaptive_thinking"]);
     }
@@ -383,11 +479,12 @@ mod tests {
 defaults: &defaults {status: active, params: {store: false}}
 openai: &openai {<<: *defaults, upstream_host: api.openai.com, cost_per_1m_input: 1, cost_per_1m_output: 2}
 models:
-- {<<: *openai, id: gpt-old-name, model: responses/gpt-sol-1}
-- {<<: *openai, id: gpt-sol-1, model: responses/gpt-sol-1}
-- {<<: *openai, id: gpt-gone, model: responses/gpt-gone, status: retired}
+- {<<: *openai, id: gpt-old-name, name: Old, model: responses/gpt-sol-1}
+- {<<: *openai, id: gpt-sol, name: GPT Sol (by key), model: responses/gpt-sol-1}
+- {<<: *openai, id: claude, name: Claude, model: claude-1, upstream_host: claude.example, thinking: {levels: [low]}}
+- {<<: *openai, id: gpt-gone, name: Gone, model: responses/gpt-gone, status: deprecated}
 keywords:
-  gpt-sol: {versions: [{model: responses/gpt-sol-0, until: 2028-01-01}, {model: responses/gpt-sol-1}]}
+  gpt-sol: {versions: [{model: responses/gpt-sol-1, offered_as: maker/gpt-sol.1}, {model: responses/gpt-sol-0, offered_as: maker/gpt-sol.0, until: 2028-01-01}]}
 model_groups: {low: [gpt-gone, gpt-old-name]}
 "#;
     const CONFIG: &str = r#"
@@ -401,7 +498,11 @@ reader = "reader"
 [providers."api.openai.com"]
 address = "https://api.openai.com/v1"
 kind = "openai"
-key = "openai"
+credential = {key = "openai"}
+[providers."claude.example"]
+address = "https://claude.example"
+kind = "anthropic"
+credential = {sign_in = {address = "https://claude.example/token", audience = "a", ids = "claude"}}
 [plans.a-plan]
 address = "https://plan.example"
 kind = "openai"
@@ -436,7 +537,7 @@ sign_in = "ey"
         assert!(require.starts_with(
             r#"["codex","@example/codex-starter/"].exists(name, request.headers["user-agent"].startsWith(name))"#
         ));
-        for model in [named(&settings, "gpt-sol-1")[0], named(&settings, "gpt-old-name")[0]] {
+        for model in [named(&settings, "gpt-sol")[0], named(&settings, "gpt-old-name")[0]] {
             assert_eq!(
                 model["authorization"]["rules"][0]["deny"],
                 r#""x-litellm-api-key" in request.headers && "authorization" in request.headers"#
@@ -458,6 +559,33 @@ sign_in = "ey"
     }
 
     #[test]
+    fn a_program_learns_from_the_list_how_to_reach_each_model() {
+        let settings = all();
+        let answer = |route: usize, path: &str| -> Value {
+            let route = &settings["routes"][route];
+            assert_eq!(route["matches"][0]["path"]["exact"], path);
+            assert_eq!(route["policies"]["apiKey"], settings["llm"]["policies"]["apiKey"]);
+            let body = route["policies"]["directResponse"]["body"].as_str().unwrap();
+            serde_json::from_str::<Value>(body).unwrap()["data"].take()
+        };
+        assert_eq!(
+            answer(1, "/v1/models"),
+            json!([
+                {"id": "gpt-sol-plan", "object": "model", "display_name": "GPT Sol (subscription)", "description": "gpt-sol.1",
+                    "mode": "a-plan"},
+                {"id": "gpt-old-name", "object": "model", "display_name": "Old", "mode": "responses"},
+                {"id": "gpt-sol", "object": "model", "display_name": "GPT Sol (by key)", "description": "gpt-sol.1",
+                    "mode": "responses"},
+                {"id": "low", "object": "model", "display_name": "low", "mode": "chat"},
+            ])
+        );
+        assert_eq!(
+            answer(2, "/v1/model/info"),
+            json!([{"model_name": "gpt-sol-plan", "litellm_params": {"model": "openai/a-plan/gpt-sol-1"}}])
+        );
+    }
+
+    #[test]
     fn a_caller_or_provider_without_its_secret_is_not_served() {
         let settings = rendered(LIST, &["writer"]).unwrap();
         assert_eq!(
@@ -475,6 +603,19 @@ sign_in = "ey"
     }
 
     #[test]
+    fn a_model_whose_thinking_nobody_confirmed_is_not_said_to_think() {
+        for (thinking, tags) in [
+            ("{levels: [low]}", json!(["adaptive_thinking"])),
+            ("unknown", Value::Null),
+        ] {
+            let list = LIST.replace("{levels: [low]}", thinking);
+            let settings = rendered(&list, &["claude"]).unwrap();
+            let prices = &settings["config"]["modelCatalog"][0]["inline"]["providers"];
+            assert_eq!(prices["anthropic"]["models"]["claude-1"]["tags"], tags);
+        }
+    }
+
+    #[test]
     fn a_retired_model_is_not_served() {
         let settings = all();
         assert!(named(&settings, "gpt-gone").is_empty());
@@ -486,11 +627,24 @@ sign_in = "ey"
     fn a_wrong_model_list_is_refused_and_not_quoted() {
         for (right, wrong) in [
             ("model_groups:", "groups:"),
+            ("model_groups: {low: [gpt-gone, gpt-old-name]}", "model_groups: {}"),
+            ("low: ", "gpt-sol: "),
             ("[gpt-gone, gpt-old-name]", "gpt-planted"),
             ("[gpt-gone, gpt-old-name]", "[gpt-planted, gpt-old-name]"),
+            ("[gpt-gone, gpt-old-name]", "[gpt-old-name, gpt-old-name]"),
             ("[gpt-gone, gpt-old-name]", "[gpt-gone]"),
             ("api.openai.com, cost", "planted, cost"),
-            ("id: gpt-old-name", "id: gpt-sol-1"),
+            ("id: gpt-old-name", "id: gpt-sol"),
+            ("id: gpt-gone", "id: gpt-sol"),
+            ("status: deprecated", "status: planted"),
+            ("until: 2028-01-01", "until: null"),
+            ("{model: responses/gpt-sol-1,", "{model: responses/gpt-planted,"),
+            (
+                "{model: responses/gpt-sol-1,",
+                "{until: 2028-01-01, model: responses/gpt-sol-1,",
+            ),
+            ("  gpt-sol: {v", "  gpt-planted: {v"),
+            ("thinking: {levels: [low]}", "thinking: planted"),
         ] {
             let told = rendered(&LIST.replace(right, wrong), &["openai"])
                 .err()

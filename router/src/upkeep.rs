@@ -2,7 +2,7 @@
 //! model list, the tokens and the plans' usage are kept true while it runs.
 
 use crate::{
-    config::{self, Config, Provider, SignIn, Usage},
+    config::{self, Config, Credential, SignIn, Usage},
     fault::{Fault, Result, Told, log},
     plan::{History, Meter, Plan, Plans, Record, Table, unusable},
     settings,
@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -21,8 +22,9 @@ use tokio::sync::watch;
 
 const EVERY: Duration = Duration::from_secs(60);
 const READ_USAGE: Duration = Duration::from_secs(300);
-/// The proof that is traded once for a token. Anthropic takes none that lives longer.
-const PROOF_SECONDS: &str = "900";
+/// The proof that is traded once for a token. It may not outlive the credentials of this host's role, and a host gets new ones
+/// five minutes before the old ones end.
+const PROOF_SECONDS: &str = "300";
 
 pub struct Upkeep {
     config: Config,
@@ -63,12 +65,20 @@ impl Upkeep {
         }
         // Closed until their records are read.
         plans.send_replace(Plans(config.plans.iter().filter_map(unread).collect()));
-        let secrets = aws.parameters(&names(&config))?;
+        let mut secrets = aws.parameters(&names(&config))?;
+        let sign_ins = config.providers.values().map(|provider| &provider.credential);
+        let ids: BTreeSet<_> = sign_ins
+            .filter(|credential| matches!(credential, Credential::SignIn(_)))
+            .map(Credential::parameter)
+            .collect();
+        // One that no header can carry is told as one that isn't there.
+        secrets.retain(|name, value| ids.contains(name) || usable(value));
         for (host, provider) in &config.providers {
-            let file = settings::token_file(&config.directory, host);
-            // agentgateway doesn't start while a file that its settings name isn't there.
-            if provider.sign_in.is_some() && !Path::new(&file).exists() {
-                write(Path::new(&file), "none yet")?;
+            if let Credential::SignIn(_) = provider.credential {
+                // agentgateway doesn't start while a file that its settings name isn't there.
+                let file = settings::token_file(&config.directory, host);
+                let token = fs::read_to_string(&file).unwrap_or_else(|_| "none yet".into());
+                write(Path::new(&file), &token)?;
             }
         }
         let upkeep = Self {
@@ -97,7 +107,7 @@ impl Upkeep {
         let missing = names(&self.config)
             .into_iter()
             .filter(|name| !self.secrets.contains_key(*name));
-        failed.extend(missing.map(|name| Fault::new(format!("no parameter {name}"))));
+        failed.extend(missing.map(|name| Fault::new(format!("no usable parameter {name}"))));
         failed.extend(self.write_settings().err());
         self.sign_in(&mut failed);
         if self.usage_read.is_none_or(|at| at.elapsed() >= READ_USAGE) {
@@ -114,7 +124,9 @@ impl Upkeep {
     /// A new token for each provider without a key, once half of the old one's time is over.
     fn sign_in(&mut self, failed: &mut Vec<Fault>) {
         for (host, provider) in &self.config.providers {
-            let Some(with) = &provider.sign_in else { continue };
+            let Credential::SignIn(with) = &provider.credential else {
+                continue;
+            };
             let Some(ids) = self.secrets.get(&with.ids) else {
                 continue;
             };
@@ -190,8 +202,18 @@ fn unread((name, plan): (&String, &config::Plan)) -> Option<(String, Plan)> {
 fn names(config: &Config) -> BTreeSet<&String> {
     let callers = config.callers.values();
     callers
-        .chain(config.providers.values().filter_map(Provider::parameter))
+        .chain(
+            config
+                .providers
+                .values()
+                .map(|provider| provider.credential.parameter()),
+        )
         .collect()
+}
+
+/// Whether it can be a key or a token.
+fn usable(secret: &str) -> bool {
+    !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Trades a proof of this host's role for a token. A proof can be traded only once, so each time has its own.
@@ -218,11 +240,11 @@ fn signed_in(aws: &Aws, with: &SignIn, ids: &str) -> Result<(String, u64)> {
             .timeout_global(Some(Duration::from_secs(30)))
             .build(),
     );
-    let mut answer = agent.post(&with.address).send_json(&ask).told("the exchange")?;
+    let mut answer = agent.post(&*with.address).send_json(&ask).told("the exchange")?;
     let answer: Value = answer.body_mut().read_json().told("the answer")?;
-    let token = answer["access_token"].as_str().filter(|token| !token.is_empty());
+    let token = answer["access_token"].as_str().filter(|token| usable(token));
     let seconds = answer["expires_in"].as_u64().filter(|seconds| *seconds >= 120);
-    let (token, seconds) = token.zip(seconds).told("no token that lasts in the answer")?;
+    let (token, seconds) = token.zip(seconds).told("no usable token that lasts in the answer")?;
     Ok((token.into(), seconds))
 }
 
@@ -291,13 +313,16 @@ impl Aws {
     }
 }
 
-/// Readers see the old file or the new one, and never a part. Only its owner may read it.
+/// Readers see the old file or the new one, and never a part. Only its owner may read it: one that is the same but was opened
+/// to others is replaced too.
 fn write(path: &Path, text: &str) -> Result<()> {
-    if fs::read_to_string(path).is_ok_and(|now| now == text) {
-        return Ok(());
-    }
     let what = format!("writing {}", path.display());
     let mut file = tempfile::NamedTempFile::new_in(path.parent().told("no directory")?).told(&what)?;
+    let new = file.as_file().metadata().told(&what)?;
+    let as_new = fs::symlink_metadata(path).is_ok_and(|now| (now.uid(), now.mode()) == (new.uid(), new.mode()));
+    if as_new && fs::read_to_string(path).is_ok_and(|now| now == text) {
+        return Ok(());
+    }
     file.write_all(text.as_bytes()).told(&what)?;
     file.persist(path).told(&what)?;
     Ok(())
@@ -319,9 +344,10 @@ leaves = "leaves"
 [providers."sign-in.example"]
 address = "https://sign-in.example"
 kind = "anthropic"
-sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}
+credential = {sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}}
 "#;
-    const LIST: &str = "{models: [], keywords: {}, model_groups: {}}";
+    const LIST: &str = "{models: [{id: a, name: A, model: a-1, status: active, upstream_host: sign-in.example, \
+        cost_per_1m_input: 1, cost_per_1m_output: 1}], keywords: {}, model_groups: {low: [a]}}";
 
     /// Its aws command answers with the file `ssm`, `sts` or `s3`, and fails without one.
     fn folder() -> tempfile::TempDir {
@@ -359,7 +385,7 @@ sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}
     #[test]
     fn what_aws_does_not_say_starts_no_router() {
         let folder = folder();
-        let refused = || start(folder.path(), "-").err().unwrap().to_string();
+        let refused = || start(folder.path(), "127.0.0.1:1").err().unwrap().to_string();
         assert_eq!(refused(), "aws ssm get-parameters: no code, exit 1");
         has(folder.path(), &[]);
         assert_eq!(refused(), "AWS's answer leaves out 1 parameters");
@@ -367,16 +393,28 @@ sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}
     }
 
     #[test]
+    fn a_blank_or_broken_secret_is_told_as_missing() {
+        let folder = folder();
+        for secret in ["", " \n", "two words", "l\u{e4}ngst"] {
+            let all = json!([{"Name": "stays", "Value": secret}, {"Name": "ids", "Value": "{}"}]);
+            let answer = json!({"Parameters": all, "InvalidParameters": ["leaves"]});
+            fs::write(folder.path().join("ssm"), answer.to_string()).unwrap();
+            let failed = failed(&mut start(folder.path(), "127.0.0.1:1").unwrap());
+            assert!(failed.contains(&"no usable parameter stays".into()), "{failed:?}");
+        }
+    }
+
+    #[test]
     fn a_wrong_model_list_or_a_failed_sign_in_changes_nothing_and_is_told() {
         let folder = folder();
         let read = |name: &str| fs::read_to_string(folder.path().join(name)).unwrap();
         has(folder.path(), &["leaves"]);
-        let mut upkeep = start(folder.path(), "-").unwrap();
+        let mut upkeep = start(folder.path(), "127.0.0.1:1").unwrap();
         let settings = read("settings.json");
-        assert_eq!(settings.matches("keyHash").count(), 1);
+        assert_eq!(settings.matches("keyHash").count(), 3); // one caller, for the models and for both lists
         fs::write(folder.path().join("list.yaml"), "{models: []}").unwrap();
         let expected = [
-            "no parameter leaves",
+            "no usable parameter leaves",
             "the model list has a field that is missing or of another kind: JSON, line 0 column 0",
             "sign-in at sign-in.example: aws sts get-web-identity-token: no code, exit 1",
         ];
@@ -392,14 +430,15 @@ sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}
     fn a_plan_whose_record_cannot_be_read_is_closed_and_one_without_history_has_the_stricter_line() {
         let folder = folder();
         has(folder.path(), &["leaves"]);
-        let mut upkeep = start(folder.path(), "-").unwrap();
+        let mut upkeep = start(folder.path(), "127.0.0.1:1").unwrap();
         let meter = folder.path().join("meter.yaml");
         fs::write(&meter, "record: s3://a/b").unwrap();
         let usage = format!(
             "usage = {{meter = {meter:?}, percent = 98, hours = 153, free = {{percent = 50, history = \"s3://a/c\", model = \"m\"}}, session = \"s\", session_hours = 6}}"
         );
-        let plan =
-            format!(r#"plan = {{address = "", kind = "openai", keywords = [], programs = [], sign_in = "", {usage}}}"#);
+        let plan = format!(
+            r#"plan = {{address = "https://a.example", kind = "openai", keywords = [], programs = [], sign_in = "", {usage}}}"#
+        );
         let plan = toml::from_str::<toml::Table>(&plan).unwrap()["plan"].clone();
         upkeep.config.plans.insert("a-plan".into(), plan.try_into().unwrap());
         let read = |record: &str| {
@@ -443,13 +482,15 @@ sign_in = {address = "http://EXCHANGE", audience = "x", ids = "ids"}
             text
         });
         let mut upkeep = start(folder.path(), &address).unwrap();
-        assert_eq!(failed(&mut upkeep), ["no parameter leaves"]);
+        assert_eq!(failed(&mut upkeep), ["no usable parameter leaves"]);
         let asked: Value = serde_json::from_str(asked.join().unwrap().split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!((&asked["rule"], &asked["assertion"]), (&json!("r"), &json!("a-proof")));
         let file = folder.path().join("sign-in.example.token");
         fs::remove_file(&file).unwrap();
-        assert_eq!(failed(&mut upkeep), ["no parameter leaves"]); // nobody is there to trade a second one
+        assert_eq!(failed(&mut upkeep), ["no usable parameter leaves"]); // nobody is there to trade a second one
         assert_eq!(fs::read_to_string(&file).unwrap(), "a-token");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(failed(&mut upkeep), ["no usable parameter leaves"]);
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
