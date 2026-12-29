@@ -12,7 +12,7 @@ start compares its rows with those the job was already given today, in the calen
 called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows],
 "later": count}`, which its prompt tells it to read. A start is given NEW_ROWS at most, in the file's order; the next
 start brings those that wait. Each such start has a run id of its own, and its rows are new again until a run with
-them ended well.
+them ended well. A run held by Agens's `wait_for` keeps its rows new, so the next start retries them.
 
 Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
 prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
@@ -56,14 +56,18 @@ START_LINE = re.compile(r"\s*(?:Next elapse|Iteration #\d+|Iter\. #\d+): \w{3} (
 CHECKED_STARTS = 8
 
 
+def _agens_object(text: str) -> dict[str, object] | None:
+    try:
+        row = cast(object, json.loads(text))
+    except (ValueError, RecursionError):
+        return None
+    return cast(dict[str, object], row) if isinstance(row, dict) else None
+
+
 def agens_line(stdout: str) -> dict[str, object] | None:
     """Agens's last structured line (fixed fields, no message text), so a failure is traced without a rerun."""
     lines = stdout.strip().splitlines()
-    try:
-        row = cast(object, json.loads(lines[-1])) if lines else None
-    except ValueError:
-        return None
-    return cast(dict[str, object], row) if isinstance(row, dict) else None
+    return _agens_object(lines[-1]) if lines else None
 
 
 #: Agens's (pino) level numbers for a warning and worse, and the fixed fields kept from such a line: codes and ids only,
@@ -89,13 +93,9 @@ def agens_warnings(stdout: str) -> list[dict[str, object]]:
     whenever Agens ends with a summary line (as `lead check` ends with `lead_tracks`)."""
     kept: list[dict[str, object]] = []
     for text in stdout.splitlines():
-        try:
-            row = cast(object, json.loads(text))
-        except ValueError:
+        entry = _agens_object(text)
+        if entry is None:
             continue
-        if not isinstance(row, dict):
-            continue
-        entry = cast(dict[str, object], row)
         level = entry.get("level")
         if type(level) is int and level >= WARN_LEVEL:
             kept.append({key: entry[key] for key in WARNING_FIELDS
@@ -280,16 +280,21 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if calendar is None or not upcoming:
         return failed("job_timer_missing")
 
-    def done(summary: str) -> tuple[int, dict[str, object]]:
+    def done(summary: str, *, waiting: bool = False, dropped: int = 0) -> tuple[int, dict[str, object]]:
         cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
+        findings = [{"key": "run_id", "detail": run_id}]
+        if waiting:
+            findings.append({"key": "waiting", "detail": "true"})
+        if dropped:
+            findings.append({"key": "rows_dropped", "detail": str(dropped)})
         try:
-            envelope = build(check_id=identity, label=label(agent, job), status="ok",
+            envelope = build(check_id=identity, label=label(agent, job), status="attention" if dropped else "ok",
                              summary=f"{label(agent, job)}: {summary}", cadence_minutes=cadence,
-                             findings=[{"key": "run_id", "detail": run_id}], now=now)
+                             findings=findings, now=now)
             publish_envelope(s3, settings, identity, envelope)
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             return failed("publish_failed", error_type=type(error).__name__)
-        return 0, {**event, "outcome": "ok", "published": True}
+        return 0, {**event, "outcome": "waiting" if waiting else "ok", "published": True}
 
     rows: Rows | None = None
     if name is not None:
@@ -328,12 +333,19 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     if result.returncode != 0:
         return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout))
+    for text in result.stdout.splitlines():
+        entry = _agens_object(text)
+        if entry is not None and entry.get("event") == "job_waiting":
+            return done(f"waiting, {len(rows.new) if rows is not None else 0} rows kept", waiting=True)
     try:
         if rows is not None:
             rows.given()
     except OSError as error:
         return failed("rows_not_recorded", error_type=type(error).__name__)
-    return done(f"run {run_id} done" + (f", {len(rows.new)} new, {rows.later} later" if rows is not None else ""))
+    # Tomorrow the list starts from its top again, so what is left after the day's last start would never be reached.
+    dropped = rows.later if rows is not None and local_date(calendar, upcoming[0]) != rows.day else 0
+    return done(f"run {run_id} done" + (f", {len(rows.new)} new, {rows.later} later" if rows is not None else "")
+                + (", and no start is left today: the list is too long" if dropped else ""), dropped=dropped)
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:

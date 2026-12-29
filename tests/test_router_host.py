@@ -279,6 +279,18 @@ def test_serve_starts_litellm_on_its_own_inputs_and_logs_no_secret(
         "resolve_secret", "generate_config", "exec_litellm"]
 
 
+def test_the_request_scan_alert_inside_litellm_keeps_the_hosts_send_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("KREPIS_ALERT_SEND_INDEX", "/etc/example/alert-send.json")
+    calls: Calls = []
+    with pytest.raises(Exec):
+        host.serve(*loaded(release(tmp_path)), fetch=lambda _name: f"{MASTER_KEY}\n", execve=capture_exec(calls))
+    [(_path, _argv, env)] = calls
+    assert env["KREPIS_ALERT_SEND_INDEX"] == "/etc/example/alert-send.json"
+
+
 def test_serve_refuses_an_empty_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
     with pytest.raises(host.Refused, match="DATABASE_URL"):
@@ -593,8 +605,8 @@ def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
     ({"scan_requests": False}, "plan_needs_scan_requests"),
     ({"claude_plan_callers": [], "chatgpt_plan_callers": ["builder"], "scan_requests": False}, "plan_needs_scan_requests"),
     ({"claude_plan_callers": [], "scan_requests": False, "plan_usage": {
-        "limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}}, "plan_usage_needs_scan_requests"),
-    ({"plan_usage": {"limits": "/srv/other/limits.toml", "records": {"claude": "s3:" + "//example/plan.json"}}}, "plan_usage_names_no_plan"),
+        "limits": "/srv/other/limits.toml", "meters": {"claude-plan": "/srv/other/plan.yaml"}}}, "plan_usage_needs_scan_requests"),
+    ({"plan_usage": {"limits": "/srv/other/limits.toml", "meters": {"claude": "/srv/other/plan.yaml"}}}, "plan_usage_names_no_plan"),
     # litellm would send its own key in place of the caller's sign-in, or that sign-in to another address.
     ({"environment": {"ANTHROPIC_API_KEY": "x"}}, "claude_plan_and_anthropic"),
     ({"environment": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}}, "claude_plan_and_anthropic")])
@@ -615,7 +627,7 @@ def test_the_scan_learns_who_may_use_which_plan_and_by_default_nobody_may(tmp_pa
 
 
 def test_the_gate_learns_where_the_use_of_a_plan_is_written(tmp_path: Path) -> None:
-    usage = {"limits": "/srv/other/limits.toml", "records": {"claude-plan": "s3:" + "//example/plan.json"}}
+    usage = {"limits": "/srv/other/limits.toml", "meters": {"claude-plan": "/srv/other/plan.yaml"}}
     assert PLAN_USAGE not in host._litellm_environment(loaded(release(tmp_path / "off"))[0])
     given = host._litellm_environment(loaded(release(tmp_path / "on", _set("router", plan_usage=usage)))[0])[PLAN_USAGE]
     assert PlanUsage.model_validate_json(given).model_dump() == usage
@@ -1236,7 +1248,7 @@ def test_the_time_of_every_scan_is_on_the_call(
         if outcome == "exception":
             raise RuntimeError(text)
         if outcome == "blocked":
-            return DLPVerdict(DLP_BLOCKED, text, 0.0, 1.0)
+            return DLPVerdict(DLP_BLOCKED, text, 0.0, 1.0, ("rule",))
         if outcome == "scan_error":
             return DLPVerdict(DLP_SCAN_ERROR, text, 0.0, 1.0)
         if outcome == "redacted":
@@ -1245,7 +1257,8 @@ def test_the_time_of_every_scan_is_on_the_call(
 
     monkeypatch.setattr(request_scan, "_redact", redact)
     monkeypatch.setattr(request_scan, "time", SimpleNamespace(monotonic=lambda: next(now)))
-    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *_args: None))
+    told: list[object] = []
+    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *args: told.append(args[2])))
     data: dict[str, object] = {
         block: {"user_api_key_hash": "hash", "spend_logs_metadata": {
             "callsite_id": "site", "scan_seconds": 99, "scan_failed": not failed}},
@@ -1266,6 +1279,7 @@ def test_the_time_of_every_scan_is_on_the_call(
     logs = own["spend_logs_metadata"]
     assert logs == {"callsite_id": "site", "scan_seconds": 0.123, "scan_failed": failed}
     assert text not in json.dumps(logs)
+    assert told == ([("rule",)] if outcome in {"redacted", "blocked"} else [])
     if refused:
         metadata = data["metadata"]
         assert isinstance(metadata, dict)
