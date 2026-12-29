@@ -79,14 +79,14 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns } = {}) {
+async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns, shared } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
-  const codexHome = mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
+  const codexHome = shared?.codexHome ?? mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
   const signInFile = join(codexHome, 'auth.json');
   const lastRefresh = new Date().toISOString();
-  writeFileSync(signInFile, JSON.stringify({ auth_mode: 'chatgpt', tokens: chatgpt(signedIn), last_refresh: lastRefresh }), { mode: 0o600 });
+  if (!shared) writeFileSync(signInFile, JSON.stringify({ auth_mode: 'chatgpt', tokens: chatgpt(signedIn), last_refresh: lastRefresh }), { mode: 0o600 });
   // The settings of the person who signed in. A product must not depend on them.
   writeFileSync(join(codexHome, 'config.toml'), 'model = "unwanted-model"\n');
   // What a branch under review may bring. None of it may take effect.
@@ -141,8 +141,8 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
       KREPIS_ROUTER_KEY: key, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
-      CODEX_HOME: relative(process.cwd(), codexHome), OPENAI_API_KEY: 'unwanted-key', CODEX_ACCESS_TOKEN: 'unwanted-token',
-      CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'http://127.0.0.1:' + server.address().port + '/renew',
+      CODEX_HOME: relative(process.cwd(), codexHome), OPENAI_API_KEY: plan ? 'unwanted-key' : 'its-own', CODEX_ACCESS_TOKEN: 'unwanted-token',
+      CODEX_REFRESH_TOKEN_URL_OVERRIDE: shared?.renew ?? 'http://127.0.0.1:' + server.address().port + '/renew',
       DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
       HTTP_PROXY: 'http://127.0.0.1:1', http_proxy: 'http://127.0.0.1:1',
       // Codex shows its sign-in to chatgpt.com as a session starts. An invented one must stay here, where nothing refuses it.
@@ -244,13 +244,13 @@ for (const [status, code, attempts] of [[429, -32003, 1], [401, -32000, 1], [503
 }
 
 test('runs a shell command in write mode without a question, and with the variables of the product', async (t) => {
-  const command = 'echo "cargo=$CARGO_HOME telemetry=$DISABLE_TELEMETRY" > made.txt; env >> made.txt; cat made.txt';
+  const command = 'echo "cargo=$CARGO_HOME openai=$OPENAI_API_KEY telemetry=$DISABLE_TELEMETRY" > made.txt; env >> made.txt; cat made.txt';
   const { prompt, seen, requests, asked, cwd } = await fixture(t, {
     externalTools: false, tool: { name: 'Bash', input: { command, description: 'Make a file' } },
   });
   assert.equal((await prompt()).result?.stopReason, 'end_turn');
   assert.deepEqual(asked, [], 'a product that says no to every question gets no work done');
-  assert.match(seen.join('\n'), /cargo=\/example\/cargo telemetry=[^1]/);
+  assert.match(seen.join('\n'), /cargo=\/example\/cargo openai=its-own telemetry=[^1]/);
   withoutSecrets(readFileSync(join(cwd, 'made.txt'), 'utf8'));
   assert.match(JSON.stringify(requests[0].body.system), /CLAUDE\.md or AGENTS\.md/);
   // The judge of auto mode is another Claude model, which has no tools.
@@ -387,4 +387,25 @@ test('keeps the sign-in that Codex renews, and says so when it cannot be renewed
   assert.equal(kept(refused), 'invented-refresh-second');
   const ended = await fixture(t, { plan: codex, statuses: [401], renewed: 401 });
   assert.equal((await ended.prompt()).error?.code, -32000);
+});
+
+test('questions at the same time renew one sign-in without losing it', async (t) => {
+  const codexHome = mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
+  writeFileSync(join(codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: chatgpt('expired'), last_refresh: new Date().toISOString() }), { mode: 0o600 });
+  let asked = 0;
+  // As OpenAI's: a refresh token works once.
+  const server = createServer(async (request, response) => {
+    const first = ++asked === 1;
+    await delay(300);
+    response.writeHead(first ? 200 : 401, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(first ? chatgpt('second') : { error: { code: 'refresh_token_reused', message: 'used' } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const shared = { codexHome, renew: 'http://127.0.0.1:' + server.address().port };
+  const answers = await Promise.all([1, 2, 3].map(async () => (await fixture(t, { plan: codex, shared })).prompt()));
+  assert.deepEqual(answers.map(({ result }) => result?.stopReason), Array(3).fill('end_turn'));
+  assert.ok(asked > 1, 'they did not renew it at the same time');
+  assert.equal(JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token, 'invented-refresh-second');
 });
