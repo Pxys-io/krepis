@@ -882,6 +882,54 @@ def _reasoning_clause(reasoning_chars: int) -> str:
     return f"(+ {reasoning_chars} reasoning character(s)) "
 
 
+def _stream_timeout(
+    exc: _StreamIdle | _StreamTotalExceeded,
+    *,
+    spec: "ModelSpec",
+    unit: str,
+    chunks: int,
+    partial: str,
+    reasoning_chars: int,
+    idle_timeout: float,
+    total_timeout: Optional[float],
+    elapsed: float,
+) -> StreamIdleTimeoutError | StreamTotalTimeoutError:
+    """Build the error for a stream that went silent or ran too long.
+
+    *unit* names what the stream produced — ``"chunk"`` on the OpenAI wire,
+    ``"event"`` on the Anthropic one. Both readers share one text, so a
+    consumer matching substrings sees the same words either way.
+    """
+    if isinstance(exc, _StreamIdle):
+        return StreamIdleTimeoutError(
+            f"provider={spec.provider} model={spec.model}: the stream produced "
+            f"no {unit} for {idle_timeout:.0f}s after {chunks} {unit}(s) and "
+            f"{len(partial)} character(s) "
+            f"{_reasoning_clause(reasoning_chars)}over {elapsed:.0f}s — aborting on the "
+            f"inter-chunk idle budget, not on total duration. The partial "
+            f"generation is on this exception as ``partial_text``.",
+            partial_text=partial,
+            reasoning_chars=reasoning_chars,
+            chunks=chunks,
+            idle_timeout=idle_timeout,
+            elapsed=elapsed,
+        )
+    return StreamTotalTimeoutError(
+        f"provider={spec.provider} model={spec.model}: the stream ran for "
+        f"{elapsed:.0f}s, past its total_timeout={total_timeout:.0f}s "
+        f"budget, after {chunks} {unit}(s) and {len(partial)} character(s) "
+        f"{_reasoning_clause(reasoning_chars)}"
+        f"— aborting on TOTAL duration, not on inter-chunk silence (the "
+        f"stream kept producing {unit}s). The partial generation is on "
+        f"this exception as ``partial_text``.",
+        partial_text=partial,
+        reasoning_chars=reasoning_chars,
+        chunks=chunks,
+        total_timeout=total_timeout or 0.0,
+        elapsed=elapsed,
+    )
+
+
 def _accumulate_openai_stream(
     stream: Iterable[object],
     *,
@@ -923,39 +971,18 @@ def _accumulate_openai_stream(
                 reason = getattr(choice, "finish_reason", None)
                 if reason:
                     finish_reason = reason
-    except _StreamIdle:
+    except (_StreamIdle, _StreamTotalExceeded) as exc:
         _close_stream(stream)
         elapsed = _time.monotonic() - started
-        partial = "".join(parts)
-        raise StreamIdleTimeoutError(
-            f"provider={spec.provider} model={spec.model}: the stream produced "
-            f"no chunk for {idle_timeout:.0f}s after {chunks} chunk(s) and "
-            f"{len(partial)} character(s) "
-            f"{_reasoning_clause(reasoning_chars)}over {elapsed:.0f}s — aborting on the "
-            f"inter-chunk idle budget, not on total duration. The partial "
-            f"generation is on this exception as ``partial_text``.",
-            partial_text=partial,
-            reasoning_chars=reasoning_chars,
+        raise _stream_timeout(
+            exc,
+            spec=spec,
+            unit="chunk",
             chunks=chunks,
+            partial="".join(parts),
+            reasoning_chars=reasoning_chars,
             idle_timeout=idle_timeout,
-            elapsed=elapsed,
-        ) from None
-    except _StreamTotalExceeded:
-        _close_stream(stream)
-        elapsed = _time.monotonic() - started
-        partial = "".join(parts)
-        raise StreamTotalTimeoutError(
-            f"provider={spec.provider} model={spec.model}: the stream ran for "
-            f"{elapsed:.0f}s, past its total_timeout={total_timeout:.0f}s "
-            f"budget, after {chunks} chunk(s) and {len(partial)} character(s) "
-            f"{_reasoning_clause(reasoning_chars)}"
-            f"— aborting on TOTAL duration, not on inter-chunk silence (the "
-            f"stream kept producing chunks). The partial generation is on "
-            f"this exception as ``partial_text``.",
-            partial_text=partial,
-            reasoning_chars=reasoning_chars,
-            chunks=chunks,
-            total_timeout=total_timeout or 0.0,
+            total_timeout=total_timeout,
             elapsed=elapsed,
         ) from None
     return _StreamedChatCompletion(
@@ -1055,35 +1082,18 @@ def _accumulate_anthropic_stream(
         ):
             chunks += 1
             events.add(event)
-    except _StreamIdle:
+    except (_StreamIdle, _StreamTotalExceeded) as exc:
         _close_stream(stream)
         elapsed = _time.monotonic() - started
-        partial = events.partial_text()
-        raise StreamIdleTimeoutError(
-            f"provider={spec.provider} model={spec.model}: the stream produced "
-            f"no event for {idle_timeout:.0f}s after {chunks} event(s) and "
-            f"{len(partial)} character(s) over {elapsed:.0f}s — aborting on the "
-            f"inter-chunk idle budget, not on total duration. The partial "
-            f"generation is on this exception as ``partial_text``.",
-            partial_text=partial,
+        raise _stream_timeout(
+            exc,
+            spec=spec,
+            unit="event",
             chunks=chunks,
+            partial=events.partial_text(),
+            reasoning_chars=0,
             idle_timeout=idle_timeout,
-            elapsed=elapsed,
-        ) from None
-    except _StreamTotalExceeded:
-        _close_stream(stream)
-        elapsed = _time.monotonic() - started
-        partial = events.partial_text()
-        raise StreamTotalTimeoutError(
-            f"provider={spec.provider} model={spec.model}: the stream ran for "
-            f"{elapsed:.0f}s, past its total_timeout={total_timeout:.0f}s "
-            f"budget, after {chunks} event(s) and {len(partial)} character(s) "
-            f"— aborting on TOTAL duration, not on inter-chunk silence (the "
-            f"stream kept producing events). The partial generation is on "
-            f"this exception as ``partial_text``.",
-            partial_text=partial,
-            chunks=chunks,
-            total_timeout=total_timeout or 0.0,
+            total_timeout=total_timeout,
             elapsed=elapsed,
         ) from None
 

@@ -3,7 +3,9 @@
 nginx cannot read a secret store, so one file, ``<directory>/edge.conf``, is rendered
 for the site to include in its ``http`` block. It sets three variables:
 
-- ``$router_consumer``: the consumer whose token was presented, else ``""``.
+- ``$router_consumer``: the consumer whose token was presented, else ``""``. A caller presents it in ``Authorization``,
+  or in ``x-litellm-api-key`` where ``Authorization`` holds a sign-in of its own, as Claude Code's does on a Claude plan.
+  With both, ``x-litellm-api-key`` alone decides; an empty one is none.
 - ``$router_upstream_authorization``: the header that replaces the consumer's token,
   ``""`` for an unrecognised one.
 - ``$router_generation``: a random id of this rendering, unrelated to any secret.
@@ -18,6 +20,9 @@ The site needs::
     # in the proxied location
     if ($router_consumer = "") { return 401; }
     proxy_set_header Authorization $router_upstream_authorization;
+    proxy_set_header x-litellm-api-key "";
+    # or, where the caller's own sign-in goes on
+    proxy_set_header x-litellm-api-key $router_upstream_authorization;
 
 Run it as root from one oneshot unit, on a timer and at each deploy::
 
@@ -66,8 +71,10 @@ names, never exception, library or command output. ``also_refused`` lists the fu
 unusable secrets, so one run names all of them, or all up to one that cannot be read.
 
 ``router_keys`` gives each consumer its own litellm key (``krepis.edge_keys``), limited by
-its ``key``. Each run makes, corrects and tries every key before it renders the file, so an
-edge never sends a key that litellm refuses. With ``upstream: consumer`` that key replaces
+its ``key``. A consumer's parameter that is missing is created with 32 random bytes first,
+without replacing an existing one, and logged as ``consumer_key_created``. Each run makes,
+corrects and tries every key before it renders the file, so an edge never sends a key that
+litellm refuses. With ``upstream: consumer`` that key replaces
 the consumer's token, and with ``master`` the file is the same as without this section. Only
 once nginx serves the current tokens is a key blocked that was made here for another one. It
 is not deleted, so its spend keeps an owner. If litellm does not answer, the run is refused
@@ -97,7 +104,7 @@ from pydantic import AfterValidator, Field, StringConstraints, field_validator, 
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
-from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, key_id, key_of, port_named
+from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, create_parameter, key_id, key_of, port_named
 from krepis.host_cli import section
 from krepis.router_host.settings import Filled
 from krepis.safe_arguments import ArgumentParser
@@ -199,7 +206,20 @@ def _guard(code: str, action: Callable[[], T], consumer: str | None = None) -> T
     raise Refused(code, consumer)
 
 
-def resolve(config: Config) -> dict[str, str]:
+def _secret(config: Config, owner: str, parameter: str, *, create: bool) -> str:
+    try:
+        return _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+    except Refused:
+        if not create or owner == UPSTREAM:
+            raise
+    if _guard("secret_unresolved", partial(create_parameter, parameter, token_hex(32), region=config.region), owner):
+        print(json.dumps({"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID"),
+                          "step": "consumer_key_created", "consumer": owner, "parameter": parameter},
+                         sort_keys=True), file=sys.stderr)
+    return _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+
+
+def resolve(config: Config, *, create: bool = True) -> dict[str, str]:
     """Consumer name by token, with the upstream key last."""
     owners: dict[str, str] = {}
     refusals: list[Refused] = []
@@ -207,13 +227,13 @@ def resolve(config: Config) -> dict[str, str]:
     for owner, parameter in [*sources, (UPSTREAM, config.upstream_parameter)]:
         try:
             # A stored line often ends in a newline. HTTP drops space around a header's value, so none belongs to a token.
-            value = _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+            value = _secret(config, owner, parameter, create=create)
             if not TOKEN.fullmatch(value):
                 raise Refused("secret_not_a_token", owner)
             if config.router_keys and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
                 raise Refused("secret_too_short", owner)
-            # A consumer whose own key is the upstream key would have all its rights.
-            if value in owners or config.router_keys and owner == UPSTREAM and value in map(key_of, owners):
+            # Both forms of a token name its consumer, and one whose own key is the upstream key would have all its rights.
+            if not owners.keys().isdisjoint((value, key_of(value))) or value in map(key_of, owners):
                 raise Refused("secret_shared", owner)
             owners[value] = owner
         except Refused as refused:
@@ -300,13 +320,18 @@ def _block_replaced(keys: Keys | None, owners: dict[str, str]) -> None:
 def render(owners: dict[str, str], generation: str, site: str = "", *, own_keys: bool = False) -> bytes:
     *tokens, upstream = owners
     # A regex because nginx compares plain map strings without regard to case; only the scheme may vary.
-    rows = "".join(f'    "~^(?i:Bearer)\\s+{re.escape(token)}$" "{owners[token]}";\n' for token in tokens)
+    # A caller of litellm knows its key as sk-<token>, so either form names it.
+    rows = "".join(f'    "~^(?i:Bearer)\\s+(?:sk-)?{re.escape(token)}$" "{owners[token]}";\n' for token in tokens)
     # A regex here too: a plain "default" or "include" would be nginx's own word, not a consumer.
     sent = "".join(f'    "~^{owners[token]}$" "Bearer {key_of(token)}";\n' for token in tokens) if own_keys else (
         f'    default "Bearer {upstream}";\n')
     return f"""# Generated by krepis.edge_secrets. Do not edit.
 {site}map "" $router_generation {{ default "{generation}"; }}
-map $http_authorization $router_consumer {{
+map $http_x_litellm_api_key $router_credential {{
+    default "Bearer $http_x_litellm_api_key";
+    ""      $http_authorization;
+}}
+map $router_credential $router_consumer {{
     default "";
 {rows}}}
 map $router_consumer $router_upstream_authorization {{
@@ -512,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     record: dict[str, object] = {"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID")}
     try:
         if arguments.check:
-            _ = resolve(_guard("config_unusable", partial(_load, path)))
+            _ = resolve(_guard("config_unusable", partial(_load, path)), create=False)
             record["outcome"] = "usable"
         else:
             record["outcome"] = "reloaded" if _guard("files_unusable", partial(apply, path)) else "unchanged"

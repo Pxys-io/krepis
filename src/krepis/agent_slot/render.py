@@ -49,6 +49,12 @@ def render(deployment: Deployment, directory: Path) -> None:
     unit = deployment.systemd
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
     release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
+    staged_config = None
+    if directory.name == "systemd" and directory.parent.name.endswith(".new"):
+        from .deployment import release_defaults
+
+        staged_config = directory.parent / "config" / release.source.config.name
+        _ = release_defaults(staged_config, deployment)
     home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
@@ -150,6 +156,17 @@ RestartPreventExitStatus=2
 StandardOutput=journal
 StandardError=journal
 """
+    swap_timer = f"""[Unit]
+Description=Promote agent %i and recover failed health every {deployment.slot.slot_cadence} minutes
+
+[Timer]
+Unit=agent-swap@%i.service
+OnCalendar={calendar}
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+"""
     deploy_base = f"{release.product}-deploy"
     deploy_service = f"""[Unit]
 Description=Reconcile {release.product} with its configuration repository and pinned host release
@@ -195,14 +212,34 @@ WantedBy=timers.target
         ("agent-slot@.service", slot_service),
         ("agent-slot@.timer", slot_timer),
         ("agent-swap@.service", swap_service),
+        ("agent-swap@.timer", swap_timer),
     ]
+    # host_release accepts only unit files in systemd/. The drop-ins sit alongside it.
+    sysusers = directory.parent / "sysusers.d"
+    tmpfiles = directory.parent / "tmpfiles.d"
+    for folder in (directory, sysusers, tmpfiles):
+        folder.mkdir(parents=True, exist_ok=True)
     for name, agent in sorted(deployment.live.items()):
+        state = PurePosixPath(agent.state).parent
+        if len(state.parts) < 3 or state == PurePosixPath("/var/lib") or ".." in state.parts:
+            raise RenderRefused("an agent needs its own state folder")
+        account = agent.account
+        uid = agent.uid if agent.uid is not None else "-"
+        _ = (sysusers / f"agent-{name}.conf").write_text(f"u {account} {uid}\n", encoding="utf-8")
+        _ = (tmpfiles / f"agent-{name}.conf").write_text(
+            f"d {state} 0700 {account} {account} -\n"
+            f"d {agent.root} 0700 root root -\n"
+            f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
+
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory)
-    directory.mkdir(parents=True, exist_ok=True)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
+
+    # host_deploy reads enable again from the staged release after the render command exits.
+    if staged_config is not None:
+        deployment.write_staged_enable(staged_config)
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
@@ -350,7 +387,7 @@ WantedBy=timers.target
 
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
+    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports and its page hourly, consolidation in `wiki.hour_utc`,
     in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
     service = f"""[Unit]
@@ -372,7 +409,7 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Publish agent {agent}'s reports hourly and consolidate its wiki notes nightly
+Description=Publish agent {agent}'s reports and page hourly and consolidate its wiki notes nightly
 X-DeadManStaleness={duration(2 * 24 * 3600)}
 
 [Timer]

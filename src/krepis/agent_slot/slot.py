@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
-from krepis.strict_config import json_document
 
 from . import context as ctx
 from . import lead_run
@@ -74,13 +73,12 @@ VERDICTS = ("pass", "fail", "unknown")
 class Slot:
     """What the slot needs beyond the image: read from agents/<name>/agent.yaml at the SHA."""
 
-    config: str  # the agent's committed runtime config, a path in this repository
     env: dict[str, str]  # the live unit's model-route environment, names only, no secrets
     secrets: dict[str, str] = field(default_factory=dict)  # target environment variable -> SSM parameter
     prompts: tuple[Prompt, ...] | None = None
     live_secrets: dict[str, str] = field(default_factory=dict)  # live unit only (agent.yaml `live.secrets`)
     proc_unmask: tuple[str, ...] = ()  # agent.yaml `slot.proc_unmask`, for the bench and the live unit alike
-    jobs: dict[str, str] = field(default_factory=dict)  # job name -> systemd calendar (agent.yaml `live.jobs`)
+    jobs: dict[str, ctx.LiveJob] = field(default_factory=dict)  # by job name (agent.yaml `live.jobs`)
 
 
 def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
@@ -118,7 +116,7 @@ def manifest_proc_unmask(raw: object, where: str) -> tuple[str, ...]:
     return tuple(cast(list[str], raw))
 
 
-def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, str]:
+def manifest_secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, str]:
     secrets = ctx.mapping(raw, where)
     if any(not secret_files.TARGET.fullmatch(target) or target in taken
            or not isinstance(parameter, str) or not re.fullmatch(r"/(?:[\w.-]+/)*[\w.-]+", parameter, re.ASCII)
@@ -127,22 +125,21 @@ def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, 
     return cast(dict[str, str], secrets)
 
 
-def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Slot:
+def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout,
+                  defaults: ctx.Defaults | None = None) -> Slot:
     where = layout.manifest(agent)
-    _, doc = ctx.manifest_document(repo, commit, agent, layout)
+    _, doc = ctx.manifest_document(repo, commit, agent, layout, defaults)
     row = ctx.mapping(doc.get("slot"), f"{where}: slot")
     env = ctx.mapping(row.get("env") or {}, f"{where}: slot.env")
     if not all(isinstance(v, str) for v in env.values()):
         raise ValueError(f"{where}: slot.env values must be strings")
-    secrets = _secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
+    secrets = manifest_secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
     live = ctx.mapping(doc.get("live") or {}, f"{where}: live")
-    live_secrets = _secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
-    text = ctx.text
-    return Slot(config=text(row, "config", "slot"),
-                env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
+    live_secrets = manifest_secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
+    return Slot(env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
-                jobs={name: calendar for name, (_, calendar) in ctx.live_jobs(doc).items()})
+                jobs=ctx.live_jobs(doc))
 
 
 # ---------------------------------------------------------------------------
@@ -266,15 +263,15 @@ def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, objec
     return config
 
 
-def script_events(sha: str, prompts: Sequence[object]) -> list[dict[str, str]]:
+def script_events(inputs: str, prompts: Sequence[object]) -> list[dict[str, str]]:
     """Every bench prompt as a DM, and the model prompts again as a channel
     mention: the two ways a message reaches the agent. Ids are unique per SHA."""
     events: list[dict[str, str]] = []
     for prompt in prompts:
         case, text, kind = (str(getattr(prompt, a)) for a in ("case", "text", "kind"))
-        events.append({"event_id": f"slot-{sha[:12]}-dm-{case}", "kind": "dm", "text": text})
+        events.append({"event_id": f"slot-{inputs[:12]}-dm-{case}", "kind": "dm", "text": text})
         if kind != "command":  # a command answers locally; one audience proves it
-            events.append({"event_id": f"slot-{sha[:12]}-ch-{case}", "kind": "mention", "text": text})
+            events.append({"event_id": f"slot-{inputs[:12]}-ch-{case}", "kind": "mention", "text": text})
     return events
 
 
@@ -359,18 +356,41 @@ def style_rising(trend: Sequence[int]) -> bool:
     return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:], strict=False))  # each with the next: the last has none
 
 
+def rerun_failed(cases: list[dict[str, object]], events: Sequence[dict[str, str]],
+                 bench: Callable[[str, list[dict[str, str]]], list[dict[str, object]]]) -> list[dict[str, object]]:
+    """Each failed case benched once more, both its audiences, under fresh event ids. A case that passes the second
+    time passes, marked `flaky` with its first failure kept; one that fails twice fails. Model replies vary, so one
+    miss of a judged case is noise until it repeats (the bounded retry of pytest-rerunfailures, counted, not hidden)."""
+    failed = {str(c["case"]) for c in cases if not c["passed"] and c.get("error") not in ROUTER_UNAVAILABLE}
+    again = [event for event, case in zip(events, cases, strict=True) if str(case["case"]) in failed]
+    if not again:
+        return cases
+    second = bench("rerun", [{**event, "event_id": f"{event['event_id']}-again"} for event in again])
+    passed = {name for name in failed if all(c["passed"] for c in second if str(c["case"]) == name)}
+    # Every row of a rerun case takes its own rerun's reading under its own id, with its first result kept beside it:
+    # a second failure is what the verdict names, a recovery is counted as flaky, and a row the router could not serve
+    # the second time makes the verdict unknown (retried after RETRY_S), never hidden and never copied to another row.
+    retried = {str(c["event_id"]).removesuffix("-again"): c for c in second}
+    return [{**retried[str(case["event_id"])], "event_id": case["event_id"], "retried": True,
+             "first_failed": case["failed"], "flaky": str(case["case"]) in passed and not case["passed"]}
+            if str(case["case"]) in failed else case for case in cases]
+
+
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
     if not cases:
         return "unknown", "no case was graded"
     bad = [c for c in cases if not c["passed"]]
     if not bad:
         misses = style_misses(cases)
+        flaky = sum(1 for c in cases if c.get("flaky"))
         return "pass", f"{len(cases)}/{len(cases)} cases passed the reply check" + (
-            f" ({misses} style {'miss' if misses == 1 else 'misses'} recorded)" if misses else "")
+            f" ({misses} style {'miss' if misses == 1 else 'misses'} recorded)" if misses else "") + (
+            f" ({flaky} only on a second try)" if flaky else "")
     unserved = [c for c in bad if c.get("error") in ROUTER_UNAVAILABLE]
     if unserved:
         return "unknown", f"router could not serve {len(unserved)}/{len(cases)} cases ({unserved[0]['error']})"
-    named = "; ".join(f"{c['audience']}:{c['case']} {','.join(cast(list[str], c['failed']))}" for c in bad[:6])
+    named = "; ".join(f"{c['audience']}:{c['case']} {','.join(cast(list[str], c['failed']))}"
+                      + (" (also on a second try)" if c.get("retried") else "") for c in bad[:6])
     return "fail", f"{len(cases) - len(bad)}/{len(cases)} passed; failed: {named}"[:400]
 
 
@@ -477,7 +497,9 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     """Pull and verify the pinned image, bench it with the role mounted, grade it. Raises
     ImageRefused or StepFailed for an unknown."""
     started = time.monotonic()
-    slot = slot_manifest(repo, sha, agent, settings.layout)
+    defaults = ctx.shared_defaults(settings.layout, settings.config_folder, directory=release.directory,
+                                   source=(repo, release.id))
+    slot = slot_manifest(repo, sha, agent, settings.layout, defaults)
     if slot.prompts is None:
         raise ValueError("slot.prompts are required")
     prompts = slot.prompts
@@ -485,44 +507,52 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
                     command_prefixes=tuple(settings.command_prefixes),
                     command_replies=tuple(settings.command_replies))
     pin = release.pin
-    staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout, role=release.role, digest=pin.digest)
+    staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout, role=release.role, digest=pin.digest,
+                       defaults=defaults)
     signed.pull(run, pin, podman=settings.podman)
     signature = signed.verify(run, pin, cosign=settings.cosign, cache=verified, runner_version=runner_version())
     build_s = round(time.monotonic() - started, 1)
     role_dir = work / "ctx" / "role"
     role = (role_dir / "CONTEXT.md").read_bytes()
-    committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
+    committed = ctx.config_document((work / "ctx" / "config.json").read_bytes())
     config = slot_config(committed, role_dir)
-    events = script_events(sha, prompts)
-    run_dir = work / "run"
-    prepare_run_dir(run_dir, config=config, events=events)
-    _ = shutil.copytree(role_dir, run_dir / "role")
-    started = time.monotonic()
-    cleanup: list[str] = []
+    events = script_events(staged["agent_inputs_sha256"], prompts)
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
-    with lock() as held:
-        if not held:
-            raise StepFailed(f"a host deploy held its lock for {LOCK_WAIT_S} s")
-        with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
-            argv = run_argv(pin.reference, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets,
-                            settings=settings)
-            proc = run(argv, timeout=RUN_TIMEOUT_S)
+    cleanup: list[str] = []
+    compared = frozenset(p.case for p in prompts if p.kind in ("data", "lookup"))
+
+    def bench(name: str, scripted: list[dict[str, str]]) -> list[dict[str, object]]:
+        run_dir = work / name
+        prepare_run_dir(run_dir, config=config, events=scripted)
+        _ = shutil.copytree(role_dir, run_dir / "role")
+        with lock() as held:
+            if not held:
+                raise StepFailed(f"a host deploy held its lock for {LOCK_WAIT_S} s")
+            with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
+                argv = run_argv(pin.reference, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets,
+                                settings=settings)
+                proc = run(argv, timeout=RUN_TIMEOUT_S)
+        results_doc: object = None
+        try:
+            results_doc = json.loads((run_dir / "results.json").read_text())
+        except (OSError, ValueError):
+            pass
+        if proc.returncode != 0 or not isinstance(results_doc, list):
+            _ok(proc if proc.returncode != 0 else subprocess.CompletedProcess(proc.args, 1, "", "no results"),
+                "podman run script")
+        return grade(scripted, cast(list[dict[str, object]], results_doc),
+                     brief=role.decode(errors="replace"), score=score, compared=compared)
+
+    started = time.monotonic()
+    cases = bench("run", events)
+    if verdict_of(cases)[0] == "fail":
+        cases = rerun_failed(cases, events, bench)
     run_s = round(time.monotonic() - started, 1)
-    results_doc: object = None
-    try:
-        results_doc = json.loads((run_dir / "results.json").read_text())
-    except (OSError, ValueError):
-        pass
-    if proc.returncode != 0 or not isinstance(results_doc, list):
-        _ok(proc if proc.returncode != 0 else subprocess.CompletedProcess(proc.args, 1, "", "no results"),
-            "podman run script")
-    cases = grade(events, cast(list[dict[str, object]], results_doc),
-                  brief=role.decode(errors="replace"), score=score,
-                  compared=frozenset(p.case for p in prompts if p.kind in ("data", "lookup")))
     verdict, reason = verdict_of(cases)
     return {"inputs_sha256": staged["agent_inputs_sha256"], "image": pin.reference,
             "image_digest": pin.digest, "signature": signature["signature"], "verdict": verdict,
             "reason": reason, "cases": cases, "build_s": build_s, "run_s": run_s,
+            "flaky": sum(1 for c in cases if c.get("flaky")),
             **({"cleanup_error": "; ".join(cleanup)[:400]} if cleanup else {})}
 
 
@@ -631,10 +661,12 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
             record.update(config_release=release.id, image=release.pin.reference, image_digest=release.pin.digest)
             signed.require_pinned(release.pin)
             ctx.require_release(repo, sha, settings.config_folder, release.id)
+            defaults = ctx.shared_defaults(settings.layout, settings.config_folder, directory=release.directory,
+                                           source=(repo, release.id))
             with tempfile.TemporaryDirectory(prefix=f"agent-slot-{agent}-", dir=state_dir) as tmp:
                 work = Path(tmp)
                 inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
-                                   digest=release.pin.digest)["agent_inputs_sha256"]
+                                   digest=release.pin.digest, defaults=defaults)["agent_inputs_sha256"]
                 record["inputs_sha256"] = inputs
                 # A pass stands only while its exact image is still local: the live unit cannot pull.
                 if reusable(last, inputs, now.timestamp(), runner_version=version) and (
@@ -642,7 +674,7 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
                             run, podman=settings.podman, reference=release.pin.reference))):
                     assert last is not None
                     record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "signature",
-                                                             "verdict", "reason", "cases", "build_s", "run_s")})
+                                                             "verdict", "reason", "cases", "build_s", "run_s", "flaky")})
                     record.update(reused=last.get("ops_sha") != sha,
                                   reused_from=last.get("reused_from") or last.get("ops_sha"))
                     reached_at = last.get("at")
@@ -675,7 +707,8 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
     publish(s3, record, settings)
     remembered = {k: record.get(k) for k in ("agent", "ops_sha", "config_release", "inputs_sha256", "runner_version",
                                             "image", "image_digest", "signature", "verdict", "reason", "cases",
-                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend")}
+                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend",
+                                            "flaky")}
     remembered["at"] = reached_at if isinstance(reached_at, (int, float)) else now.timestamp()
     tmp_path = last_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(remembered, sort_keys=True))

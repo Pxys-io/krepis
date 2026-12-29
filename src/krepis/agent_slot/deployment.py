@@ -12,19 +12,26 @@ import yaml
 from pydantic import (
     Field,
     PositiveInt,
+    ValidationInfo,
+    field_validator,
     model_validator,
 )
 
-from krepis.strict_config import json_document, yaml_document
+from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-from .context import Layout, mapping, text, with_defaults
+from .context import (COMMIT, Defaults, Layout, config_document, mapping, read_manifest, relative,
+                      shared_defaults, text, with_defaults)
 from .lead import check_timer as lead_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
 
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+#: A unit the render derives for one live agent: `enable` names only host-wide units.
+PER_AGENT_UNIT = re.compile(
+    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-wiki-.+|agent-lead-.+-check|"
+    r".+-(?:health|state-backup|inputs))\.(?:timer|service|path|socket)$")
 
 
 class SystemdSettings(StrictModel):
@@ -71,15 +78,34 @@ class Deployment(StrictModel):
                for agent in self.live.values()
                for path in [*_absolute_paths(agent.model_dump()), str(_normal(agent.state).parent)]):
             raise ValueError(f"no live agent path may overlap the lead credential root {LEAD_ROOT}")
-        # The host installs only units it is told to enable, so `live.<agent>.leads` and its check timer in
-        # `deploy.enable` come and go together: either without the other is refused here, not at install.
-        enabled = set(self.deploy.enable)
-        for name, agent in self.live.items():
-            if (agent.leads is not None) != (lead_timer(name) in enabled):
-                raise ValueError(f"live.{name}.leads and {lead_timer(name)} in deploy.enable must be set together")
-            if (agent.wiki is not None) != (f"{wiki_unit(name)}.timer" in enabled):
-                raise ValueError(f"live.{name}.wiki and {wiki_unit(name)}.timer in deploy.enable must be set together")
         return self
+
+    @field_validator("deploy")
+    @classmethod
+    def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
+        """`enable` as written names only host-wide units, and each live agent's timers are added from `live`. The
+        release's own copy (`write_staged_enable`) names exactly that full list, so it loads again unchanged."""
+        derived: list[str] = []
+        for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
+            derived += [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
+            derived += [timer for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
+                                                      (agent.state_backup, f"{name}-state-backup.timer"),
+                                                      (agent.inputs, f"{name}-inputs.timer"),
+                                                      (agent.leads, lead_timer(name))) if settings is not None]
+        named = [unit for unit in deploy.enable if PER_AGENT_UNIT.fullmatch(unit)]
+        if named and sorted(named) != sorted(derived):
+            raise ValueError(f"{', '.join(named)} in deploy.enable is refused: per-agent timers are derived from live; "
+                             "enable names only host-wide units")
+        host_wide = [unit for unit in deploy.enable if unit not in derived]
+        return deploy.model_copy(update={"enable": (*host_wide, *derived)})
+
+    def write_staged_enable(self, path: Path) -> None:
+        document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
+        deploy = mapping(document["deploy"], "deploy")
+        if deploy.get("enable") == list(self.deploy.enable):
+            return
+        deploy["enable"] = list(self.deploy.enable)
+        _ = path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
@@ -102,22 +128,45 @@ def _absolute_paths(value: object) -> list[str]:
     return []
 
 
+def release_defaults(config: Path, deployment: Deployment) -> Defaults | None:
+    """Read the product copies, verifying a host_release build against its named Git tree."""
+    config = config.resolve()
+    directory = config.parent
+    release = directory.parent
+    tree = release.name.removesuffix(".new")
+    source = None
+    if directory.name == "config" and release.parent.name == "releases" and COMMIT.fullmatch(tree):
+        source = (release.parent.parent / "source", tree)
+    return shared_defaults(deployment.layout, deployment.deploy.source.config.parent.as_posix(),
+                           directory=directory, source=source)
+
+
+def agent_path(config: Path, deployment: Deployment, path: str) -> Path:
+    """A product-relative path, beside the deployment file that names it."""
+    folder = deployment.deploy.source.config.parent
+    return config.parent / PurePosixPath(relative(path)).relative_to(folder)
+
+
 def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     """Where an agent's own config, beside `config` in the same release, names a state or heartbeat file other than
     the one its `live` block backs up and watches. Two homes for one path drift apart silently: a backup or a
     health check then reads a file nobody writes, and still reports a sound result."""
-    folder = PurePosixPath(deployment.deploy.source.config).parent
-
-    def local(relative: str) -> Path:
-        return config.parent / PurePosixPath(relative).relative_to(folder)
-
+    try:
+        config = config.resolve()
+        defaults = release_defaults(config, deployment)
+    except ValueError as error:
+        return [str(error)]  # shared_defaults reports fixed text and exception types only.
+    except (OSError, RuntimeError) as error:
+        return [f"could not resolve release config ({type(error).__name__})"]
     refusals: list[str] = []
     for name, agent in sorted(deployment.live.items()):
         try:
-            manifest = with_defaults(deployment.layout.manifest_defaults, mapping(yaml_document(
-                local(deployment.layout.manifest(name)).read_text(encoding="utf-8")), "agent.yaml"), name)
-            own = mapping(json_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot"))
-                                        .read_text(encoding="utf-8")), "agent config")
+            manifest = read_manifest(agent_path(config, deployment, deployment.layout.manifest(name)).read_bytes(), name,
+                                     deployment.layout, defaults)
+            own = config_document(agent_path(
+                config, deployment, text(mapping(manifest.get("slot"), "slot"), "config", "slot")).read_bytes())
+            if defaults is not None:
+                own = with_defaults(defaults.config, own, name)
         except (OSError, ValueError, yaml.YAMLError) as error:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue

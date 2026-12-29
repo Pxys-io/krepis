@@ -30,7 +30,7 @@ def router(monkeypatch):
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
     psycopg2 = pytest.importorskip("psycopg2")
     monkeypatch.setattr(cli, "connect_store", lambda *_, **__: psycopg2.connect(
-        dsn, options="-c timezone=Asia/Tokyo"))
+        dsn, options="-c timezone=Asia/Tokyo -c lock_timeout=1s"))
     with closing(psycopg2.connect(dsn)) as conn:
         conn.autocommit = True
         # One database for every pytest worker: a test waits here until the one before it has closed.
@@ -43,7 +43,7 @@ def router(monkeypatch):
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text PRIMARY KEY, call_type text NOT NULL,
                 spend double precision NOT NULL, total_tokens int NOT NULL, prompt_tokens int NOT NULL,
                 completion_tokens int NOT NULL, "startTime" timestamp(3) NOT NULL, "endTime" timestamp(3) NOT NULL,
-                model text NOT NULL, model_group text, custom_llm_provider text, cache_hit text, status text,
+                model text NOT NULL, model_group text, custom_llm_provider text, api_base text, cache_hit text, status text,
                 request_tags jsonb, metadata jsonb)""")
         yield conn
 
@@ -96,6 +96,14 @@ def test_a_call_that_is_written_late_with_an_old_start_is_never_sent(router, run
     serve(router, "late", at=DAY - timedelta(days=5))
     assert run()[2].startswith("sent 1; ")
     assert ours(router) == [("a",), ("late",)]
+
+
+def test_a_reader_of_our_table_makes_the_copy_fail(router, run):
+    serve(router, "a")
+    run()
+    router.autocommit = False
+    assert ours(router) == [("a",)]  # Its transaction stays open, as a long report's does.
+    assert run()[:2] == (0, None)
 
 
 def test_the_routers_purge_removes_our_calls_or_fails_the_check(router, run):
@@ -158,8 +166,11 @@ CALLER = {"callsite_id": "review.pr", "trace_id": "t", "span_id": "s", "run_id":
      ("success", "openai", "openai/m-beta", None, "probe", None, None, None, None, 1, None)),
     ("budget_refused", {}, [], ("failure", "", "low", "low", None, None, None, None, None, None, None)),
     ("chatgpt_served", {}, [], ("success", "chatgpt", "gpt-6-astra", "gpt-6-astra", "praxis", None, None, None, None, None, None)),
+    ("claude_plan_served", {}, [], ("success", "claude-plan", "claude-sonnet-5-6", "claude-sonnet-5-6", "shipru", None, None, None, None, None, 2000)),
+    ("claude_plan_refused", {}, [], ("failure", "claude-plan", "claude-sonnet-5-6", "claude-sonnet-5-6", "shipru", None, None, None, None, None, None)),
+    ("claude_plan_claimed", {}, [], ("failure", "", "claude-sonnet-5-6", "claude-sonnet-5-6", "shipru", None, None, None, None, None, None)),
     ("name_not_offered", {}, [], ("failure", "", "unknown-model", None, ANY, None, None, None, None, None, None)),
-], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt", "no such group"])
+], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt", "claude plan", "claude plan used up", "claude plan only claimed", "no such group"])
 def test_a_call_is_filed_under_the_wrong_group_app_or_call_site(router, run, kind, metadata, tags, expected):
     serve(router, "a", row={**CAPTURED[kind], "request_tags": json.dumps(tags)}, **metadata)
     assert run()[0] == 0
@@ -203,6 +214,28 @@ def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router
         made[kind] = {row["request_id"]: {**row, "request_id": FIXTURE[kind][row["request_id"]]["request_id"]}
                       for row, in ours(router, "to_jsonb(call) - 'started_at' - 'ended_at' || '{\"ended_at\": null}'")}
     assert made == json.loads(path.read_text())
+
+
+@pytest.mark.parametrize(("kind", "change", "metadata", "provider"), [
+    ("claude_plan_served", {}, {"used_client_oauth_token": False}, "anthropic"),
+    ("claude_plan_served", {"custom_llm_provider": "other"}, {"used_client_oauth_token": None}, "other"),
+    ("claude_plan_refused", {"api_base": "https://example.com/v1/responses"}, {}, ""),
+    ("claude_plan_claimed", {"custom_llm_provider": "claude-plan"}, {}, None),
+    ("claude_plan_claimed", {"custom_llm_provider": "chatgpt"}, {}, None),
+    ("name_not_offered", {"custom_llm_provider": "claude-plan"}, {}, None),
+    ("name_not_offered", {"custom_llm_provider": "chatgpt"}, {}, None)],
+    ids=["with a key of ours", "another provider", "refused by another provider", "claimed twice", "claimed for ChatGPT",
+         "only named", "only named for ChatGPT"])
+def test_a_call_without_a_plan_is_filed_under_one(router, run, kind, change, metadata, provider):
+    serve(router, "a", row={**CAPTURED[kind], **change}, **metadata)
+    assert run()[0] == 0
+    assert ours(router, "provider") == [(provider,)]
+
+
+def test_the_price_of_extra_usage_past_the_claude_plan_is_lost(router, run):
+    serve(router, "a", row={**CAPTURED["claude_plan_served"], "spend": 0.25})
+    assert run()[0] == 0
+    assert ours(router, "provider, spend_usd") == [("claude-plan", 0.25)]
 
 
 def test_a_time_price_or_count_is_changed_on_the_way(router, run):

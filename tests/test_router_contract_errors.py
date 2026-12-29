@@ -81,6 +81,12 @@ class TestTheSurfacedCauseIsTheChampionsOwn:
         )
         assert "RateLimitError" in aside
 
+    def test_the_note_of_litellm_1_114_is_split_off_too(self):
+        assert split_fallback_noise(
+            "litellm.RateLimitError: OpenAIException - slow down\n\nLiteLLM: model group 'a' failed with the error above. "
+            "Fallback to b also failed: litellm.RateLimitError: insufficient_quota"
+        )[0] == "litellm.RateLimitError: OpenAIException - slow down"
+
     def test_the_error_leads_with_the_cause_and_labels_the_rest_not_the_cause(self):
         exc = as_permanent_contract_error(
             _StatusError(400, I7904_SURFACED),

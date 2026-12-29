@@ -75,6 +75,11 @@ def hook_command(python: str, module: str, *args: str) -> str:
 #: The image hook's worst case (verify, then pull, by their own timeouts) plus the container's start.
 # cosign version, two cosign checks, the pull, two presence checks, then the container start.
 START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
+#: How long the agent has after SIGTERM to end its running requests with a notice before podman kills it, and
+#: systemd's own stop bound above that plus the secret cleanup. 12-27: systemd's 5 s fell under podman's default 10 s,
+#: so every promotion recorded the old unit as failed ("State 'stop-sigterm' timed out") and could page.
+STOP_TIMEOUT_S = 30
+UNIT_STOP_TIMEOUT_S = STOP_TIMEOUT_S + 15
 
 
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
@@ -126,6 +131,7 @@ DropCapability=all
 # The container's output is the unit's own (systemd's journal), whatever the host's default log driver: a file driver
 # would keep it from the journal and from any shipper that reads it. Passthrough needs no podman build tag.
 LogDriver=passthrough
+StopTimeout={STOP_TIMEOUT_S}
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
@@ -134,7 +140,7 @@ Volume={role}:{slot.ROLE_DIR}:ro
 {stage}Restart=always
 RestartSec=30
 TimeoutStartSec={START_TIMEOUT_S}
-TimeoutStopSec=5
+TimeoutStopSec={UNIT_STOP_TIMEOUT_S}
 MemoryMax={memory_max}
 TasksMax={tasks_max}
 UMask=0077
@@ -228,8 +234,10 @@ class BoxRuntime:
             raise swap.Refused("pinned Quadlet generator is not installed")
         first = self.first_install()
         image = str(record["image"])
-        ensure_image(record, self.run, settings=self.settings, ref=image)
         context.require_release(self.repo, str(record["ops_sha"]), self.settings.config_folder, release.id)
+        defaults = context.shared_defaults(self.settings.layout, self.settings.config_folder,
+                                           directory=release.directory, source=(self.repo, release.id))
+        ensure_image(record, self.run, settings=self.settings, ref=image)
         image_dir = swap.release_dir(self.root, f"rel:{record['inputs_sha256']}")
         image_dir.mkdir(exist_ok=True)
         staged = image_dir / "ctx"
@@ -237,14 +245,14 @@ class BoxRuntime:
             if old.exists():
                 shutil.rmtree(old)
         inputs = context.stage(self.repo, str(record["ops_sha"]), self.agent, staged, self.settings.layout,
-                               role=release.role, digest=str(record["image_digest"]))
+                               role=release.role, digest=str(record["image_digest"]), defaults=defaults)
         if inputs["agent_inputs_sha256"] != record["inputs_sha256"]:
             raise swap.Refused("slot inputs differ from the candidate source")
+        config = context.config_document((staged / "config.json").read_bytes())
         role = image_dir / "role"
         os.replace(staged / "role", role)
         shutil.rmtree(staged)
-        manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
-        config = cast(dict[str, object], json_document(context.show(self.repo, str(record["ops_sha"]), manifest.config).decode()))
+        manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout, defaults)
         if not isinstance(config.get("health_path"), str):
             raise swap.Refused("candidate config has no health_path")
         self.health_path = Path(cast(str, config["health_path"]))
@@ -271,7 +279,9 @@ class BoxRuntime:
                                 "parameters": parameter_refs})
         spec = image_dir / "image.json"
         swap.atomic_json(spec, signed.ensure_spec(release.pin, podman=self.settings.podman,
-                                                  cosign=self.settings.cosign, cache=self.verified))
+                                                  cosign=self.settings.cosign, cache=self.verified,
+                                                  account=self.deployment.account,
+                                                  uid=identity.pw_uid, gid=identity.pw_gid))
         content = quadlet(image, uid=identity.pw_uid, gid=identity.pw_gid,
                           memory_max=memory_max, tasks_max=tasks_max,
                           config=image_dir / "config.json", role=role,
@@ -280,17 +290,17 @@ class BoxRuntime:
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         self._back_up(image_dir, first)
 
-    def _stage_timers(self, image_dir: Path, jobs: dict[str, str]) -> None:
+    def _stage_timers(self, image_dir: Path, jobs: dict[str, context.LiveJob]) -> None:
         """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
         timers = image_dir / "jobs"
         if timers.exists():
             shutil.rmtree(timers)
         timers.mkdir()
-        for name, calendar in jobs.items():
+        for name, entry in jobs.items():
             # Checked here, before the live unit stops: activation's `enable` would refuse it after.
-            if refusal := job.calendar_refusal(self.run, calendar):
+            if refusal := job.calendar_refusal(self.run, entry.calendar, daily=entry.rows is None):
                 raise swap.Refused(refusal)
-            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
+            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, entry))
 
     def _limits(self, first: bool) -> tuple[int, int]:
         """The declared limits, or those read from the running unit; a first install with neither is refused."""
@@ -370,7 +380,8 @@ class BoxRuntime:
 
     def _stop(self) -> None:
         # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
-        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=30)
+        # Above the unit's own stop bound, so a slow but normal stop is never cut off here.
+        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=UNIT_STOP_TIMEOUT_S + 15)
         if proc.returncode not in (0, 5):
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 

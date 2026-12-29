@@ -13,8 +13,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -23,6 +23,7 @@ from krepis.direct_http import open_direct
 from krepis.safe_arguments import ArgumentParser
 
 from . import slot
+from .agent_folder import open_folder, write
 from .backup_state import error_code
 from .publish_agens_health import BuildEnvelope, load_builder, publish_envelope
 from .settings import InputSettings, LiveSettings, PageSource, Settings
@@ -43,20 +44,10 @@ def http_get(url: str) -> bytes:
         return response.read(MAX_BYTES + 1)
 
 
-def write(target: Path, name: str, data: bytes) -> None:
-    handle, temp = tempfile.mkstemp(dir=target, prefix=".fetch-")
-    with os.fdopen(handle, "wb") as stream:
-        _ = stream.write(data)
-    os.chmod(temp, 0o644)
-    os.replace(temp, target / name)
-
-
-def copy_pages(pages: PageSource, target: Path, fetch: Fetch, copied: list[dict[str, object]],
+def copy_pages(pages: PageSource, folder: int, fetch: Fetch, copied: list[dict[str, object]],
                failed: list[dict[str, object]]) -> int:
     """Copies each page the index lists; returns how many it lists. A failed index keeps every last copy."""
-    folder_path = target / pages.folder
     try:
-        folder_path.mkdir(mode=0o755, exist_ok=True)
         listed = fetch(pages.index).decode("utf-8").split()
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         failed.append({"key": pages.index, "reason": "read_failed", "error_code": type(error).__name__})
@@ -77,17 +68,18 @@ def copy_pages(pages: PageSource, target: Path, fetch: Fetch, copied: list[dict[
             failed.append({"key": url, "reason": "too_large"})
             continue
         try:
-            write(folder_path, f"{name}.txt", data)
+            write(folder, f"{name}.txt", data)
         except OSError as error:
             failed.append({"key": url, "reason": "write_failed", "error_code": type(error).__name__})
             continue
         copied.append({"key": url, "file": f"{pages.folder}/{name}.txt", "bytes": len(data)})
-    for old in folder_path.glob("*.txt"):
-        if old.stem not in names:
+    for old in os.listdir(folder):
+        name = old.removesuffix(".txt")
+        if name != old and name not in names:
             try:
-                old.unlink()
+                os.unlink(old, dir_fd=folder)
             except OSError as error:
-                failed.append({"key": url_of(pages, old.stem), "reason": "write_failed",
+                failed.append({"key": url_of(pages, name), "reason": "write_failed",
                                "error_code": type(error).__name__})
     return len(names)
 
@@ -96,9 +88,14 @@ def url_of(pages: PageSource, name: str) -> str:
     return f"{pages.index}/{name}"
 
 
-def folder(deployment: LiveSettings) -> Path:
-    """`inputs/` beside the agent's state database: inside the folder its container already mounts."""
-    return Path(deployment.state).parent / "inputs"
+@contextmanager
+def opened(deployment: LiveSettings, *below: str) -> Generator[int]:
+    """`inputs/` beside the agent's state database, inside the folder its container already mounts, or one below it."""
+    fd = open_folder(Path(deployment.state).parent, "inputs", *below, create=True)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: InputSettings,
@@ -107,8 +104,6 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
     """One copy run: its exit status and the structured line `main` prints."""
     event: dict[str, object] = {"event": "agent_inputs", "agent": agent, "check_id": inputs.check_id,
                                 "run_id": f"{inputs.check_id}:{now.strftime('%Y-%m-%dT%H:%M')}"}
-    target = folder(deployment)
-    target.mkdir(mode=0o755, exist_ok=True)
     copied: list[dict[str, object]] = []
     failed: list[dict[str, object]] = []
     for name, key in inputs.files.items():
@@ -121,13 +116,19 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
             if len(data) > MAX_BYTES:
                 failed.append({"key": key, "reason": "too_large"})
                 continue
-            write(target, name, data)
+            with opened(deployment) as folder:
+                write(folder, name, data)
             copied.append({"key": key, "file": name, "bytes": len(data)})
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             failed.append({"key": key, "reason": "read_failed", "error_code": error_code(error) or type(error).__name__})
     expected = len(inputs.files)
     if inputs.pages is not None:
-        expected += copy_pages(inputs.pages, target, fetch, copied, failed)
+        try:
+            with opened(deployment, inputs.pages.folder) as folder:
+                expected += copy_pages(inputs.pages, folder, fetch, copied, failed)
+        except OSError as error:
+            expected += 1
+            failed.append({"key": inputs.pages.index, "reason": "write_failed", "error_code": type(error).__name__})
     event.update(copied=len(copied), failed=failed)
     status = "error" if failed else "ok"
     findings: list[dict[str, str]] = [{"key": str(row["key"]), "detail": f"{row['bytes']} bytes"} for row in copied]

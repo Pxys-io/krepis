@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -18,7 +19,7 @@ from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import live, metrics, network, slot
+from . import job, live, metrics, network, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
 from .settings import Settings
 
@@ -59,12 +60,16 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
         reported = cast(dict[str, object], agens)
         findings += [{"key": f"agens_{key}", "detail": str(reported[key])} for key in ("event", "error", "reason")
                      if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
+        # The cause Agens gives an unnamed error (`unexpected_error`): its system code and error class, kept in the
+        # same fixed shape as a warning's (`job.CAUSE`), so the record says EACCES or ENOENT without the journal.
+        findings += [{"key": f"agens_{key}", "detail": str(reported[key])} for key in ("code", "name")
+                     if job.CAUSE[key](reported.get(key))]
     warnings = line.get("agens_warnings")
     if isinstance(warnings, list):
-        events = [str(cast(dict[str, object], w).get("event")) for w in cast(list[object], warnings)
-                  if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event")))]
-        if events:
-            findings.append({"key": "agens_warnings", "detail": ", ".join(events)[:300]})
+        # One finding per distinct warning (at most job.MAX_WARNINGS), repeats counted, so no cut drops a cause.
+        events = Counter(_warning(cast(dict[str, object], w)) for w in cast(list[object], warnings)
+                         if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event"))))
+        findings += [{"key": "agens_warning", "detail": e + (f" x{n}" if n > 1 else "")} for e, n in events.items()]
     try:
         envelope = build(check_id=check_id, label=label, status="error",
                          summary=f"{label}: failed ({line.get('reason')})"[:300], cadence_minutes=cadence_minutes,
@@ -73,6 +78,14 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
     except Exception:  # noqa: BLE001 - the stop hook's failure envelope still stands
         return False
     return True
+
+
+def _warning(warning: dict[str, object]) -> str:
+    """A warning's event with the cause `job.agens_warnings` kept for it, each a fixed token
+    (`bash_sandbox_unavailable(code=EACCES exit=1)`), so the published record says why without the journal."""
+    cause = [f"{key}={value}" for key in ("code", "name") if isinstance(value := warning.get(key), str)]
+    cause += [f"exit={warning['exit']}"] if type(warning.get("exit")) is int else []
+    return f"{warning['event']}({' '.join(cause)})" if cause else str(warning["event"])
 
 
 def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:

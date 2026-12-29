@@ -39,6 +39,8 @@ RECONCILED_RULE_IDS = (
     "nousergon-ibkr-config-credential-line",
     "nousergon-ssm-secure-string-response",
     "nousergon-aws-access-key-id",
+    "jwt-base64",
+    "microsoft-teams-webhook",
 )
 
 
@@ -64,6 +66,10 @@ class TestReconciledRuleset:
         for name in ("gitleaks-custom.toml", "gitleaks-egress.toml"):
             with open(_packaged(name), "rb") as fh:
                 tomllib.load(fh)
+
+    def test_no_rule_captures_only_a_part_of_the_secret(self, rules):
+        """gitleaks takes the first group as the secret, and the rest would stay in the request."""
+        assert [i for i, rule in rules.items() if re.compile(rule["regex"]).groups] == []
 
     def test_custom_extends_the_stock_ruleset(self, custom):
         assert custom["extend"] == {"useDefault": True}

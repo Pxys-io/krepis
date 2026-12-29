@@ -14,8 +14,7 @@ The population is the union of what the router offers (``GET /v1/models``)
 and every registry row that is active and reachable from this host's declared
 ``exec_context``. Group aliases and group deployment names, exactly as
 :func:`krepis.generate_litellm_proxy_config.generate` names them, are second
-addresses and are recorded as skipped. ``native_egress`` rows are not
-router-served and are recorded as skipped. ``chaos_probe`` rows are probed
+addresses and are recorded as skipped. ``chaos_probe`` rows are probed
 and stored but kept out of the depth and alert arithmetic, because they are
 unservable by design.
 
@@ -23,10 +22,11 @@ A status of 0 means our own router gave no answer, so the entry is
 unmeasured, not failing. Per group the run reports which members serve and how
 many providers they span: none is ``error``, fewer than ``group_providers``
 is ``attention``, and an unmeasured member leaves the group unmeasured unless
-enough providers serve anyway. A group that serves nothing is asked a second time before that is
-said (:func:`confirm_empty_groups`). Each run writes one row per entry to ``praxis.router_funded_depth``,
+enough providers serve anyway. Nothing in the router stands in for a model that is in no group, so
+one that does not serve is ``error`` too. What serves nothing is asked a second time before that is
+said (:func:`confirm_outages`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
-human must act today (money ran out, or a group can serve nothing).
+human must act today (money ran out, or a group or a model in none can serve nothing).
 
 It owes every offered and every declared entry and every production group; :class:`~krepis.router_probes._common.Account` turns how each
 ended into the check status and the exit code.
@@ -68,7 +68,7 @@ from .settings import RouterProbeSettings
 
 logger = logging.getLogger("krepis.router_probes.funded_depth")
 
-#: Seconds before the members of a group that served nothing are asked again. Longer than the router's
+#: Seconds before what served nothing is asked again. Longer than the router's
 #: cooldown, inside which it refuses a member without asking its provider.
 CONFIRM_AFTER_S = 150
 
@@ -140,6 +140,11 @@ class Population:
     providers: dict[str, str]
 
     @property
+    def alone(self) -> set[str]:
+        """The models asked that are in no group."""
+        return set(self.probe) - self.chaos - {m for members in self.groups.values() for m in members}
+
+    @property
     def production_groups(self) -> dict[str, list[str]]:
         return {g: m for g, m in sorted(self.groups.items()) if not set(m) <= self.chaos}
 
@@ -153,9 +158,7 @@ def population(registry: Registry, offered: Sequence[str], context: str) -> Popu
     owed = sorted(here & set(registry.live_models))
     chaos = frozenset(mid for mid, row in registry.models.items() if row.get("chaos_probe") is True)
     second = set(wire_routes(registry)) - set(registry.models)
-    skipped = [{"model": mid, "reason": "native_egress: not router-served"} for mid in sorted(here)
-               if registry.models[mid].get("native_egress") is True]
-    skipped += [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
+    skipped = [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
     return Population(probe=list(dict.fromkeys([*(m for m in offered if m not in second), *owed])), owed=owed,
                       offered=frozenset(offered), skipped=skipped, chaos=chaos,
                       groups=registry.groups,
@@ -177,14 +180,15 @@ def probe_entries(models: Sequence[str], serve: Callable[[str], tuple[str, int]]
     return out
 
 
-def confirm_empty_groups(results: Sequence[Entry], pop: Population, serve: Callable[[str], tuple[str, int]],
-                         run_id: str) -> list[Entry]:
-    """*results*, with the members of each group that served nothing asked once more after a pause.
+def confirm_outages(results: Sequence[Entry], pop: Population, serve: Callable[[str], tuple[str, int]],
+                    run_id: str) -> list[Entry]:
+    """*results*, with each model in no group that did not serve, and the members of each group that served nothing, asked
+    once more after a pause.
 
     One refused call is not an outage, and this verdict pages a person. An empty account does not refill
     by itself, so an ``unfunded`` member keeps its first answer."""
     first = {str(r["model"]): str(r["verdict"]) for r in results}
-    again = {m for members in pop.production_groups.values() if "servable" not in {first.get(m) for m in members}
+    again = {m for members in [*pop.production_groups.values(), *([m] for m in pop.alone)] if "servable" not in {first.get(m) for m in members}
              for m in members if m in first and first[m] != "unfunded"}
     if not again:
         return list(results)
@@ -198,11 +202,11 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
     for r in results:
         model, verdict = str(r["model"]), r["verdict"]
         if verdict == "not_probed":
-            account.unmeasured(model, str(r["detail"]))
+            account.unmeasured(model, str(r["detail"]), condition=model if model in pop.alone else "")
         elif model in pop.chaos:
             account.ok(model)  # unservable by design
         elif verdict != "servable":
-            account.find(model, f"{verdict} (HTTP {r['http_status']})", condition=model if verdict == "unfunded" else "", cause=str(verdict))
+            account.find(model, f"{verdict} (HTTP {r['http_status']})", failing=model in pop.alone, condition=model if verdict == "unfunded" else "", cause=str(verdict))
         elif model not in pop.owed:
             account.find(model, "offered by the router but not declared active here")
         else:
@@ -236,23 +240,31 @@ def check_id_for(context: str) -> str:
     return COMPONENT_ID if context == "ec2" else f"{COMPONENT_ID}-{context}"
 
 
-def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
-    """What to say of the entries out of credit, the groups that serve nothing and those whose depth is *unknown*."""
+def _named(groups: Sequence[str], models: Sequence[str]) -> str:
+    return " and ".join(f"{kind} {', '.join(names)}" for kind, names in (("group(s)", groups), ("model(s)", models)) if names)
+
+
+def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]],
+           alone: Mapping[str, str] | None = None) -> Notice:
+    """What to say of the entries out of credit, the groups that serve nothing, those whose depth is *unknown*, and the
+    models in no group that do not serve (*alone*: model -> verdict)."""
+    alone = alone or {}
+    stopped, unasked = [m for m, v in alone.items() if v != "not_probed"], [m for m, v in alone.items() if v == "not_probed"]
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
-    empty_clause = f"group(s) {', '.join(empty)} can serve NOTHING" if empty else ""
-    unknown_clause = f"group(s) {', '.join(unknown)} could not be measured" if unknown else ""
-    if empty:
+    empty_clause = f"{_named(empty, stopped)} can serve NOTHING" if empty or stopped else ""
+    unknown_clause = f"{_named(unknown, unasked)} could not be measured" if unknown or unasked else ""
+    if empty or stopped:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
-                  for m in cast("list[Mapping[str, object]]", g["non_serving"])}
-        action = ("fund the provider today, or rule on dropping the group" if causes == {"unfunded"}
+                  for m in cast("list[Mapping[str, object]]", g["non_serving"])} | {alone[m] for m in stopped}
+        action = ("fund the provider today, or rule on dropping " + ("the group" if empty else "the model") if causes == {"unfunded"}
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
         head = "; ".join(part for part in (empty_clause, unknown_clause, issue) if part)
         return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
-                      impact=f"every call routed to {', '.join(empty)} fails now")
-    if unknown:
+                      impact=f"every call routed to {', '.join([*empty, *stopped])} fails now")
+    if unknown or unasked:
         head = "; ".join(part for part in (unknown_clause, issue) if part)
         return Notice(issue=f"router: {head}",
-                      impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
+                      impact="nobody knows whether those " + ("groups" if unknown else "models") + " can serve", auto_fix="the next run asks again",
                       action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
     return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
                   auto_fix="the router falls back within each group",
@@ -275,7 +287,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                                                               label=LABEL, cadence_minutes=CADENCE_MINUTES)
     log_step(logger, "population", run_id=run_id, outcome="ok", probe=len(pop.probe), owed=len(pop.owed),
              skipped=len(pop.skipped))
-    results = confirm_empty_groups(probe_entries(pop.probe, router.serve), pop, router.serve, run_id)
+    results = confirm_outages(probe_entries(pop.probe, router.serve), pop, router.serve, run_id)
     account_entries(account, results, pop)
     groups = account_groups(account, results, pop, settings.group_providers)
     prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
@@ -289,6 +301,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
     empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
     unknown = [str(g["group"]) for g in groups if not account.measured(f"group:{g['group']}")]
+    alone = {str(r["model"]): str(r["verdict"]) for r in results if r["model"] in pop.alone and r["verdict"] != "servable"}
     record: dict[str, object] = {}
 
     def store() -> None:
@@ -305,7 +318,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                 account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
 
     return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
-                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, unknown, groups), record=store)
+                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, unknown, groups, alone), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:

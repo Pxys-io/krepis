@@ -19,7 +19,8 @@ from .settings import HealthPublishSettings
 MIGRATIONS = Path(__file__).with_name("sql")
 SLOT_RUNS_TABLE = "praxis.agent_slot_runs"
 STORE_COLUMNS = ("run_id", "agent", "ops_sha", "inputs_sha256", "image_digest", "verdict", "reason",
-                 "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version", "style_misses")
+                 "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version", "style_misses",
+                 "flaky")
 
 
 def store_row(record: dict[str, object]) -> tuple[object, ...]:
@@ -28,7 +29,7 @@ def store_row(record: dict[str, object]) -> tuple[object, ...]:
             record.get("image_digest") or "", record["verdict"], str(record["reason"])[:400],
             bool(record.get("reused")), len(cases), sum(1 for c in cases if c["passed"]),
             record.get("build_s"), record.get("run_s"), record["ran_at"], record.get("runner_version") or "",
-            sum(len(cast(list[str], c.get("style") or [])) for c in cases))
+            sum(len(cast(list[str], c.get("style") or [])) for c in cases), sum(1 for c in cases if c.get("flaky")))
 
 
 def migration_statements(directory: Path) -> list[str]:
@@ -105,7 +106,7 @@ def queue_metrics(record: dict[str, object], outbox: Path) -> str | None:
 
 def flush_metrics(outbox: Path, *, window_at: Callable[[datetime], datetime | None],
                   store_row: Callable[[dict[str, object]], str | None]) -> None:
-    """Flush pending slot and swap evidence once during the router's hourly window."""
+    """Flush pending slot and swap evidence once during the router's hourly window, and log how many rows are in."""
     if not outbox.is_dir():
         return
     window = window_at(datetime.now(timezone.utc))
@@ -116,13 +117,16 @@ def flush_metrics(outbox: Path, *, window_at: Callable[[datetime], datetime | No
         stamp = outbox / "window"
         if stamp.exists() and stamp.read_text() == window.isoformat():
             return
+        rows = 0
         for pending in sorted(outbox.glob("*.json")):
             if window_at(datetime.now(timezone.utc)) != window:
                 return
             if store_row(cast(dict[str, object], json.loads(pending.read_text()))):
                 raise RuntimeError("agent slot metrics flush failed")
             pending.unlink()
+            rows += 1
         _ = stamp.write_text(window.isoformat())
+        print(json.dumps({"event": "agent_slot_metrics", "status": "stored", "rows": rows}))
 
 
 def metrics_write_window(now: datetime) -> datetime | None:
