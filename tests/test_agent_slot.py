@@ -431,6 +431,7 @@ class Systemd(Podman):
     def __init__(self, *, start_exit: int = 0, timer_dir: Path | None = None, **podman: object) -> None:
         super().__init__(**podman)
         self.active, self.start_exit, self.timer_dir = False, start_exit, timer_dir
+        self.reload_exit = 0
         self.enabled: set[str] = set()
 
     def __call__(self, argv, *, timeout):
@@ -441,7 +442,10 @@ class Systemd(Podman):
             self.start_timeout = timeout
         if argv[1] == "start" and not self.start_exit:
             self.active = True
-        code = {"is-active": 0 if self.active else 3, "is-failed": 1, "start": self.start_exit}.get(argv[1], 0)
+        elif argv[1] == "stop":
+            self.active = False
+        code = {"is-active": 0 if self.active else 3, "is-failed": 1, "start": self.start_exit,
+                "daemon-reload": self.reload_exit}.get(argv[1], 0)
         names = [arg for arg in argv[2:] if not arg.startswith("-")]
         if argv[1] == "enable":
             if self.timer_dir is not None and not all((self.timer_dir / name).is_file() for name in names):
@@ -486,8 +490,8 @@ def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_f
         runtime.ensure_running(PIN)
 
 
-def test_going_back_to_a_release_from_a_host_with_another_account_number(tmp_path, settings, deployment,
-                                                                          monkeypatch):
+@pytest.fixture
+def kept_release(tmp_path, settings, deployment):
     key = "rel:" + "a" * 64
     root = tmp_path / "root"
     release_dir = swap.release_dir(root, key)
@@ -501,19 +505,30 @@ def test_going_back_to_a_release_from_a_host_with_another_account_number(tmp_pat
     swap.atomic_json(release_dir / "secrets.json", {
         "dir": deployment.credential_dir, "uid": 40, "gid": 42, "region": settings.region,
         "mount": settings.mount, "parameters": {"TOKEN": "/example/token"}})
-    swap.atomic_json(release_dir / "image.json", {
-        "pin": PIN.model_dump(), "podman": settings.podman, "cosign": settings.cosign,
-        "cache": str(tmp_path / "verified"),
-        "account": {"name": deployment.account, "uid": 40, "gid": 42}})
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=41, pw_gid=43))
-    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    swap.atomic_json(release_dir / "image.json", image.ensure_spec(
+        PIN, podman=settings.podman, cosign=settings.cosign, cache=tmp_path / "verified",
+        account=deployment.account, uid=40, gid=42))
+    return root, key, release_dir, unit
+
+
+def test_going_back_to_a_release_from_a_host_with_another_account_number(tmp_path, settings, deployment,
+                                                                        kept_release, monkeypatch):
+    root, key, release_dir, unit = kept_release
+    looked_up = []
+
+    def lookup(name):
+        looked_up.append(name)
+        return SimpleNamespace(pw_uid=41, pw_gid=43)
+
+    monkeypatch.setattr(live.pwd, "getpwnam", lookup)
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units"), "image_uid": 2000})
     systemd = Systemd(local=True)
-    runtime = live.BoxRuntime(root, tmp_path, agent=AGENT, settings=settings,
-                              deployment=deployment, run=systemd)
-    runtime.activate(key)
-    expected = "UserNS=auto:uidmapping=1000:41:1,gidmapping=1000:43:1"
-    assert expected in Path(deployment.quadlet_path).read_text()
-    assert expected in (release_dir / unit_name).read_text()
+    box(root, settings, deployment, systemd).activate(key)
+    assert looked_up == [deployment.account]
+    expected = unit.replace("UserNS=auto:uidmapping=1000:40:1,gidmapping=1000:42:1",
+                            "UserNS=auto:uidmapping=1000:41:1,gidmapping=1000:43:1")
+    assert Path(deployment.quadlet_path).read_text() == expected
+    assert (release_dir / Path(deployment.quadlet_path).name).read_text() == expected
     assert json.loads((release_dir / "secrets.json").read_text()) == {
         "dir": deployment.credential_dir, "uid": 41, "gid": 43, "region": settings.region,
         "mount": settings.mount, "parameters": {"TOKEN": "/example/token"}}
@@ -523,33 +538,19 @@ def test_going_back_to_a_release_from_a_host_with_another_account_number(tmp_pat
     assert [call[1] for call in systemd.calls] == ["stop", "daemon-reload", "is-failed", "start"]
 
 
-def test_a_moved_agent_is_repaired_with_the_numbers_of_its_new_host(tmp_path, settings, deployment, monkeypatch):
-    key = "rel:" + "b" * 64
-    root = tmp_path / "root"
-    release_dir = swap.release_dir(root, key)
-    (release_dir / "jobs").mkdir(parents=True)
+def test_a_moved_agent_is_repaired_with_the_numbers_of_its_new_host(tmp_path, settings, deployment,
+                                                                   kept_release, monkeypatch):
+    root, key, release_dir, _ = kept_release
     timer = "agent-job-assistant@daily.timer"
     (release_dir / "jobs" / timer).write_text("[Timer]\n")
-    unit_name = Path(deployment.quadlet_path).name
-    unit = live.quadlet(PIN.reference, uid=40, gid=42, memory_max=1, tasks_max=1,
-                        config=release_dir / "config.json", role=release_dir / "role",
-                        deployment=deployment, umount=settings.umount, image_spec=release_dir / "image.json",
-                        refs=release_dir / "secrets.json", targets=["TOKEN"])
-    (release_dir / unit_name).write_text(unit)
-    swap.atomic_json(release_dir / "secrets.json", {
-        "dir": deployment.credential_dir, "uid": 40, "gid": 42, "region": settings.region,
-        "mount": settings.mount, "parameters": {"TOKEN": "/example/token"}})
-    swap.atomic_json(release_dir / "image.json", {
-        "pin": PIN.model_dump(), "podman": settings.podman, "cosign": settings.cosign,
-        "cache": str(tmp_path / "verified"),
-        "account": {"name": deployment.account, "uid": 40, "gid": 42}})
-    Path(deployment.quadlet_path).write_text(unit)
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=40, pw_gid=42))
     swap.atomic_json(root / "pointer.json", {"current": key, "previous": None, "pending": False, "rejected": []})
-    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=41, pw_gid=43))
     deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
     systemd = Systemd(local=True, timer_dir=Path(deployment.job_timer_dir))
-    runtime = live.BoxRuntime(root, tmp_path, agent=AGENT, settings=settings,
-                              deployment=deployment, run=systemd)
+    runtime = box(root, settings, deployment, systemd)
+    runtime.activate(key)
+    assert systemd.active and runtime.ensure_running(PIN) is None
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=41, pw_gid=43))
     assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTORED
     expected = "UserNS=auto:uidmapping=1000:41:1,gidmapping=1000:43:1"
     assert expected in Path(deployment.quadlet_path).read_text()
@@ -583,24 +584,8 @@ def test_a_moved_agent_is_repaired_with_the_numbers_of_its_new_host(tmp_path, se
 
 
 def test_activate_with_unchanged_account_numbers_leaves_the_release_files_alone(tmp_path, settings, deployment,
-                                                                                 monkeypatch):
-    key = "rel:" + "c" * 64
-    root = tmp_path / "root"
-    release_dir = swap.release_dir(root, key)
-    (release_dir / "jobs").mkdir(parents=True)
-    unit_name = Path(deployment.quadlet_path).name
-    unit = live.quadlet(PIN.reference, uid=40, gid=42, memory_max=1, tasks_max=1,
-                        config=release_dir / "config.json", role=release_dir / "role",
-                        deployment=deployment, umount=settings.umount, image_spec=release_dir / "image.json",
-                        refs=release_dir / "secrets.json", targets=["TOKEN"])
-    (release_dir / unit_name).write_text(unit)
-    swap.atomic_json(release_dir / "secrets.json", {
-        "dir": deployment.credential_dir, "uid": 40, "gid": 42, "region": settings.region,
-        "mount": settings.mount, "parameters": {"TOKEN": "/example/token"}})
-    swap.atomic_json(release_dir / "image.json", {
-        "pin": PIN.model_dump(), "podman": settings.podman, "cosign": settings.cosign,
-        "cache": str(tmp_path / "verified"),
-        "account": {"name": deployment.account, "uid": 40, "gid": 42}})
+                                                                               kept_release, monkeypatch):
+    root, key, release_dir, _ = kept_release
     monkeypatch.setattr(live.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=40, pw_gid=42))
     deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
     writes: list[Path] = []
@@ -620,6 +605,93 @@ def test_activate_with_unchanged_account_numbers_leaves_the_release_files_alone(
                               deployment=deployment, run=Systemd(local=True))
     runtime.activate(key)
     assert not [path for path in writes if release_dir in path.parents]
+
+
+def test_missing_host_account_does_not_stop_the_working_unit(settings, deployment, kept_release, monkeypatch):
+    root, key, _, _ = kept_release
+    systemd = Systemd(local=True)
+    systemd.active = True
+
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(live.pwd, "getpwnam", missing)
+    with pytest.raises(swap.Refused, match="^the agent's account does not exist on this host$"):
+        box(root, settings, deployment, systemd).activate(key)
+    assert systemd.active and not systemd.calls
+
+
+def test_failed_reload_retries_the_release_install_even_after_the_ids_match(tmp_path, settings, deployment,
+                                                                            kept_release, monkeypatch):
+    root, key, _, _ = kept_release
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    systemd = Systemd(local=True)
+    runtime = box(root, settings, deployment, systemd)
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=42))
+    runtime.activate(key)
+    swap.atomic_json(root / "pointer.json", {"current": key, "previous": None, "pending": False, "rejected": []})
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=43))
+    systemd.reload_exit = 1
+    with pytest.raises(swap.Refused, match=f"^{swap.LIVE_UNIT_NOT_RUNNING}$"):
+        runtime.ensure_running(PIN)
+    assert not systemd.active
+    assert "uidmapping=1000:41:1" in Path(deployment.quadlet_path).read_text()
+    systemd.reload_exit = 0
+    assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTORED
+    assert systemd.active
+
+
+def test_interrupted_account_update_repairs_the_remaining_release_files(tmp_path, settings, deployment,
+                                                                      kept_release, monkeypatch):
+    root, key, release_dir, unit = kept_release
+    staged_unit = release_dir / Path(deployment.quadlet_path).name
+    # A previous attempt left both the staged mapping and the secrets updated but not the image hook.
+    staged_unit.write_text(unit.replace("1000:40:1", "1000:41:1").replace("1000:42:1", "1000:43:1"))
+    secrets = release_dir / "secrets.json"
+    swap.atomic_json(secrets, {**json.loads(secrets.read_text()), "uid": 41, "gid": 43})
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=43))
+    box(root, settings, deployment, Systemd(local=True)).activate(key)
+    assert json.loads((release_dir / "image.json").read_text())["account"] == {
+        "name": deployment.account, "uid": 41, "gid": 43}
+
+
+@pytest.mark.parametrize("damage", ["duplicate_userns", "unsupported_mapping", "unreadable_secrets", "invalid_account"])
+def test_bad_release_input_leaves_the_working_unit_and_release_untouched(settings, deployment, kept_release,
+                                                                        monkeypatch, damage):
+    root, key, release_dir, unit = kept_release
+    installed = Path(deployment.quadlet_path)
+    staged = release_dir / installed.name
+    secrets = release_dir / "secrets.json"
+    spec = release_dir / "image.json"
+    if damage == "duplicate_userns":
+        staged.write_text(unit + "[Container]\nUserNS=host\n")
+    elif damage == "unsupported_mapping":
+        staged.write_text(unit.replace("auto:uidmapping=1000:40:1", "auto:uidmapping=1000:40:2"))
+    elif damage == "unreadable_secrets":
+        secrets.write_bytes(b"\xff")
+    else:
+        swap.atomic_json(spec, {**json.loads(spec.read_text()), "account": {"uid": 40, "gid": 42}})
+    installed.write_text(unit)
+    paths = (installed, staged, secrets, spec)
+    before = [path.read_bytes() for path in paths]
+    systemd = Systemd(local=True)
+    systemd.active = True
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=43))
+    with pytest.raises(swap.Refused):
+        box(root, settings, deployment, systemd).activate(key)
+    assert systemd.active and not systemd.calls
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_unreadable_installed_unit_reports_down_without_exposing_input(settings, deployment, kept_release,
+                                                                        monkeypatch):
+    root, key, _, _ = kept_release
+    swap.atomic_json(root / "pointer.json", {"current": key, "previous": None, "pending": False, "rejected": []})
+    Path(deployment.quadlet_path).write_bytes(b"private value\xff")
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=41, pw_gid=43))
+    with pytest.raises(swap.Refused, match=f"^{swap.LIVE_UNIT_NOT_RUNNING}$"):
+        box(root, settings, deployment, Systemd(local=True)).ensure_running(PIN)
 
 
 def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, settings, deployment):
@@ -1127,6 +1199,32 @@ def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, t
     assert promote.main(["run", *args]) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "unchanged"
     assert promote.main(["recover", *args]) == 0
+
+
+def test_failed_rollback_records_down_and_pages_without_closing_the_pending_swap(
+        candidate, tmp_path, settings, deployment, monkeypatch, capsys):
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    state = swap.read_pointer(root)
+    swap.atomic_json(root / "pointer.json", {**state, "pending": True})
+    now = 1000.0
+    monkeypatch.setattr(promote.time, "time", lambda: now)
+    monkeypatch.setattr(promote.metrics, "queue_metrics", lambda record, outbox: None)
+
+    def refused(runtime, release):
+        raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
+
+    monkeypatch.setattr(live.BoxRuntime, "activate", refused)
+    pages = []
+    assert promote.main(["recover", *args], page=lambda *notice: pages.append(notice)) == 0
+    record = json.loads((root / "last-record.json").read_text())
+    assert record["outcome"] == "down" and swap.read_pointer(root)["pending"] is True
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert envelope["status"] == "error" and not pages
+    now += promote.LAG_S
+    assert promote.main(["recover", *args], page=lambda *notice: pages.append(notice)) == 0
+    assert promote.main(["recover", *args], page=lambda *notice: pages.append(notice)) == 0
+    assert len(pages) == 1
 
 
 def test_pending_publication_retry_still_repairs_a_stopped_live_unit(candidate, tmp_path, settings,

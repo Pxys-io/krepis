@@ -390,6 +390,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
     except Refused:
         interrupted = False  # promote refuses an unreadable pointer below, and the release lag ages
     if args.command == "recover" or interrupted:
+        result: dict[str, object] | None
         try:
             _, result = transaction(lambda: recover(root=root, runtime=runtime))
         except (Refused, image.ImageRefused, ValueError) as error:

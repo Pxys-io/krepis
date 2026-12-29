@@ -87,7 +87,9 @@ def userns_line(container_uid: int, container_gid: int, uid: int, gid: int) -> s
     return f"UserNS=auto:uidmapping={container_uid}:{uid}:1,gidmapping={container_gid}:{gid}:1"
 
 
-_USERNS = re.compile(r"auto:uidmapping=(\d+):(\d+):1,gidmapping=(\d+):(\d+):1")
+# Kept Quadlets use Podman's single-ID auto mappings, with one mapping per UID and GID.
+_USERNS = re.compile(r"auto:uidmapping=([0-9]{1,10}):([0-9]{1,10}):1,gidmapping=([0-9]{1,10}):([0-9]{1,10}):1")
+_ACCOUNT_MISSING = "the agent's account does not exist on this host"
 
 
 def _userns_entries(unit: str) -> list[tuple[int, int, int, str]]:
@@ -97,10 +99,15 @@ def _userns_entries(unit: str) -> list[tuple[int, int, int, str]]:
     for index, raw in enumerate(unit.splitlines(keepends=True)):
         body = raw.rstrip("\r\n")
         stripped = body.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        # Generated Quadlets have no continuations. Don't count a continued value as a directive.
+        if stripped.endswith("\\"):
+            raise swap.Refused("release unit has an unsupported line continuation")
         if stripped.startswith("[") and stripped.endswith("]"):
             section = stripped[1:-1].strip()
             continue
-        if section != "Container" or not stripped or stripped.startswith(("#", ";")):
+        if section != "Container":
             continue
         match = re.match(r"^([ \t]*UserNS[ \t]*=[ \t]*)(.*?)([ \t]*)$", body)
         if match is None:
@@ -120,10 +127,7 @@ def _unit_userns(unit: str) -> tuple[int, int, int, int]:
     match = _USERNS.fullmatch(entries[0][3])
     if match is None:
         raise swap.Refused("release unit has an unsupported UserNS mapping")
-    try:
-        container_uid, uid, container_gid, gid = (int(part) for part in match.groups())
-    except (ValueError, OverflowError):
-        raise swap.Refused("release unit has an unsupported UserNS mapping") from None
+    container_uid, uid, container_gid, gid = (int(part) for part in match.groups())
     if max(container_uid, container_gid, uid, gid) > 4294967295:
         raise swap.Refused("release unit has an unsupported UserNS mapping")
     return container_uid, container_gid, uid, gid
@@ -145,15 +149,15 @@ def _replace_userns(unit: str, line: str) -> str:
 
 def _read_release_json(path: Path) -> dict[str, object] | None:
     try:
-        text = path.read_text()
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        raise swap.Refused(f"unreadable release file {path.name}") from None
-    try:
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return None
         value: object = json_document(text)
-    except (ValueError, RecursionError):
-        raise swap.Refused(f"unreadable release file {path.name}") from None
+    except (OSError, ValueError, RecursionError) as error:
+        raise swap.Refused(f"unreadable release file {path.name} ({type(error).__name__})") from None
     if not isinstance(value, dict):
         raise swap.Refused(f"unreadable release file {path.name}")
     return cast(dict[str, object], value)
@@ -179,21 +183,22 @@ def _validate_secrets(row: dict[str, object]) -> None:
         raise swap.Refused("release secrets.json is invalid")
 
 
-def _validate_image(row: dict[str, object]) -> None:
+def _image_account(row: dict[str, object], name: str) -> dict[str, object] | None:
     if not all(_valid_text(row.get(key)) for key in ("podman", "cosign", "cache")):
         raise swap.Refused("release image.json is invalid")
     try:
         _ = ImagePin.model_validate(row.get("pin"))
     except (ValueError, TypeError):
         raise swap.Refused("release image.json is invalid") from None
-    if "account" in row:
-        account = row["account"]
-        if not isinstance(account, dict):
-            raise swap.Refused("release image.json has an invalid account")
-        fields = cast(dict[str, object], account)
-        if not _valid_text(fields.get("name")) or not all(
-                _valid_int(fields.get(key)) for key in ("uid", "gid")):
-            raise swap.Refused("release image.json has an invalid account")
+    if "account" not in row:
+        return None
+    account = row["account"]
+    if not isinstance(account, dict):
+        raise swap.Refused("release image.json has an invalid account")
+    fields = cast(dict[str, object], account)
+    if fields.get("name") != name or not all(_valid_int(fields.get(key)) for key in ("uid", "gid")):
+        raise swap.Refused("release image.json has an invalid account")
+    return fields
 
 
 def _release_updates(release_dir: Path, unit: str, uid: int, gid: int, account: str
@@ -212,11 +217,9 @@ def _release_updates(release_dir: Path, unit: str, uid: int, gid: int, account: 
     image = _read_release_json(release_dir / "image.json")
     new_image = None
     if image is not None:
-        _validate_image(image)
-        if "account" in image:
-            fields = cast(dict[str, object], image["account"])
-            if fields.get("name") != account or fields.get("uid") != uid or fields.get("gid") != gid:
-                new_image = {**image, "account": {**fields, "name": account, "uid": uid, "gid": gid}}
+        fields = _image_account(image, account)
+        if fields is not None and (fields["uid"], fields["gid"]) != (uid, gid):
+            new_image = {**image, "account": {**fields, "uid": uid, "gid": gid}}
     return new_unit, new_secrets, new_image
 
 
@@ -305,8 +308,8 @@ def atomic_text(path: Path, text: str) -> None:
         raise
 
 
-#: Marks a release's staged job timers as installed and enabled; a repair interrupted before this
-#: file is written is completed by the next ensure_running.
+#: Written only after reload, start and timer enable succeed. A missing marker means the next
+#: ensure_running must install the release again, even if the files already look current.
 LIVE_TIMERS_STATE = "live-timers.json"
 
 
@@ -410,7 +413,9 @@ class BoxRuntime:
         try:
             return pwd.getpwnam(self.deployment.account)
         except KeyError:
-            raise swap.Refused("the agent's account does not exist on this host") from None
+            raise swap.Refused(_ACCOUNT_MISSING) from None
+        except (OSError, ValueError) as error:
+            raise swap.Refused(f"cannot look up the agent's account ({type(error).__name__})") from None
 
     def prepare(self, record: dict[str, object], release: Release) -> None:
         """Stage `<root>/rel-<inputs>/`: the config, the role and the unit, from the slot's commit
@@ -528,21 +533,22 @@ class BoxRuntime:
         self._activate(release, None)
 
     def _activate(self, release: str | None, identity: pwd.struct_passwd | None) -> None:
-        source = (self.root / "bundle-unit.service" if release is None else
-                  swap.release_dir(self.root, release) / Path(self.deployment.quadlet_path).name)
-        if release is None and not source.exists() and not Path(self.deployment.bundle_unit).exists():
+        release_dir = None if release is None else swap.release_dir(self.root, release)
+        source = (self.root / "bundle-unit.service" if release_dir is None else
+                  release_dir / Path(self.deployment.quadlet_path).name)
+        if release_dir is None and not source.exists() and not Path(self.deployment.bundle_unit).exists():
             # No retained bundle and no bundle unit: nothing ran before this agent's first release (a first install,
             # see `first_install`), so going back means taking the agent off again, never keeping a failed candidate.
             self._remove()
             return
         # Read the unit before stopping anything: a release without one must leave the running unit alone.
         try:
-            unit = source.read_text()
+            with source.open(newline="") as stream:
+                unit = stream.read()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
-        except (OSError, ValueError):
-            raise swap.Refused(f"unreadable unit file {source.name}") from None
-        release_dir = None if release is None else swap.release_dir(self.root, release)
+        except (OSError, ValueError) as error:
+            raise swap.Refused(f"unreadable unit file ({type(error).__name__})") from None
         new_unit, new_secrets, new_image = unit, None, None
         if release_dir is not None:
             if identity is None:
@@ -556,16 +562,16 @@ class BoxRuntime:
             stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
         except OSError as error:
             raise swap.Refused(f"unreadable installed job timers ({type(error).__name__})") from None
+        _remove_file(self.root / LIVE_TIMERS_STATE)
         if stale:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
         for path in stale:
             _remove_file(path)
         self._stop()
-        if release is None:
+        if release_dir is None:
             _write_text(Path(self.deployment.bundle_unit), unit)
             _remove_file(Path(self.deployment.quadlet_path))
         else:
-            assert release_dir is not None
             if new_secrets is not None:
                 _write_json(release_dir / "secrets.json", new_secrets)
             if new_image is not None:
@@ -580,9 +586,7 @@ class BoxRuntime:
         self._start()
         if timers:
             _checked(self.run, ["systemctl", "enable", "--now", *sorted(timers)])
-        if release is None:
-            _remove_file(self.root / LIVE_TIMERS_STATE)
-        else:
+        if release is not None:
             _write_json(self.root / LIVE_TIMERS_STATE, {"release": release, "timers": sorted(timers)})
 
     def _stop(self) -> None:
@@ -657,62 +661,49 @@ class BoxRuntime:
                                      cache=self.verified, runner_version=slot.runner_version())
         except signed.ImageRefused as refused:
             raise swap.Refused(refused.code) from None
-        release = cast("str | None", swap.read_pointer(self.root).get("current"))
-        installed_path = Path(self.deployment.quadlet_path)
-        try:
-            installed = installed_path.read_text()
-        except FileNotFoundError:
-            installed = None
-        except (OSError, ValueError):
-            raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
-        restore_unit = release is not None and installed is None
-        identity = None
-        if release is not None and installed is not None:
-            identity = self._identity()
-            release_dir = swap.release_dir(self.root, release)
-            try:
-                installed_new, secrets, image = _release_updates(
-                    release_dir, installed, identity.pw_uid, identity.pw_gid, self.deployment.account)
-                restore_unit = installed_new != installed or secrets is not None or image is not None
-                if not restore_unit:
-                    try:
-                        source = (release_dir / installed_path.name).read_text()
-                    except (OSError, ValueError):
-                        restore_unit = True
-                    else:
-                        source_new, source_secrets, source_image = _release_updates(
-                            release_dir, source, identity.pw_uid, identity.pw_gid, self.deployment.account)
-                        restore_unit = (source_new != source or source_secrets is not None
-                                        or source_image is not None)
-                if not restore_unit:
-                    timers = _read_timers(release_dir)
-                    restore_unit = not self._timers_current(release, timers)
-            except swap.Refused:
-                restore_unit = True
-        if self._active() and not restore_unit:
-            return swap.LIVE_IMAGE_RESTORED if restored else None
-        # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
         try:
             with swap.leads_lock(self.root, shared=False):
-                if release is not None:
-                    waiting = swap.lead_wait(self.root, self, release, time.time(), lead_run.UNIT_LIMIT_S)
-                    if waiting is not None:
-                        raise swap.Refused(swap.LEAD_RUNNING)
-                if restore_unit:
-                    self._activate(release, identity)
-                else:
-                    if installed is not None:
-                        _checked(self.run, ["systemctl", "daemon-reload"])
-                    self._start()
+                return self._ensure_unit(restored)
         except swap.Refused as error:
-            if str(error) in ("the agent's account does not exist on this host", swap.LEAD_RUNNING):
+            if str(error) in (_ACCOUNT_MISSING, swap.LEAD_RUNNING):
                 raise
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
-        except subprocess.TimeoutExpired:
+        except (OSError, ValueError, subprocess.SubprocessError):
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
+
+    def _ensure_unit(self, image_restored: bool) -> str | None:
+        release = cast("str | None", swap.read_pointer(self.root).get("current"))
+        installed = Path(self.deployment.quadlet_path)
+        identity = self._identity() if release is not None else None
+        restore_unit = release is not None and identity is not None and not self._installation_current(
+            release, installed, identity)
+        if not restore_unit and self._active():
+            return swap.LIVE_IMAGE_RESTORED if image_restored else None
+        if release is not None and swap.lead_wait(self.root, self, release, time.time(), lead_run.UNIT_LIMIT_S):
+            raise swap.Refused(swap.LEAD_RUNNING)
+        if restore_unit:
+            self._activate(release, identity)
+        else:
+            if release is not None or installed.is_file():
+                _checked(self.run, ["systemctl", "daemon-reload"])
+            self._start()
         if not self._active():
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
         return swap.LIVE_UNIT_RESTORED if restore_unit else swap.LIVE_UNIT_RESTARTED
+
+    def _installation_current(self, release: str, installed: Path, identity: pwd.struct_passwd) -> bool:
+        # The release directory can reach a new host without its /etc files, or with different host IDs.
+        release_dir = swap.release_dir(self.root, release)
+        uid, gid = identity.pw_uid, identity.pw_gid
+        try:
+            if _unit_userns(installed.read_text())[2:] != (uid, gid):
+                return False
+        except (FileNotFoundError, swap.Refused):
+            return False
+        source = (release_dir / installed.name).read_text()
+        unit, secrets, image = _release_updates(release_dir, source, uid, gid, self.deployment.account)
+        return (unit == source and secrets is None and image is None
+                and self._timers_current(release, _read_timers(release_dir)))
 
     def health(self, since: float) -> str | None:
         status = _checked(self.run, ["systemctl", "show", self.deployment.unit,
