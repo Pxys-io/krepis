@@ -42,7 +42,7 @@ const plans = {
   'claude-plan': {
     family: 'claude',
     adapter: '@agentclientprotocol/claude-agent-acp',
-    version: /^anthropic\/claude-plan\/(claude-[\w.-]+)$/,
+    version: /^(?:anthropic\/claude-plan\/)?(claude-[\w.-]+)$/, // LiteLLM's name for it, or its maker's.
     path: /^\/anthropic\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?|$)/,
     work: /^\/anthropic\/v1\/messages(?:\?|$)/,
     modes: { write: 'auto', review: 'plan' },
@@ -92,7 +92,7 @@ const plans = {
   'chatgpt-plan': {
     family: 'openai',
     adapter: '@agentclientprotocol/codex-acp',
-    version: /^openai\/chatgpt-plan\/([\w.-]+)$/,
+    version: /^(?:openai\/chatgpt-plan\/)?([\w.-]+)$/,
     path: /^\/backend-api\/codex\/(?:responses|models)(?:\?|$)/,
     work: /^\/backend-api\/codex\/responses(?:\?|$)/,
     // For now a process answers one prompt, with only the product's own tools. Codex can't be without apply_patch: in this
@@ -249,17 +249,18 @@ function mayStart(usage, mode) {
 
 async function discover(router) {
   const { rows: listed, usage } = await read(router, '/v1/models');
-  const { mode, model: named } = listed?.find((row) => row.id === model) ?? {};
+  const rows = listed?.filter((row) => row.id === model) ?? [];
+  const [{ mode } = {}] = rows;
   if (!Object.hasOwn(plans, mode)) throw -32602;
   plan = plans[mode];
   mayStart(usage, mode);
   // agentgateway's list names the version. LiteLLM's can't, and answers a question of its own: that goes with LiteLLM.
-  if (named) return named;
-  const { rows: info } = await read(router, '/v1/model/info');
-  const versions = new Set(info?.filter((row) => row.model_name === model)
-    .map((row) => row.litellm_params?.model));
+  const named = rows.some((row) => 'model' in row) ? rows.map((row) => row.model)
+    : (await read(router, '/v1/model/info')).rows?.filter((row) => row.model_name === model)
+      .map((row) => row.litellm_params?.model);
+  const versions = new Set(named);
   const [entry] = versions;
-  const version = plan.version.exec(entry ?? '')?.[1];
+  const version = typeof entry === 'string' && plan.version.exec(entry)?.[1];
   if (versions.size !== 1 || !version) throw -32000;
   return version;
 }

@@ -79,7 +79,7 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns, shared, usage } = {}) {
+async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns, shared, usage, named = plan && [plan.runs] } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -103,8 +103,11 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
     const json = (data) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (usage !== undefined) response.setHeader('krepis-plan-usage', typeof usage === 'string' ? usage : JSON.stringify(usage));
     // For Codex as agentgateway answers, for Claude as LiteLLM does.
-    if (request.url === '/v1/models') return json({ data: [{ id: model, mode: 'claude-plan', ...(plan && { mode: plan.mode, model: plan.runs }) }] });
-    if (request.url === '/v1/model/info' && !plan) {
+    if (request.url === '/v1/models') {
+      const row = { id: model, mode: plan?.mode ?? 'claude-plan' };
+      return json({ data: named ? named.map((version) => ({ ...row, model: version })) : [row] });
+    }
+    if (request.url === '/v1/model/info' && !named) {
       return json({ data: [{ model_name: model, litellm_params: { model: 'anthropic/claude-plan/' + runs } }] });
     }
     if (request.url === '/renew') return renewed === 200 ? json(chatgpt('second')) : response.writeHead(renewed).end('{}');
@@ -409,6 +412,14 @@ for (const [says, plan, usage, code, until] of [
     const { hello, requests } = await fixture(t, { plan, usage });
     assert.equal(hello?.error.code, code);
     assert.equal(hello?.error.data.resetsAt, until);
+    assert.deepEqual(requests, []);
+  });
+}
+
+for (const named of [['gpt-6.2-sol'], [' '], [''], [null], [true], [version, 'claude-other-1']]) {
+  test('starts no version that the list does not name clearly: ' + JSON.stringify(named), async (t) => {
+    const { hello, requests } = await fixture(t, { named });
+    assert.equal(hello.error.code, -32000);
     assert.deepEqual(requests, []);
   });
 }
