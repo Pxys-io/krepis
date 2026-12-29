@@ -4,12 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from krepis.host_units import Units
+from krepis.unit_memory import Memory
 
-from .settings import Deployment
+from .settings import RUNTIME, Deployment
 
 PROXY_UNIT = "litellm-proxy.service"
-#: systemd creates it empty for each start and removes it at each stop.
-RUNTIME = "litellm-proxy"
+IDENTITY_UNIT = "litellm-proxy-identity"
+IDENTITY_MEMORY = Memory(high="192M", max="256M")
 #: Someone waits for every answer, so on a busy host the router goes before the jobs, which have 100 or less.
 CPU_WEIGHT = 1000
 
@@ -33,6 +34,8 @@ def render(deployment: Deployment, directory: Path) -> None:
     command = f"{router.venv}/bin/python -I -m krepis.router_host"
     config = f"--config {unit.config_path}"
     needs = " ".join(("network-online.target", *([router.local_database.unit] if router.local_database else ())))
+    # Each start brings a new proof, because a provider takes each one once. `-`: without one the other providers are served.
+    identity = f"ExecStartPre=-{command} identity {config}\n" if router.federations else ""
     # No start limit: after an outage of the secret store the router comes back without anyone acting.
     # A crash loop still shows, because the deployer reports a worker that does not stay up.
     # KillMode=mixed: at a stop litellm writes the spend it holds, through its database engine, a child process. systemd
@@ -46,9 +49,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User={router.user}
-RuntimeDirectory={RUNTIME}
+RuntimeDirectory={Path(RUNTIME).name}
 RuntimeDirectoryMode=0700
-ExecStart={command} serve {config}
+{identity}ExecStart={command} serve {config}
 ExecStartPost={command} ready {config}
 Restart=always
 RestartSec={unit.restart_s}
@@ -62,5 +65,12 @@ WantedBy=multi-user.target
 """
     units = Units(deployment.deploy, router.path)
     units.files[PROXY_UNIT] = proxy
+    if router.federations:
+        # A sign-in lives twice as long as its proof still had, so 20 minutes or more. To renew it litellm needs a new proof.
+        units.files[f"{IDENTITY_UNIT}.service"] = "\n".join((
+            "[Unit]", "Description=Renew the proof of identity that the router signs in with", "", "[Service]", "Type=oneshot",
+            f"User={router.user}", f"ExecStart={command} identity {config}", "TimeoutStartSec=60", "NoNewPrivileges=yes",
+            *IDENTITY_MEMORY.settings(), ""))
+        units.timer(IDENTITY_UNIT, "Renew the router's proof of identity", "OnActiveSec=1min", "OnUnitInactiveSec=4min")
     units.deployer(unit.deploy_memory)
     units.write(directory)

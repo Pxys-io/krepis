@@ -335,6 +335,67 @@ def test_the_real_litellm_gives_each_kind_of_provider_its_key_and_no_header_of_t
     assert "x-upstream-host" not in headers and sum(PROVIDER_KEY in text for text in headers.values()) == 1
 
 
+FEDERATION = {"anthropic_federation_rule_id": "example-rule", "anthropic_organization_id": "example-org",
+              "anthropic_service_account_id": "example-account", "anthropic_federation_workspace_id": "example-workspace"}
+FEDERATED: dict[str, object] = {"address": "https://example.com/v1", "federation": FEDERATION}
+
+
+def test_a_provider_that_takes_the_hosts_identity_is_served_without_any_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that is left anywhere wins over the identity, and litellm then bills it without a word."""
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    calls: Calls = []
+    config = release(tmp_path, _upstreams({PROVIDER: FEDERATED}))
+    with pytest.raises(Exec):
+        host.serve(*loaded(config), fetch=lambda name: MASTER_KEY if name == "/example/router/master-key" else pytest.fail(name),
+                   execve=capture_exec(calls))
+    environment = calls[0][2]
+    [params] = [row["litellm_params"] for row in yaml.safe_load((tmp_path / "litellm_config.yaml").read_text())["model_list"]
+                if row["model_name"] == "alpha"]
+    assert "api_key" not in params and params["api_base"] == "https://example.com/v1"
+    assert FEDERATION.items() <= params.items() and params["anthropic_identity_token_file"] == "/run/litellm-proxy/identity"
+    assert host.upstream_key_name(PROVIDER) not in environment
+    assert environment["LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS"] == "/run/litellm-proxy"
+    assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
+    proof = "-m krepis.router_host identity --config /srv/example/current/config/config.yaml"
+    assert f"ExecStartPre=-/srv/example/current/venv/bin/python -I {proof}" in (tmp_path / "units/litellm-proxy.service").read_text()
+    assert proof in (tmp_path / "units/litellm-proxy-identity.service").read_text()
+    assert "OnUnitInactiveSec=4min" in (tmp_path / "units/litellm-proxy-identity.timer").read_text()
+
+
+@pytest.mark.parametrize("sign_in", [{}, {"key": "/x", "federation": FEDERATION}], ids=["none", "both"])
+def test_an_upstream_with_no_sign_in_or_two_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], sign_in: dict[str, object],
+) -> None:
+    config = release(tmp_path, _upstreams({PROVIDER: {"address": "https://example.com/v1", **sign_in}}))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "not_one_sign_in" in capfd.readouterr().err
+
+
+def test_a_new_proof_replaces_the_old_one_and_only_the_router_can_read_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import boto3
+    from botocore.stub import Stubber
+
+    client = boto3.client("sts", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+    monkeypatch.setattr(boto3, "client", lambda *_args, **_settings: client)
+    router, _ = loaded(release(tmp_path, _upstreams({PROVIDER: FEDERATED})))
+    folder = tmp_path / "runtime"
+    with Stubber(client) as sts:
+        host.write_identity(router, folder)  # the router is stopped, and the timer runs on
+        folder.mkdir()
+        for proof in ("first-proof", "second-proof"):
+            sts.add_response("get_web_identity_token", {"WebIdentityToken": proof}, {
+                "Audience": ["https://example.com/v1"], "SigningAlgorithm": "RS256", "DurationSeconds": 900})
+            host.write_identity(router, folder)
+            [file] = folder.iterdir()
+            assert (file.name, file.read_text(), file.stat().st_mode & 0o777) == ("identity", proof, 0o600)
+    assert "-proof" not in capsys.readouterr().err
+
+
 def _key(answer: object) -> Callable[[str], str]:
     """A secret store that gives *answer* for the provider's key."""
     def fetch(name: str) -> str:
@@ -970,7 +1031,7 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
 
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
               status: int = 200, answer: str = MODELS, listens: bool = True,
-              upstream_key: str | None = None) -> tuple[int, Path]:
+              upstream_key: str | None = None, upstream: dict[str, object] | None = None) -> tuple[int, Path]:
         env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
                **({host.upstream_key_name(PROVIDER): PROVIDER_KEY} if upstream_key == "held" else {}),
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
@@ -979,7 +1040,9 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
         monkeypatch.setattr(host, "ssm_secret", lambda _name, region: stored)
         while listens and not host._listens(proxy.pid, port):
             time.sleep(0.05)
-        upstreams = {PROVIDER: {"address": "https://example.com/v1", "key": "/x"}} if upstream_key else {}
+        if upstream_key:
+            upstream = {"address": "https://example.com/v1", "key": "/x"}
+        upstreams = {PROVIDER: upstream} if upstream else {}
         return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}, scan_requests=True, upstreams=upstreams))
 
     yield start
@@ -1021,6 +1084,22 @@ def test_a_router_that_could_not_be_asked_is_never_reported(
     out, err = capsys.readouterr()
     assert out == "" and reason in err.splitlines()[-1]
     assert "LEAKED" not in err and MASTER_KEY not in err
+
+
+@pytest.mark.parametrize("age, code", [(None, 1), (1000, 1), (10, 0)], ids=["no-proof", "old-proof", "new-proof"])
+def test_a_router_whose_proof_of_identity_ran_out_is_not_healthy(
+    running: Callable[..., tuple[int, Path]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], age: int | None, code: int,
+) -> None:
+    """Its calls to that provider all fail, while the model list still answers."""
+    _, config = running(upstream=FEDERATED)
+    proof = tmp_path / "identity"
+    monkeypatch.setattr(host, "IDENTITY", str(proof))
+    if age is not None:
+        proof.write_text("example")
+        os.utime(proof, (time.time() - age,) * 2)
+    assert main(["report", "--config", str(config)]) == code
+    assert ("no valid proof of identity" in capsys.readouterr().err) == bool(code)
 
 
 def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:
