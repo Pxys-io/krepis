@@ -522,11 +522,14 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
                 failure = Refused(f"bot_{name}_unanswered", error=type(error).__name__)
                 answer = {}
                 break
-            if answer.get("outcome") == "ok":
+            status, reason = answer.get("outcome"), answer.get("reason")
+            if status == "ok":
                 record["outcome"] = "applied"
-            elif answer.get("outcome") == "refused":
+            elif status == "refused" or (
+                status == "failed" and "failed_step" not in answer
+                and reason in ("github_http_404", "github_http_410", "github_http_422")
+            ):
                 record["outcome"] = "refused"
-                reason = answer.get("reason")
                 if isinstance(reason, str):
                     record["reason"] = reason[:MAX_REASON]
                 if failure is None:
