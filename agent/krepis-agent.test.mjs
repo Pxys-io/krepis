@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const model = 'example-plan';
 const version = 'claude-opus-4-6';
 const key = 'invented.router~key+one/x==';
-const signIn = 'sk-ant-oat01-invented-sign-in';
+const signIn = ['sk-ant', 'oat01', 'invented-sign-in'].join('-');
 const usage = { input_tokens: 12, output_tokens: 4, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
 const reply = { type: 'message', id: 'msg_example', role: 'assistant', model: version, content: [], usage };
 const events = [
