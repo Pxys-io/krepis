@@ -1,6 +1,8 @@
 //! agentgateway asks this program about each request before it leaves: 200 lets it go on, anything else is the caller's
 //! answer. It refuses a request that holds a secret. If it doesn't answer, agentgateway refuses the request itself.
 
+mod limit;
+
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -215,7 +217,10 @@ async fn main() -> Result<()> {
         !found(&scanner, secret.as_bytes())?.is_empty(),
         "the scan doesn't find a made-up secret"
     );
-    let app = app(scanner);
+    let mut app = app(scanner);
+    if let Some(plans) = std::env::args_os().nth(2) {
+        app = limit::layer(app, plans.into());
+    }
     let socket = ListenFd::from_env()
         .take_unix_listener(0)?
         .context("start it with a systemd socket")?;
