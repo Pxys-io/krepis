@@ -17,7 +17,7 @@ use listenfd::ListenFd;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Formatter},
     path::Path,
     sync::Arc,
@@ -135,21 +135,7 @@ fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
     }
 }
 
-/// The runs of character classes in a text: small letters are `a`, capitals `A`, digits `0`, and punctuation `·`.
-fn shape(text: &[u8]) -> String {
-    let mut out = Vec::from_iter(text.iter().map(|byte| match byte {
-        b'a'..=b'z' => 'a',
-        b'A'..=b'Z' => 'A',
-        b'0'..=b'9' => '0',
-        b'!'..=b'~' => '·',
-        _ => ' ',
-    }));
-    out.dedup();
-    out.into_iter().collect()
-}
-
-/// The rules that found something, each with the shape of what it found and of the text before it: that tells a false alarm.
-fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeMap<String, String>> {
+fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeSet<String>> {
     let mut text = String::new();
     lines(&mut Vec::new(), &serde_json::from_slice(body)?, &mut text);
     ensure!(text.len() <= LONGEST_TEXT, "its lines are too long");
@@ -158,16 +144,10 @@ fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeMap<String, String>> {
         &ScanControl::default().with_deadline(Instant::now() + LONGEST_SCAN),
     )?;
     let visible = found.into_iter().filter(|found| found.rule().visible());
-    Ok(visible
-        .map(|found| {
-            let at = found.location;
-            let around = text.as_bytes().get(at.start_offset.saturating_sub(60)..at.end_offset);
-            (found.rule_id, shape(around.unwrap_or_default()))
-        })
-        .collect())
+    Ok(visible.map(|found| found.rule_id).collect())
 }
 
-async fn scan(scanner: Arc<Scanner>, body: Bytes) -> Result<BTreeMap<String, String>> {
+async fn scan(scanner: Arc<Scanner>, body: Bytes) -> Result<BTreeSet<String>> {
     let turn = SCANS.acquire().await?;
     spawn_blocking(move || {
         let _turn = turn; // until the scan is over, also when nobody waits for it any more
@@ -181,20 +161,18 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
         return StatusCode::OK.into_response(); // such as the question which models there are
     }
     let size = body.len();
-    let (status, kind, why, shapes) = match scan(scanner, body).await {
+    let (status, kind, why) = match scan(scanner, body).await {
         Ok(rules) if rules.is_empty() => return StatusCode::OK.into_response(),
         Ok(rules) => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            Vec::from_iter(rules.keys().map(String::as_str)).join(", "),
-            Vec::from_iter(rules.into_values()),
+            Vec::from_iter(rules).join(", "),
         ),
         // Not why: an error can quote the request.
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
             "the request can't be scanned".into(),
-            vec![],
         ),
     };
     // agentgateway sets it, and passes no header of the caller's own but the encoding. Anything but a name isn't written.
@@ -202,7 +180,7 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
     let caller = caller.filter(|name| name.len() <= 20 && name.bytes().all(|byte| byte.is_ascii_lowercase()));
     println!(
         "{}",
-        json!({"step": "refused", "status": status.as_u16(), "caller": caller, "bytes": size, "why": why, "shapes": shapes})
+        json!({"step": "refused", "status": status.as_u16(), "caller": caller, "bytes": size, "why": why})
     );
     let answer = json!({"type": "error", "error": {"type": kind, "message": format!("secret scan: {why}")}});
     let retry = if status.is_client_error() { "false" } else { "true" };
@@ -339,12 +317,5 @@ mod tests {
         assert_eq!(status(&app, packed, Some("zstd")).await, 400);
         assert_eq!(status(&app, "not JSON", None).await, 503);
         assert_eq!(status(&app, "", None).await, 200);
-    }
-
-    #[test]
-    fn a_secret_reaches_the_log() {
-        let line = concat!("a-key.service: TO", "KEN=x7Kq2mZp9RtV+/4wé");
-        assert_eq!(shape(line.as_bytes()), "a·a·a· A·a0Aa0aAa0AaA·0a ");
-        assert_eq!(shape(b"!@#$%^&*"), "·");
     }
 }
