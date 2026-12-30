@@ -164,7 +164,16 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         sources = {destination: source for destination, (source, _) in mounts_seen.items()}
         state_root, config_source = Path(sources[state_dir]), Path(sources[deployment.config_target])
     runs = state_root / lead_run.RUNS
+    findings: list[dict[str, str]] = []
     if args[0] == "run":
+        def trace(folder: int) -> None:
+            if leads.traces is not None:
+                error = lead_run.upload_trace(folder, args[2], s3, leads.traces,
+                                              now.astimezone(timezone.utc).date().isoformat())
+                if error:
+                    event[lead_run.TRACE_UPLOAD_ERROR] = error
+                    findings.append({"key": lead_run.TRACE_UPLOAD_ERROR, "detail": error})
+
         # Only an API lead runs in the live container itself, whose sandbox holds no write credential.
         try:
             done = lead_run.finish(
@@ -173,10 +182,11 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 config_target=deployment.config_target, config_source=config_source,
                 folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
                 ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot),
-                apply=leads.apply)
+                apply=leads.apply, trace=trace)
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)
-        return _published(s3, settings, build, agent, op, cadence(op, leads.check_minutes), now, event, failed, done)
+        return _published(s3, settings, build, agent, op, cadence(op, leads.check_minutes), now, event, failed, done,
+                          findings)
     # Snapshot before starting the fire: another check may see the new lead live or a later item update.
     pending = _fires(state_root / IDLE_ITEMS if args[0] == "fire" else None)
     if pending is None:
@@ -217,7 +227,6 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if result is None:
         return failed("lead_timeout")
     fields: dict[str, object] = {}
-    findings: list[dict[str, str]] = []
     started: list[str] = []
     if args[0] == "check":
         # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own

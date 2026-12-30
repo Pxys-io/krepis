@@ -564,7 +564,8 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
 class ObjectStore(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]: ...
 
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str,
+                   IfNoneMatch: str = ...) -> object: ...
 
 
 def s3_client(region: str) -> ObjectStore:  # pragma: no cover - live

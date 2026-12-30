@@ -94,6 +94,12 @@ class LeadBot(StrictModel):
     owner: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,39}$")]
 
 
+class S3Prefix(StrictModel):
+    bucket: S3BucketName
+    #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
+    key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
+
+
 class LeadSettings(StrictModel):
     """`agens lead` for this agent (track leads fired as Claude Code routines), run in its own short-lived container
     from the live image: the lead's credentials are mounted there and never into the live container, so the process
@@ -110,6 +116,8 @@ class LeadSettings(StrictModel):
     #: What an API lead run does with its plan: `record` records each action as planned and sends nothing; `apply`
     #: sends each action to the bot as one request.
     apply: Literal["record", "apply"] = "record"
+    #: Host destination for API run traces, partitioned by the run's UTC date.
+    traces: S3Prefix | None = None
 
 
 class OwnPageSettings(StrictModel):
@@ -146,16 +154,12 @@ class WikiSettings(StrictModel):
     own_page: OwnPageSettings | None = None
 
 
-class StateBackupSettings(StrictModel):
+class StateBackupSettings(S3Prefix):
     """A daily, application-consistent copy of the live state database (SQLite online backup API),
     stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
     private text, so it goes where only the backup writer may put and only its restorers may read, never the bucket
     the slot shares with other readers."""
 
-    #: S3 bucket name ("Amazon S3 general purpose bucket naming rules").
-    bucket: S3BucketName
-    #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
-    key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
     check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
     label: UnitLabel
     #: Whole minutes, at least one minute past the one-day cadence, so the envelope's grace is never zero.
