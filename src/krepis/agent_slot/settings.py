@@ -574,6 +574,7 @@ class AgensJob(StrictModel):
 class AgensLeadTrack(StrictModel):
     runner: str | None = None
     repo: str | None = None
+    repos: list[str] | None = None
     number: AgensCount | None = None
 
 
