@@ -464,7 +464,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
             "planned": len(actions), "applied": sum(r["outcome"] == "applied" for r in records),
             "refused": len(refused), "run_id": fire, **proof}
     if refused:
-        done["bot_reason"] = _bot_token(refused[0].get("reason"))
+        done["bot_reason"] = _bot_token(refused[0].get("bot_reason"))
     if failure is not None and (not done["applied"] or any(r["outcome"] == "unanswered" for r in records)):
         failure.detail.update(done)
         raise failure
@@ -498,7 +498,7 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
                 record["outcome"] = "refused"
                 reason = answer.get("reason")
                 if isinstance(reason, str):
-                    record["reason"] = reason[:MAX_REASON]
+                    record["bot_reason"] = reason[:MAX_REASON]
                 if failure is None:
                     failure = Refused(f"bot_{name}_refused")
             else:
