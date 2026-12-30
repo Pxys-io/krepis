@@ -292,12 +292,15 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, co
     assert [request["action"] for request in asked] == ["issue-comment"]
 
 
-def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config):
+@pytest.mark.parametrize("reply", [None, {}, {"outcome": "failed"}], ids=["timeout", "empty", "failed"])
+def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config, reply):
     asked = []
 
     def broken(request):
         asked.append(request)
         if len(asked) == 2:
+            if reply is not None:
+                return reply
             raise TimeoutError("read timed out")
         return {"outcome": "ok"}
 
@@ -315,26 +318,42 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
                                   {**sent()[2], "outcome": "planned"}]
 
 
-@pytest.mark.parametrize("denied", [1, 3])
-def test_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, denied):
+def test_one_refusal_keeps_the_run_applied_and_check_ok(folder, config, monkeypatch):
+    state = str(Path(RUNS_TARGET).parent)
+    mounts = {state: (folder.parent, []), "/etc/agens.json": (config, [])}
+    monkeypatch.setattr(lead, "live_container", lambda *args: ("image", ["node", "cli.js"], mounts))
+    _, command = setup_run(folder, result(actions=plan()[:2]))
+
+    def answer(request):
+        if request == sent()[0]:
+            return {"outcome": "refused", "reason": "denied"}
+        return {"outcome": "ok"}
+
+    status, line = _run_unit(folder, answer, command=command)
+    assert status == 0
+    assert (line["planned"], line["applied"], line["refused"], line["bot_reason"]) == (2, 1, 1, "denied")
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["outcome"] == "applied"
+    assert outcome["actions"] == [{**sent()[0], "outcome": "refused", "reason": "denied"},
+                                  {**sent()[1], "outcome": "applied"}]
+
+
+def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
     asked = []
 
     def answer(request):
         asked.append(request)
-        if len(asked) <= denied:
-            return {"outcome": "refused", "reason": "denied"}
-        return {"outcome": "ok"}
+        return {"outcome": "refused", "reason": "denied"}
 
     with pytest.raises(lead_run.Refused, match="bot_issue_comment_refused") as failed:
         finish(folder, config, setup_run(folder)[1], asked, ask=answer, apply="apply")
     assert asked == sent()
     detail = failed.value.detail
-    assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 3 - denied, denied)
+    assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 0, 3)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == "failed"
-    assert outcome["actions"][:denied] == [
-        {**action, "outcome": "refused", "reason": "denied"} for action in sent()[:denied]]
-    assert outcome["actions"][denied:] == [{**action, "outcome": "applied"} for action in sent()[denied:]]
+    assert outcome["actions"] == [
+        {**action, "outcome": "refused", "reason": "denied"} for action in sent()]
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
 
@@ -427,7 +446,7 @@ def _write_plan(**fields):
             "action": plan()[0], **fields}
 
 
-def _write_unit(folder, ask, *, apply="apply"):
+def _run_unit(folder, ask, *, apply="apply", command=None):
     def unexpected(*args, **kwargs):
         pytest.fail("an approved write does not use a container or its credentials")
 
@@ -439,9 +458,11 @@ def _write_unit(folder, ask, *, apply="apply"):
     settings = SimpleNamespace(podman="podman", bucket="test", check_path=lambda path: path)
     deployment = SimpleNamespace(state=str(folder.parent / "state.db"), config_target="/etc/agens.json",
                                  container_name="agent-gen", leads=SimpleNamespace(bot=BOT, apply=apply, check_minutes=5))
-    op = f"run-{PROPOSAL}"
+    op = f"run-{PROPOSAL if command is None else FIRE}"
+    if command is not None:
+        deployment.state = str(Path(RUNS_TARGET).parent / "state.db")
     status, line = lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment,
-                            command=unexpected, resolve=unexpected, mount=unexpected, release=unexpected,
+                            command=command or unexpected, resolve=unexpected, mount=unexpected, release=unexpected,
                             s3=store, build=build, now=datetime.now(timezone.utc), ask=ask)
     failure_page.publish_run_failure(status, line, settings=settings, agents={AGENT: deployment}, agent=AGENT,
                                      unit="lead", op=op, s3=store, build=build)
@@ -491,7 +512,7 @@ def test_write_applied(folder, action):
         asked.append(request)
         return {"outcome": "ok", "number": 32, "run_id": "bot-run-1"}
 
-    status, line = _write_unit(folder, answer)
+    status, line = _run_unit(folder, answer)
     assert status == 0, line
     assert {key: line[key] for key in ("agent", "proposal", "repo", "write_outcome", "bot_reason", "run_id")} == {
         "agent": AGENT, "proposal": PROPOSAL, "repo": repo, "write_outcome": "done",
@@ -522,7 +543,7 @@ def test_write_refused(folder, fields, apply, requests):
         asked.append(request)
         return {"outcome": "refused", "reason": "repo_refused", "run_id": "bot-run-2"}
 
-    status, line = _write_unit(folder, answer, apply=apply)
+    status, line = _run_unit(folder, answer, apply=apply)
     assert status == 1 and line["write_outcome"] == "failed" and line["reason"] == "write_refused"
     assert len(asked) == requests
     assert line["bot_reason"] == ("repo_refused" if requests else None)
@@ -543,7 +564,7 @@ def test_write_unanswered_leaves_no_outcome(folder, reply):
             raise TimeoutError("raw_exception_text")
         return reply
 
-    status, line = _write_unit(folder, answer)
+    status, line = _run_unit(folder, answer)
     assert status == 1 and line["reason"] == "write_unconfirmed"
     assert "raw_exception_text" not in json.dumps(line)
     assert len(asked) == 1 and not (folder / f"outcome-{PROPOSAL}.json").exists()
@@ -557,7 +578,7 @@ def test_write_outcome_publish_failure_does_not_redispatch(folder, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(agent_folder, "write", out_of_space)
-    status, line = _write_unit(folder, lambda request: asked.append(request) or {"outcome": "ok", "number": 12})
+    status, line = _run_unit(folder, lambda request: asked.append(request) or {"outcome": "ok", "number": 12})
     assert status == 1 and line["reason"] == "lead_outcome_write_failed" and line["error_type"] == "OSError"
     assert len(asked) == 1 and not (folder / f"outcome-{PROPOSAL}.json").exists()
     assert lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("write started again")) == ([], [])
