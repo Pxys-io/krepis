@@ -16,6 +16,9 @@ import { fileURLToPath } from 'node:url';
 const model = process.argv[2];
 const key = process.env.KREPIS_ROUTER_KEY;
 const signIn = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+// Which part of the product asks and for which task, such as "reviewer example#12", for the router's record of calls.
+// The router keeps the value only if it holds nothing else, and a header can't hold every character.
+const callSite = (process.env.KREPIS_CALL_SITE || 'unknown').replace(/[^\x20-\x7e]/g, '?');
 // The program's tools can read its variables, so it gets this in place of the router's key. Only the relay takes it.
 const pass = randomBytes(24).toString('hex');
 const INSTRUCTIONS = 'Before you start, read the instructions of the project in CLAUDE.md or AGENTS.md, if there are any.';
@@ -67,6 +70,8 @@ const plans = {
         // Not DISABLE_TELEMETRY or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with either, auto mode has no judge and
         // asks for each command.
         DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+        // Each request says what it is for, so that the router's limit stops new work and lets a running task finish.
+        CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1',
       };
     },
     session(params, { version, tools, mode, systemPrompt, maxTurns }) {
@@ -283,7 +288,7 @@ function relay(router, version, terminal) {
       return;
     }
     const target = new URL(router + path);
-    const headers = { ...incoming.headers, host: target.host, 'x-litellm-api-key': 'sk-' + key };
+    const headers = { ...incoming.headers, host: target.host, 'x-litellm-api-key': 'sk-' + key, 'krepis-call-site': callSite };
     const prompt = [...pending].find(([, method]) => method === 'session/prompt')?.[0];
     const work = incoming.method === 'POST' && plan.work.test(path);
     // The program hangs up when a prompt is cancelled. Then nothing has failed.
