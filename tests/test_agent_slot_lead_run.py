@@ -351,7 +351,13 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, co
     assert [request["action"] for request in asked] == ["issue-comment"]
 
 
-@pytest.mark.parametrize("reply", [None, {}, {"outcome": "failed"}], ids=["timeout", "empty", "failed"])
+@pytest.mark.parametrize("reply", [
+    pytest.param(None, id="timeout"),
+    pytest.param({}, id="empty"),
+    pytest.param({"outcome": "failed"}, id="failed"),
+    pytest.param({"outcome": "failed", "reason": "github_http_500"}, id="server-error"),
+    pytest.param({"outcome": "failed", "reason": "github_http_422", "failed_step": "parent"}, id="half-written-issue"),
+])
 def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config, reply):
     asked = []
 
@@ -377,24 +383,36 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
                                   {**sent()[2], "outcome": "planned"}]
 
 
-def test_one_refusal_keeps_the_run_applied_and_check_ok(folder, config, monkeypatch):
+@pytest.mark.parametrize(("reply", "reason"), [
+    ("refused", "denied"),
+    ("failed", "github_http_404"),
+    ("failed", "github_http_410"),
+    ("failed", "github_http_422"),
+])
+def test_one_refused_wait_keeps_the_run_applied_and_check_ok(folder, config, monkeypatch, reply, reason):
     state = str(Path(RUNS_TARGET).parent)
     mounts = {state: (folder.parent, []), "/etc/agens.json": (config, [])}
     monkeypatch.setattr(lead, "live_container", lambda *args: ("image", ["node", "cli.js"], mounts))
-    _, command = setup_run(folder, result(actions=plan()[:2]))
+    comment, edit, wait = plan()
+    _, command = setup_run(folder, result(actions=[comment, wait, edit]))
+    comment_request, edit_request, wait_request = sent()
+    asked = []
 
     def answer(request):
-        if request == sent()[0]:
-            return {"outcome": "refused", "reason": "denied"}
+        asked.append(request)
+        if request == wait_request:
+            return {"outcome": reply, "reason": reason}
         return {"outcome": "ok"}
 
     status, line = _run_unit(folder, answer, command=command)
     assert status == 0
-    assert (line["planned"], line["applied"], line["refused"], line["bot_reason"]) == (2, 1, 1, "denied")
+    assert asked == [comment_request, wait_request, edit_request]
+    assert (line["planned"], line["applied"], line["refused"], line["bot_reason"]) == (3, 2, 1, reason)
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == "applied"
-    assert outcome["actions"] == [{**sent()[0], "outcome": "refused", "bot_reason": "denied"},
-                                  {**sent()[1], "outcome": "applied"}]
+    assert outcome["actions"] == [{**comment_request, "outcome": "applied"},
+                                  {**wait_request, "outcome": "refused", "bot_reason": reason},
+                                  {**edit_request, "outcome": "applied"}]
 
 
 def test_a_refusal_keeps_the_requested_reason_and_reports_only_the_bot_s_reason(folder, config):
