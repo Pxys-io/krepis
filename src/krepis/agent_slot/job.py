@@ -42,8 +42,9 @@ if TYPE_CHECKING:
     from .publish_agens_health import BuildEnvelope
     from .settings import LiveSettings, Settings
 
-#: Agens bounds a job's work by its own deadline; this also covers the container exec's start.
-EXEC_TIMEOUT_S = 5 * 60
+#: Agens ends a job by its `timeout_s`, at most an hour; this is the backstop past it, so the agent's config alone sets
+#: how long its job may take.
+EXEC_TIMEOUT_S = 3600 + 5 * 60
 #: New rows for one run. A run with the whole first list, 41 rows, did not end before its deadline, and every start
 #: after it would have been given the same 41 again.
 NEW_ROWS = 8
