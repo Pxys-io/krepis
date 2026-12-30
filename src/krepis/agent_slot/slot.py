@@ -620,6 +620,8 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
 
 
 class ObjectStore(Protocol):
+    def list_objects_v2(self, **kwargs: str) -> Mapping[str, object]: ...
+
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]: ...
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str,

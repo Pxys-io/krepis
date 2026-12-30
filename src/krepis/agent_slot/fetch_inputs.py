@@ -15,7 +15,7 @@ import os
 import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -26,7 +26,7 @@ from . import slot
 from .agent_folder import open_folder, write
 from .backup_state import error_code
 from .publish_agens_health import BuildEnvelope, load_builder, publish_envelope
-from .settings import InputSettings, LiveSettings, PageSource, Settings
+from .settings import NEWEST, InputSettings, LiveSettings, PageSource, Settings
 
 #: The largest record copied; a bigger one is refused, not truncated.
 MAX_BYTES = 8 << 20
@@ -98,6 +98,30 @@ def opened(deployment: LiveSettings, *below: str) -> Generator[int]:
         os.close(fd)
 
 
+def dated_keys(s3: slot.ObjectStore, bucket: str, prefix: str, suffix: str) -> list[str]:
+    """List every page before choosing the five newest calendar dates."""
+    request = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
+    folders: set[str] = set()
+    while True:
+        page = s3.list_objects_v2(**request)
+        for item in cast(list[dict[str, str]], page.get("CommonPrefixes", [])):
+            folder = item["Prefix"]
+            if not folder.startswith(prefix) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/", folder[len(prefix):]):
+                continue
+            try:
+                date.fromisoformat(folder[len(prefix):-1])
+            except ValueError:
+                continue
+            folders.add(folder)
+        if page["IsTruncated"] is False:
+            break
+        token = page["NextContinuationToken"]
+        if not isinstance(token, str) or not token or token == request.get("ContinuationToken"):
+            raise ValueError("invalid S3 continuation token")
+        request["ContinuationToken"] = token
+    return [folder + suffix for folder in sorted(folders, reverse=True)[:5]]
+
+
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: InputSettings,
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime,
         fetch: Fetch = http_get) -> tuple[int, dict[str, object]]:
@@ -106,9 +130,27 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
                                 "run_id": f"{inputs.check_id}:{now.strftime('%Y-%m-%dT%H:%M')}"}
     copied: list[dict[str, object]] = []
     failed: list[dict[str, object]] = []
-    for name, key in inputs.files.items():
+    for name, source in inputs.files.items():
+        if isinstance(source, str):
+            bucket, key = cast(str, inputs.bucket), source
+        else:
+            bucket, key = source.bucket, source.key
         try:
-            body = cast(BinaryIO, s3.get_object(Bucket=cast(str, inputs.bucket), Key=key)["Body"])
+            prefix, dated, suffix = key.partition(NEWEST)
+            candidates = dated_keys(s3, bucket, prefix, suffix) if dated else [key]
+            for candidate in candidates:
+                try:
+                    response = s3.get_object(Bucket=bucket, Key=candidate)
+                except Exception as error:
+                    if dated and error_code(error) == "NoSuchKey":
+                        continue
+                    raise
+                key = candidate
+                break
+            else:
+                failed.append({"key": key, "reason": "no_dated_record"})
+                continue
+            body = cast(BinaryIO, response["Body"])
             try:
                 data = body.read(MAX_BYTES + 1)
             finally:
@@ -116,11 +158,14 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
             if len(data) > MAX_BYTES:
                 failed.append({"key": key, "reason": "too_large"})
                 continue
+            if "ContentLength" in response and response["ContentLength"] != len(data):
+                raise ValueError("incomplete S3 record")
             with opened(deployment) as folder:
                 write(folder, name, data)
             copied.append({"key": key, "file": name, "bytes": len(data)})
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             failed.append({"key": key, "reason": "read_failed", "error_code": error_code(error) or type(error).__name__})
+    event["copied_keys"] = [row["key"] for row in copied]
     expected = len(inputs.files)
     if inputs.pages is not None:
         try:
