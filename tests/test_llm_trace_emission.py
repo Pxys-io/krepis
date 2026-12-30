@@ -248,9 +248,9 @@ class TestRouterEdgeAttribution:
         result = _client(EDGE_SPEC, fake, trace_sink=sink).complete(
             system="s", user_content="u",
         )
-        metadata = fake.kwargs[0]["extra_body"]["metadata"]
-        assert metadata["tags"] == ["callsite:krepis-trace-test"]
-        assert metadata["spend_logs_metadata"] == {
+        headers = fake.kwargs[0]["extra_headers"]
+        assert headers["krepis-call-site"] == "krepis-trace-test run-edge"
+        assert json.loads(headers["x-litellm-spend-logs-metadata"]) == {
             "callsite_id": "krepis-trace-test",
             "run_id": "run-edge",
             "trace_id": result.trace_id,
@@ -263,12 +263,38 @@ class TestRouterEdgeAttribution:
         _client(EDGE_SPEC, fake).structured(
             system="s", user_content="u", schema={"type": "object"}, schema_name="x",
         )
-        assert "spend_logs_metadata" in fake.kwargs[0]["extra_body"]["metadata"]
+        assert fake.kwargs[0]["extra_headers"]["krepis-call-site"].startswith("krepis-trace-test")
 
-    def test_non_edge_requests_carry_no_metadata(self):
+    def test_an_openai_body_carries_no_metadata_which_openai_would_refuse(self):
+        fake = FakeOpenAI([_resp("hi")])
+        _client(EDGE_SPEC, fake).complete(system="s", user_content="u")
+        assert "metadata" not in fake.kwargs[0].get("extra_body", {})
+
+    def test_a_name_the_header_can_not_hold_is_cut_to_what_the_gateway_takes(self, monkeypatch):
+        monkeypatch.setenv("KREPIS_RUN_ID", "läuft jetzt\n" + "x" * 90)
+        fake = FakeOpenAI([_resp("hi")])
+        _client(EDGE_SPEC, fake).complete(system="s", user_content="u")
+        headers = fake.kwargs[0]["extra_headers"]
+        assert headers["krepis-call-site"].startswith("krepis-trace-test l-uft-jetzt-xxx")
+        assert len(headers["krepis-call-site"]) == 80
+        assert all(value.isascii() and value.isprintable() for value in headers.values())
+
+    @pytest.mark.parametrize("structured", [False, True])
+    def test_a_secret_in_a_run_name_does_not_pass_the_scan_in_a_header(self, structured, monkeypatch):
+        scanned: list[dict[str, object]] = []
+        monkeypatch.setattr(LLMClient, "_dlp_scan_request", lambda self, payload, *, context="": scanned.append(payload))
+        fake = FakeOpenAI([_resp('{"a": 1}')])
+        client = _client(EDGE_SPEC, fake)
+        if structured:
+            client.structured(system="s", user_content="u", schema={"type": "object"}, schema_name="x")
+        else:
+            client.complete(system="s", user_content="u")
+        assert [payload["extra_headers"] for payload in scanned] == [fake.kwargs[0]["extra_headers"]]
+
+    def test_non_edge_requests_carry_no_edge_headers(self):
         fake = FakeOpenAI([_resp("hi")])
         _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")
-        assert "metadata" not in fake.kwargs[0].get("extra_body", {})
+        assert "extra_headers" not in fake.kwargs[0]
 
 
 class TestJoins:

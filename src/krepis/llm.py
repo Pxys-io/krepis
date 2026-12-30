@@ -1745,17 +1745,21 @@ class LLMClient:
             logger.error("llm trace: could not resolve trace context: %s", exc)
             return TraceContext(trace_id=os.urandom(16).hex()), new_span_id()
 
-    def _edge_metadata(self) -> Optional[dict[str, object]]:
-        """Call site, run and trace ids for a router-edge request, else ``None``.
+    def _add_edge_headers(self, kwargs: dict[str, object]) -> None:
+        """Name to the router which part of a program calls, in which run and trace, for its log.
 
-        Sent as the LiteLLM proxy's request ``metadata``. ``tags`` and
-        ``spend_logs_metadata`` are the two keys that its spend log stores. The
-        proxy does not forward them upstream.
+        Called before the DLP scan, so that the scan sees them.
+
+        In headers and not in the body: a gateway that passes the body on as it came would send
+        them to the provider, and OpenAI refuses nested ``metadata``. ``krepis-call-site`` is the
+        call site and then the run. LiteLLM logs its own header, which also names the trace.
         """
         if self.spec.provider != ROUTER_EDGE_PROVIDER:
-            return None
-        fields: dict[str, object] = {"callsite_id": self.callsite_id}
+            return
         run_id = self._trace_run_id()
+        # One word each, in the characters that the gateway takes.
+        words = [re.sub(r"[^A-Za-z0-9._/#:-]+", "-", word) for word in (self.callsite_id, run_id) if word]
+        fields: dict[str, str] = {"callsite_id": self.callsite_id}
         if run_id:
             fields["run_id"] = run_id
         trace_ctx = getattr(self, "_trace_ctx", None)
@@ -1763,9 +1767,10 @@ class LLMClient:
             context, span_id = trace_ctx
             fields["trace_id"] = context.trace_id
             fields["span_id"] = span_id
-        return {
-            "tags": [f"callsite:{self.callsite_id}"],
-            "spend_logs_metadata": fields,
+        kwargs["extra_headers"] = {
+            **cast("Mapping[str, str]", kwargs.get("extra_headers") or {}),
+            "krepis-call-site": " ".join(words)[:80],
+            "x-litellm-spend-logs-metadata": json.dumps(fields),
         }
 
     def _emit_failed_call_trace(
@@ -2370,9 +2375,6 @@ class LLMClient:
             body["reasoning"] = self.spec.reasoning
         for key, value in self._thinking_params.items():
             body[key] = value
-        edge_metadata = self._edge_metadata()
-        if edge_metadata:
-            body["metadata"] = edge_metadata
         return body or None
 
     def _choice_text_or_llm_error(self, resp: object) -> str:
@@ -2503,6 +2505,7 @@ class LLMClient:
             kwargs["extra_body"] = extra_body
         if extra:
             kwargs.update(extra)
+        self._add_edge_headers(kwargs)
         if stream:
             kwargs = self._openai_stream_kwargs(kwargs)
         # Scanned last, so that the scan sees exactly what is sent.
@@ -2835,6 +2838,7 @@ class LLMClient:
                 )
             if extra_body:
                 kw["extra_body"] = extra_body
+            self._add_edge_headers(kw)
             if stream:
                 kw = self._openai_stream_kwargs(kw)
             return msgs, kw
