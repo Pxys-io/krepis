@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import re
@@ -171,6 +172,90 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     record = json.loads(store.objects["example", "checks/agent-slot-assistant/latest.json"])
     assert record["status"] == "ok" and record["ran_at"] == "2026-01-01T00:05:00Z"
     assert "Hello there." not in json.dumps(record)
+
+
+@pytest.mark.parametrize(("case", "outcome"), [
+    ("renew-live-sign-in-on-rerun", "copied"),
+    ("leak-token-on-container-failure", "copied"),
+    ("missing", "missing"),
+    ("expired", "expires"),
+    ("expires-in-30-minutes", "expires"),
+    ("malformed-token", "unreadable"),
+    ("missing-expiry", "unreadable"),
+    ("missing-account", "unreadable"),
+    ("wrong-auth-mode", "unreadable"),
+    ("symlink", "unreadable"),
+    ("no-plan-model", None),
+])
+def test_slot_never_requires_or_exposes_live_sign_in(case, outcome, candidate, tmp_path, settings, monkeypatch, capsys):
+    repo, _ = candidate
+    live = tmp_path / "live" / "codex" / "auth.json"
+    live.parent.mkdir(parents=True)
+    models = ["example-plan-backup"]
+    if case != "no-plan-model":
+        models.append("example-plan")
+    config = {"state_path": str(live.parent.parent / "state.db"), "router": {"models": models}}
+    monkeypatch.setattr(context, "config_document", lambda body: config)
+    now = datetime.now(timezone.utc)
+    minutes = {"expired": -1, "expires-in-30-minutes": 30}.get(case, 60)
+    claims = json.dumps({} if case == "missing-expiry" else {"exp": int(now.timestamp()) + minutes * 60}).encode()
+    payload = base64.urlsafe_b64encode(claims).decode().rstrip("=")
+    tokens = {"access_token": f"invented.{payload}.signature", "id_token": "invented-id",
+              "account_id": "invented-account", "refresh_token": "invented-refresh"}
+    if case == "malformed-token":
+        tokens["access_token"] = "invented.!.signature"
+    if case == "missing-account":
+        del tokens["account_id"]
+    mode = "apikey" if case == "wrong-auth-mode" else "chatgpt"
+    original = json.dumps({"auth_mode": mode, "tokens": tokens, "OPENAI_API_KEY": "invented-key",
+                           "last_refresh": "yesterday", "extra": "private"}).encode()
+    if case == "symlink":
+        target = tmp_path / "target"
+        target.write_bytes(original)
+        live.symlink_to(target)
+    elif case != "missing":
+        live.write_bytes(original)
+    runs = []
+
+    def run(argv, *, timeout):
+        if argv[0] == settings.cosign:
+            return cosign_ok(argv)
+        if "run" in argv:
+            binding = next(arg for arg in argv if arg.endswith(":/slot:rw,U"))
+            directory = Path(binding.removeprefix("--volume=").split(":")[0])
+            runs.append(directory)
+            path = directory / "state/codex/auth.json"
+            if outcome == "copied":
+                assert path.parent.stat().st_mode & 0o777 == 0o700
+                assert path.stat().st_mode & 0o777 == 0o600
+                copy = json.loads(path.read_text())
+                assert now <= datetime.fromisoformat(copy.pop("last_refresh")) <= datetime.now(timezone.utc)
+                assert copy == {"auth_mode": "chatgpt", "tokens": {**tokens, "refresh_token": ""},
+                                "OPENAI_API_KEY": None}
+            else:
+                assert not path.exists()
+            if case == "leak-token-on-container-failure":
+                return subprocess.CompletedProcess(argv, 1, "", f"script failed for {tokens['account_id']}")
+            # Missing replies trigger the second bench.
+            (directory / "results.json").write_text("[]")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    record = slot.slot_run(agent=AGENT, s3=ObjectStore(), repo=repo, state_dir=tmp_path / "cached", run=run,
+                           settings=settings, cgroup="/test/containers", store_fn=lambda record: None,
+                           release_fn=lambda: RELEASE, lock=held, now=now)
+    failed = case == "leak-token-on-container-failure"
+    assert record["verdict"] == ("unknown" if failed else "fail")
+    if failed:
+        assert record["reason"] == "StepFailed: podman run script exited 1"
+    assert [path.name for path in runs] == (["run"] if failed else ["run", "rerun"])
+    assert all(not path.exists() for path in runs)
+    if case != "missing":
+        assert live.read_bytes() == original
+    out, err = capsys.readouterr()
+    assert "invented" not in out + err and payload not in out + err
+    logs = [json.loads(line) for line in out.splitlines() if "agent_slot_plan_sign_in" in line]
+    expected = {"event": "agent_slot_plan_sign_in", "agent": AGENT, "outcome": outcome}
+    assert logs == ([expected] * len(runs) if outcome else [])
 
 
 @pytest.mark.parametrize(("reply", "seconds", "kind", "check"), [

@@ -1,8 +1,10 @@
 """Bench the pinned, signed agent image with the inputs at an exact commit."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -18,8 +20,11 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.router_host.settings import PLAN_MODEL
 from krepis.safe_arguments import ArgumentParser
+from krepis.strict_config import json_document
 
+from . import agent_folder
 from . import context as ctx
 from . import lead_run
 from . import image as signed
@@ -488,6 +493,53 @@ def prepare_run_dir(run_dir: Path, *, config: dict[str, object], events: list[di
     (run_dir / "events.json").write_text(json.dumps(events, sort_keys=True))
 
 
+def plan_sign_in(committed: dict[str, object], state: Path) -> str | None:
+    """Give the bench a snapshot it cannot refresh. Only the provider authenticates the JWT."""
+    router = committed.get("router")
+    if not isinstance(router, dict):
+        return None
+    models = cast(dict[str, object], router).get("models")
+    if not isinstance(models, list) or not any(isinstance(name, str) and name.endswith(PLAN_MODEL)
+                                               for name in cast(list[object], models)):
+        return None
+    try:
+        live = Path(ctx.text(committed, "state_path", "config")).parent
+        folder = agent_folder.open_folder(live, "codex")
+        try:
+            raw = agent_folder.read(folder, "auth.json", 1024 * 1024)
+        finally:
+            os.close(folder)
+        auth = ctx.mapping(json_document(raw.decode()), "auth")
+        mode = auth.get("auth_mode")
+        if mode != "chatgpt":
+            return "unreadable"
+        source = ctx.mapping(auth.get("tokens"), "tokens")
+        tokens = {key: ctx.text(source, key, "tokens") for key in ("access_token", "id_token", "account_id")}
+        token = re.fullmatch(r"[\w-]+\.([\w-]+={0,2})\.[\w-]+", tokens["access_token"], re.ASCII)
+        if not token:
+            return "unreadable"
+        payload = token[1]
+        claims = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
+        exp = ctx.mapping(json_document(claims.decode()), "payload").get("exp")
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+            return "unreadable"
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return "unreadable"
+
+    now = datetime.now(timezone.utc)
+    if exp <= now.timestamp() + 30 * 60:
+        return "expires"
+    directory = state / "codex"
+    directory.mkdir(mode=0o700)
+    fd = os.open(directory / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as output:
+        json.dump({"auth_mode": mode, "tokens": {**tokens, "refresh_token": ""},
+                   "last_refresh": now.isoformat(), "OPENAI_API_KEY": None}, output)
+    return "copied"
+
+
 Lock = Callable[[], AbstractContextManager[bool]]
 
 
@@ -531,7 +583,13 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
             with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
                 argv = run_argv(pin.reference, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets,
                                 settings=settings)
+                outcome = plan_sign_in(committed, run_dir / "state")
+                if outcome:
+                    print(json.dumps({"event": "agent_slot_plan_sign_in", "agent": agent, "outcome": outcome}))
                 proc = run(argv, timeout=RUN_TIMEOUT_S)
+        if proc.returncode != 0 and outcome == "copied":
+            # The script's diagnostics may include credentials from its sign-in.
+            raise StepFailed(f"podman run script exited {proc.returncode}")
         results_doc: object = None
         try:
             results_doc = json.loads((run_dir / "results.json").read_text())

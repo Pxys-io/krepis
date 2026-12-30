@@ -108,7 +108,15 @@ const plans = {
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is, and this
     // program never reads out what is in it. The product's sandbox keeps the product's tools from it. Of several Codex
     // that renew it at once one gets the new one, and the others find it in the file.
-    signedIn: () => Boolean(JSON.parse(readFileSync(codexSignIn(), 'utf8')).tokens?.refresh_token),
+    signedIn() {
+      const auth = JSON.parse(readFileSync(codexSignIn(), 'utf8'));
+      const { tokens } = auth;
+      if (tokens?.refresh_token) return true;
+      // The agent slot copies a current ChatGPT sign-in without permission to renew it.
+      return tokens?.refresh_token === '' && auth.auth_mode === 'chatgpt' && auth.OPENAI_API_KEY === null
+        && typeof auth.last_refresh === 'string' && Number.isFinite(Date.parse(auth.last_refresh))
+        && [tokens.access_token, tokens.id_token, tokens.account_id].every((value) => typeof value === 'string' && value.length > 0);
+    },
     renews: true, // On a 401 Codex renews its sign-in and asks again.
     allows: (asked, version) => asked.model === version,
     errors(data) {
