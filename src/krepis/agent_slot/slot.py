@@ -510,7 +510,9 @@ def plan_sign_in(committed: dict[str, object], state: Path) -> str | None:
         finally:
             os.close(folder)
         auth = ctx.mapping(json_document(raw.decode()), "auth")
-        mode = ctx.text(auth, "auth_mode", "auth")
+        mode = auth.get("auth_mode")
+        if mode != "chatgpt":
+            return "unreadable"
         source = ctx.mapping(auth.get("tokens"), "tokens")
         tokens = {key: ctx.text(source, key, "tokens") for key in ("access_token", "id_token", "account_id")}
         token = re.fullmatch(r"[\w-]+\.([\w-]+={0,2})\.[\w-]+", tokens["access_token"], re.ASCII)

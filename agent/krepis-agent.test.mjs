@@ -79,14 +79,18 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', maxTurns, shared, usage } = {}) {
+async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
   const codexHome = shared?.codexHome ?? mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
   const signInFile = join(codexHome, 'auth.json');
   const lastRefresh = new Date().toISOString();
-  if (!shared) writeFileSync(signInFile, JSON.stringify({ auth_mode: 'chatgpt', tokens: chatgpt(signedIn), last_refresh: lastRefresh }), { mode: 0o600 });
+  if (!shared) {
+    const tokens = chatgpt(signedIn);
+    if (slot) tokens.refresh_token = '';
+    writeFileSync(signInFile, JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens, last_refresh: lastRefresh }), { mode: 0o600 });
+  }
   // The settings of the person who signed in. A product must not depend on them.
   writeFileSync(join(codexHome, 'config.toml'), 'model = "unwanted-model"\n');
   // What a branch under review may bring. None of it may take effect.
@@ -404,6 +408,12 @@ for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], 
     assert.equal(requests.length, attempts);
   });
 }
+
+test('Codex answers in the agent slot without a refresh token', async (t) => {
+  const { prompt, requests } = await fixture(t, { plan: codex, slot: true, renewed: 401 });
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
+  assert.ok(requests[0].headers.authorization === 'Bearer ' + chatgpt('first').access_token);
+});
 
 test('keeps the sign-in that Codex renews, and says so when it cannot be renewed', async (t) => {
   const kept = ({ codexHome }) => JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token;

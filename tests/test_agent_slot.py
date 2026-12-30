@@ -183,6 +183,7 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     ("malformed-token", "unreadable"),
     ("missing-expiry", "unreadable"),
     ("missing-account", "unreadable"),
+    ("wrong-auth-mode", "unreadable"),
     ("symlink", "unreadable"),
     ("no-plan-model", None),
 ])
@@ -205,7 +206,8 @@ def test_slot_never_requires_or_exposes_live_sign_in(case, outcome, candidate, t
         tokens["access_token"] = "invented.!.signature"
     if case == "missing-account":
         del tokens["account_id"]
-    original = json.dumps({"auth_mode": "chatgpt", "tokens": tokens, "OPENAI_API_KEY": "invented-key",
+    mode = "apikey" if case == "wrong-auth-mode" else "chatgpt"
+    original = json.dumps({"auth_mode": mode, "tokens": tokens, "OPENAI_API_KEY": "invented-key",
                            "last_refresh": "yesterday", "extra": "private"}).encode()
     if case == "symlink":
         target = tmp_path / "target"
