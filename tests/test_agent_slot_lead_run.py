@@ -171,6 +171,65 @@ def _track_repos(config, repos):
     config.write_text(json.dumps(settings))
 
 
+def test_lead_page_shows_no_work(folder, config):
+    _track_repos(config, ["example/app"])
+    create = {"kind": "create_issue", "repo": "example/app", "title": "Ship", "body": "Ready"}
+    actions = [create, *plan(), {**create, "title": "Follow up"}]
+    _, command = setup_run(folder, result(actions=actions))
+    replies = iter([{"outcome": "ok", "number": 25}, *[{"outcome": "ok"} for _ in actions[1:]]])
+    finish(folder, config, command, [], ask=lambda request: next(replies), apply="apply")
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["actions"][0]["number"] == 25
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert row["planned"] == ["example/app#25", "example/tools#12"]
+    assert row["needs_person"] == []
+
+
+@pytest.mark.parametrize("question", ["which of the two?", "x" * 301])
+def test_question_lost_between_run_and_page(folder, config, question):
+    written = result(stopped=f"needs_decision #12: {question}", served="provider/model")
+    _, command = setup_run(folder, written)
+    _file(folder, f"claimed-{FIRE}.json", {"fire": FIRE, "track": written["track"], "run": 2, "runs": 4})
+    [working] = lead_run.ledger(folder, AGENT, time.time())
+    assert working["planned"] == [] and working["needs_person"] == [] and working["model"] is None
+    line = finish(folder, config, command, [])
+    assert "needs_person" not in line and "model" not in line
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert (row["run"], row["runs"]) == (2, 4)
+    assert row["model"] == outcome["model"] == written["served"]
+    assert row["needs_person"] == outcome["needs_person"] == [
+        {"item": "example/tools#12", "question": question[:lead_run.MAX_QUESTION]}]
+
+
+def test_old_outcome_breaks_the_record(folder):
+    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "opened", "item": 12})
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert (row["item"], row["run"], row["runs"]) == ("example/tools#12", None, None)
+    assert (row["planned"], row["needs_person"], row["model"]) == ([], [], None)
+
+
+@pytest.mark.parametrize("fields", [
+    {"model": {}},
+    {"needs_person": [{"question": "Missing item"}]},
+    {"actions": {}},
+    {"actions": [sent()[0], {"action": "issue-edit", "repo": "tools"}]},
+])
+def test_malformed_outcome_details_do_not_reach_the_leads_record(folder, fields):
+    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "planned", **fields})
+    with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
+        lead_run.ledger(folder, AGENT, time.time())
+
+
+def test_an_action_without_a_positive_issue_number_is_refused_before_any_call(folder, config):
+    for action in ({"kind": "edit_issue", "body": "x"}, {"kind": "comment", "number": 0, "body": "x"},
+                   {"kind": "blocked_by", "number": "12", "by": 3}, {"kind": "comment", "number": True, "body": "x"}):
+        asked = []
+        with pytest.raises(lead_run.Refused, match="lead_result_refused"):
+            finish(folder, config, setup_run(folder, result(actions=[action]))[1], asked, apply="apply")
+        assert asked == []
+
+
 def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
     repos = ["example/app"]
     assert AgensLeadTrack(**TRACKS[0], repos=repos).repos == repos
@@ -449,8 +508,9 @@ def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
         asked.append(request)
         return {"outcome": "refused", "reason": "denied"}
 
+    written = result(stopped="needs_decision #12: Retry?", served="provider/model")
     with pytest.raises(lead_run.Refused, match="bot_issue_comment_refused") as failed:
-        finish(folder, config, setup_run(folder)[1], asked, ask=answer, apply="apply")
+        finish(folder, config, setup_run(folder, written)[1], asked, ask=answer, apply="apply")
     assert asked == sent()
     detail = failed.value.detail
     assert (detail["planned"], detail["applied"], detail["refused"]) == (3, 0, 3)
@@ -459,6 +519,9 @@ def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
     assert outcome["actions"] == [
         {**action, "outcome": "refused", "bot_reason": "denied"} for action in sent()]
     [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert "needs_person" not in detail and "model" not in detail
+    assert row["planned"] == ["example/tools#12"] and row["model"] == written["served"]
+    assert row["needs_person"] == [{"item": "example/tools#12", "question": "Retry?"}]
     assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
 
 
