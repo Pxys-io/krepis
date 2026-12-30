@@ -21,8 +21,12 @@ class Prompt:
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
 #: The form of a Markdown link, `[the issue](https://...)`. `_links` judges its address.
-_LINK = re.compile(r"(?<!!)\[([^\[\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)")
-_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
+_LINK = re.compile(r"(?<![!\\])\[([^\[\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)")
+#: Code is shown as it is written, so a link in it can't be opened.
+_CODE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+#: A name that the internet's DNS can hold: its lengths, and none of the endings that RFC 2606 keeps for no one.
+_HOST = re.compile(r"(?=.{1,253}$)(?!.*\.(?:invalid|test|example|localhost)$)"
+                   r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 # A label line stands in for a heading. Three shapes: a short noun label running into its text
 # ("Status: green", "**Next steps**: merge"), at most three words and no first-person pronoun (a possessive such as "My rules:" is still a label); any
 # bold label ("**Status:** green"); and any short line that ends in a colon, which introduces a list
@@ -93,9 +97,9 @@ def _links(reply: str, mark: str) -> str:
 
 
 def _marked(reply: str) -> str:
-    """The reply for the source rules: a link counts as a footnote mark. The mark stands apart, because it would
-    join the last word otherwise."""
-    return _links(reply, " ¹")
+    """The reply for the source rules: a link outside code counts as a footnote mark. The mark stands apart, because
+    it would join the last word otherwise."""
+    return _links(_CODE.sub("code", reply), " ¹")
 
 
 def _body(reply: str) -> str:
