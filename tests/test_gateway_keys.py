@@ -1,11 +1,15 @@
 """krepis.gateway_keys: what the model gateway would do without a right key."""
 import hashlib
+import io
+import json
 import sys
 import tomllib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import ClientError
 
 from krepis import gateway_keys
 
@@ -75,3 +79,94 @@ def test_a_rule_of_ours_changes_for_one_scan_only() -> None:
         {rule["id"]: rule["regex"].removeprefix("(?m)") for rule in tomllib.loads((root / path).read_text())["rules"]}
         for path in ("src/krepis/dlp_config/gitleaks-custom.toml", "router/rules.toml"))
     assert {name: gateway.get(name) for name in today} == today
+
+
+@pytest.fixture
+def timer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for name in ("runtime", "state"):
+        folder = tmp_path / name
+        folder.mkdir()
+        monkeypatch.setenv(name.upper() + "_DIRECTORY", str(folder))
+    plan = {"record": "s3://example/plan/current.json", "percent": 98, "hours": 153, "free": 50}
+    plans = {"first": plan, "second": dict(plan, record="s3://example/other.json")}
+    path = tmp_path / "keys.yaml"
+    path.write_text(json.dumps(SETTINGS.model_dump() | {"plans": plans}))
+    return path
+
+
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+START = NOW - timedelta(hours=26)
+
+
+def meter(used: int, age: int = 0) -> dict[str, io.BytesIO]:
+    body = {"utc": (NOW - timedelta(hours=age)).isoformat(), "weekly": {
+        "week_start": START.isoformat(), "resets_at": (START + timedelta(days=7)).isoformat(), "used_percent": used}}
+    return {"Body": io.BytesIO(json.dumps(body).encode())}
+
+
+def test_a_second_run_forgets_or_rewrites_the_first_reading(aws: MagicMock, timer: Path) -> None:
+    aws.get_object.side_effect = [meter(50, 2), meter(30), meter(62), meter(30)]
+    assert gateway_keys.main(str(timer)) == 0
+    state, = (timer.parent / "state").iterdir()
+    before = state.stat()
+    assert gateway_keys.main(str(timer)) == 0
+    assert state.stat().st_ino == before.st_ino
+    report = timer.parent / "runtime/plans.json"
+    assert report.stat().st_mode & 0o777 == 0o644
+    assert json.loads(report.read_text())["first"] == {
+        "opens_at": int((START + timedelta(hours=56.25)).timestamp()),
+        "until": int((NOW + timedelta(hours=6)).timestamp()), "full": False}
+
+
+@pytest.mark.parametrize("bad", [
+    meter(50, 7),
+    meter(False),
+    ClientError({"Error": {"Code": "AccessDenied", "Message": "sk-private"}}, "GetObject"),
+    {"Body": io.BytesIO(b"sk-private")},
+], ids=["stale", "boolean usage", "denied", "malformed"])
+def test_a_failed_meter_stays_open_or_stops_other_plans_and_keys(
+    bad: object, aws: MagicMock, timer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = timer.parent / "runtime"
+    (runtime / "plans.json").write_text('{"first": {}}')
+    aws.get_object.side_effect = [bad, meter(30)]
+    assert gateway_keys.main(str(timer)) == 1
+    assert (runtime / "openai").read_text() == "key of /x/openai"
+    assert set(json.loads((runtime / "plans.json").read_text())) == {"second"}
+    out = capsys.readouterr()
+    assert '"name": "first"' in out.out and "sk-private" not in out.out + out.err
+
+
+@pytest.mark.parametrize("broken", ['{"first": "sk-private"}', '{"first": {"week_start": 0, "reached": 0}}'])
+def test_broken_moments_are_guessed_or_stop_the_keys(
+    broken: str, aws: MagicMock, timer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    aws.get_object.side_effect = [meter(50), meter(60)]
+    assert gateway_keys.main(str(timer)) == 0
+    state, = (timer.parent / "state").iterdir()
+    state.write_text(broken)
+    runtime = timer.parent / "runtime"
+    (runtime / "openai").unlink()
+    assert gateway_keys.main(str(timer)) == 1
+    assert state.read_text() == broken
+    assert (runtime / "openai").is_file() and json.loads((runtime / "plans.json").read_text()) == {}
+    out = capsys.readouterr()
+    assert '"name": "plans"' in out.out and "sk-private" not in out.out + out.err
+
+
+def test_bad_plan_settings_stop_the_keys_or_show_the_rejected_value(
+    aws: MagicMock, timer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    timer.write_text(json.dumps(SETTINGS.model_dump() | {"plans": {"first": {"record": "sk-private"}}}))
+    assert gateway_keys.main(str(timer)) == 1
+    assert (timer.parent / "runtime/openai").read_text() == "key of /x/openai"
+    out = capsys.readouterr()
+    assert '"name": "plans"' in out.out and "sk-private" not in out.out + out.err
+
+
+def test_keys_alone_need_state_or_s3(aws: MagicMock, timer: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STATE_DIRECTORY")
+    timer.write_text(SETTINGS.model_dump_json(exclude={"plans"}))
+    assert gateway_keys.main(str(timer)) == 0
+    assert json.loads((timer.parent / "runtime/plans.json").read_text()) == {}
+    aws.get_object.assert_not_called()

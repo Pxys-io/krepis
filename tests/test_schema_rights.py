@@ -42,4 +42,4 @@ def test_a_login_that_may_not_create_schemas_can_prepare_its_tables(program):
                        "SET LOCAL ROLE rights_test")
         for _ in range(2):  # The first run and every later one.
             for statement in statements:
-                cursor.execute(statement)
+                cursor.execute(statement, {"credits": "[]"} if program == "llm_usage" else None)
