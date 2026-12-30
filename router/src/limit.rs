@@ -123,7 +123,7 @@ impl Sessions {
                 return Some(work.refused(Some(plan.opens_at), "closed"));
             }
         }
-        if work.session.is_some() && !work.caller.is_empty() {
+        if work.session.is_some() {
             self.0.insert(work, now);
         }
         None
@@ -184,6 +184,28 @@ mod tests {
         let body = to_bytes(answer.into_body(), 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body, json!({"type": "error", "error": error}));
+    }
+
+    #[test]
+    fn missing_or_empty_caller_does_not_stop_work_in_progress() {
+        for caller in [None, Some(HeaderValue::from_static(""))] {
+            let mut headers = HeaderMap::new();
+            headers.insert("krepis-plan", HeaderValue::from_static("plan"));
+            headers.insert("session-id", HeaderValue::from_static("busy"));
+            if let Some(caller) = caller {
+                headers.insert("krepis-caller", caller);
+            }
+            let mut sessions = Sessions::default();
+            let work = || Work::from_headers(&headers).unwrap();
+            let plan = |opens_at| Plan {
+                opens_at,
+                until: 6000,
+                full: false,
+            };
+            assert!(sessions.check(work(), Some(plan(0)), 100).is_none());
+            assert!(sessions.check(work(), Some(plan(5000)), 200).is_none());
+            assert!(sessions.check(work(), None, 3700).is_none());
+        }
     }
 
     #[tokio::test]
