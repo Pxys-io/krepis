@@ -5,8 +5,8 @@ inside the live container's sandbox, which holds no GitHub write credential. Its
 in the agent's state folder under RUNS; after each successful `lead check`, `dispatch` claims every start file once
 (an atomic rename) and starts `agent-lead-<agent>@run-<fire>`. That unit (`finish`) proves the live container
 isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
-changes. It checks the plan against the agent's own listed tracks, so a run can name no other repository and no
-unknown action, then records each action or sends it through the operator's bot as one request, in order.
+changes. It checks the plan against the agent's own listed tracks, so a run can name only the track's allowed
+repositories and known actions, then records each action or sends it through the operator's bot as one request, in order.
 An approved `write-<proposal>.json` is claimed by the same dispatcher, but already contains its one-action plan."""
 from __future__ import annotations
 
@@ -301,20 +301,38 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
                   None)
     if listed is None:
         raise Refused("track_not_listed")
-    full = str(listed["repo"])
-    repo_owner, _, repo = full.partition("/")
-    if repo_owner != owner or not repo:
+    full = listed["repo"]
+    repo = _repo_name(full, owner)
+    extra = listed.get("repos", [])
+    if not isinstance(extra, list) or result.get("repo") not in (None, full, repo):
         raise Refused("lead_repo_refused")
-    if result.get("repo") not in (None, full, repo):
-        raise Refused("lead_repo_refused")
-    requests = [_request(raw, full, repo) for raw in plan]
+    allowed = {str(full): repo, repo: repo}
+    for entry in cast(list[object], extra):
+        allowed[str(entry)] = _repo_name(entry, owner)
+    requests = [_request(raw, repo, allowed, claimed_track) for raw in plan]
     named = _ITEM.search(stopped)
     numbers = [r["number"] for r in requests if type(r.get("number")) is int]
     item = int(named.group(1)) if named else (cast(int, numbers[-1]) if numbers else None)
     return repo, item, requests
 
 
-def _request(raw: object, full: str, repo: str) -> dict[str, object]:
+def _repo_name(full: object, owner: str) -> str:
+    """Check the bot owner and the repository URL component before dropping the owner."""
+    if not isinstance(full, str):
+        raise Refused("lead_repo_refused")
+    repo_owner, _, repo = full.partition("/")
+    if repo_owner != owner or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
+        raise Refused("lead_repo_refused")
+    return repo
+
+
+def _target(value: object, allowed: dict[str, str]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise Refused("lead_repo_refused")
+    return allowed[value]
+
+
+def _request(raw: object, default: str, allowed: dict[str, str], track: str | None = None) -> dict[str, object]:
     if not isinstance(raw, dict):
         raise Refused("lead_result_refused")
     action = cast(dict[str, object], raw)
@@ -322,9 +340,22 @@ def _request(raw: object, full: str, repo: str) -> dict[str, object]:
     command = ACTIONS.get(name) if isinstance(name, str) else None
     if command is None:
         raise Refused("lead_result_refused")
-    if action.get("repo") not in (None, full, repo):
-        raise Refused("lead_repo_refused")
-    return {"action": command, "repo": repo, **{field: action[field] for field in FIELDS[command] if field in action}}
+    target = action.get("repo")
+    repo = default if target is None else _target(target, allowed)
+    request = {"action": command, "repo": repo, **{field: action[field] for field in FIELDS[command] if field in action}}
+    if track is not None and command == "issue-blocked-by" and "by_repo" in action:
+        by_repo = _target(action["by_repo"], allowed)
+        if by_repo != repo:
+            request["by_repo"] = by_repo
+    if track is not None and command in ("issue-create", "issue-edit"):
+        if "parent" in action and action["parent"] != track:
+            raise Refused("lead_result_refused")
+        if "milestone" in action:
+            title = action["milestone"]
+            if not isinstance(title, str) or not title.strip():
+                raise Refused("lead_result_refused")
+        request.update({key: action[key] for key in ("parent", "milestone") if key in action})
+    return request
 
 
 def finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
@@ -466,14 +497,13 @@ def _finish_write(folder: int, agent: str, proposal: str, bot: LeadBot | None, a
         full = claimed.get("repo")
         if not isinstance(full, str) or claimed.get("proposal") != proposal:
             raise Refused("write_refused")
-        owner, _, repo = full.partition("/")
-        # Check the owner and the URL component's syntax; the bot alone decides which repos it serves.
-        if bot is None or owner != bot.owner or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
+        if bot is None:
             raise Refused("write_refused")
+        repo = _repo_name(full, bot.owner)
         line["repo"] = full
         if apply != "apply":
             raise Refused("write_refused")
-        request = _request(claimed.get("action"), full, repo)
+        request = _request(claimed.get("action"), repo, {full: repo, repo: repo})
         body, attribution = request.get("body"), claimed.get("attribution")
         if body is not None and not isinstance(body, str):
             raise Refused("write_refused")

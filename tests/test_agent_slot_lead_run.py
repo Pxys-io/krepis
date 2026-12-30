@@ -1,5 +1,5 @@
 """The host half of an API lead run: claim each start once, prove isolation before the run, and record or apply
-only a plan for the run's own repository and listed track through the bot."""
+only a plan for the listed track's repositories through the bot."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ import pytest
 from nousergon_lib.agent_pr import GITHUB
 
 from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
-from krepis.agent_slot.settings import LeadBot
+from krepis.agent_slot.settings import AgensLeadTrack, LeadBot
 
 AGENT = "gen"
 FIRE = "0123456789abcdef"
@@ -146,8 +146,14 @@ def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_l
     assert lead_run.ledger(folder, AGENT, ended + lead_run.LEDGER_KEEP_S + 1) == []
 
 
-def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, config):
-    calls, command = setup_run(folder)
+@pytest.mark.parametrize("repo_field", [
+    pytest.param({}, id="omitted-action-repo"),
+    pytest.param({"repo": None}, id="null-action-repo"),
+])
+def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, config, repo_field):
+    actions = plan()
+    actions[0].update(repo_field)
+    _, command = setup_run(folder, result(actions=actions))
     asked = []
     outcome = finish(folder, config, command, asked, apply="apply")
     assert asked == sent()
@@ -156,6 +162,57 @@ def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, conf
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
         "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7",
         "actions": [{**action, "outcome": "applied"} for action in sent()]}
+
+
+def _track_repos(config, repos):
+    settings = json.loads(config.read_text())
+    settings["leads"]["tracks"][0]["repos"] = repos
+    config.write_text(json.dumps(settings))
+
+
+def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
+    repos = ["example/app"]
+    assert AgensLeadTrack(**TRACKS[0], repos=repos).repos == repos
+    _track_repos(config, repos)
+    fields = {"parent": "example/tools#7", "milestone": "First release"}
+    actions = [
+        {"kind": "create_issue", "repo": "example/app", "title": "Ship", "body": "Ready", **fields},
+        {**plan()[1], **fields},
+        {**plan()[2], "by_repo": "example/app"},
+        {**plan()[2], "repo": "example/app", "by_repo": "example/app"},
+    ]
+    asked = []
+    finish(folder, config, setup_run(folder, result(actions=actions))[1], asked, apply="apply")
+    assert asked == [
+        {"action": "issue-create", "repo": "app", "title": "Ship", "body": "Ready", **fields},
+        {**sent()[1], **fields},
+        {**sent()[2], "by_repo": "app"},
+        {**sent()[2], "repo": "app"},
+    ]
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["actions"] == [{**action, "outcome": "applied"} for action in asked]
+
+
+@pytest.mark.parametrize(("repos", "action", "code"), [
+    (None, {**plan()[0], "repo": "example/app"}, "lead_repo_refused"),
+    (["other/app"], plan()[0], "lead_repo_refused"),
+    (["example/app/path"], plan()[0], "lead_repo_refused"),
+    ("example/app", plan()[0], "lead_repo_refused"),
+    (["example/app"], {**plan()[2], "by_repo": "example/library"}, "lead_repo_refused"),
+    (["example/app"], {**plan()[1], "parent": "example/app#7"}, "lead_result_refused"),
+    (None, {"kind": "create_issue", "title": "Ship", "parent": "example/tools#8"}, "lead_result_refused"),
+    (None, {**plan()[1], "milestone": 5}, "lead_result_refused"),
+])
+def test_invalid_track_repositories_or_issue_fields_stop_even_earlier_writes(folder, config, repos, action, code):
+    if repos is not None:
+        _track_repos(config, repos)
+    asked = []
+    command = setup_run(folder, result(actions=[plan()[0], action]))[1]
+    with pytest.raises(lead_run.Refused, match=code):
+        finish(folder, config, command, asked, apply="apply")
+    assert asked == []
+    assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
+        "fire": FIRE, "outcome": "failed", "reason": code}
 
 
 @pytest.mark.parametrize(("written", "code"), [
@@ -500,6 +557,7 @@ def test_write_sent_once(folder, monkeypatch):
 
 @pytest.mark.parametrize("action", [
     pytest.param(plan()[0], id="comment-with-attribution"),
+    pytest.param({**plan()[0], "repo": None}, id="approved-repository-with-null-action-repo"),
     pytest.param({**plan()[1], "body": None}, id="label-only-edit-with-null-body"),
 ])
 def test_write_applied(folder, action):
