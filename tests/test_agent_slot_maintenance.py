@@ -12,6 +12,7 @@ import pytest
 from krepis import alerts
 from krepis.agent_slot import (
     failure_page,
+    job,
     live,
     network,
     publish_agens_health,
@@ -225,7 +226,7 @@ TEXT = "Sample worker is down.\nImpact: Replies stop.\nAuto-fix: The unit retrie
 
 def stop_post(tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
               unit: str, s3: test_agent_slot.ObjectStore, page_file: str | None,
-              raw: str | None = None) -> list[tuple[str, str]]:
+              raw: str | None = None, *, job_name: str | None = None) -> list[tuple[str, str]]:
     config = tmp_path / "config.json"
     config.write_text(json.dumps(test_agent_slot.config_document(settings, deployment, agent="worker")))
     registry = tmp_path / "registry"
@@ -237,8 +238,10 @@ def stop_post(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
                        "UNIT_FAILURE_ALERT_REGISTRY": str(registry)}.items():
         monkeypatch.setenv(key, value)
     pages: list[tuple[str, str]] = []
-    assert failure_page.main([unit, "--config", str(config), "--agent", "worker"], s3=s3,
-                             page=lambda text, check: pages.append((text, check))) == 0
+    args = [unit, "--config", str(config), "--agent", "worker"]
+    if job_name is not None:
+        args.extend(["--job", job_name])
+    assert failure_page.main(args, s3=s3, page=lambda text, check: pages.append((text, check))) == 0
     return pages
 
 
@@ -262,15 +265,79 @@ def test_slot_failure_pages_with_operator_text(tmp_path: Path, settings: Setting
     assert envelope["status"] == "error" and envelope["label"] == slot.label("worker")
 
 
-def test_agent_unit_page_unrouted(monkeypatch: pytest.MonkeyPatch) -> None:
-    publish = Mock()
-    monkeypatch.setattr(alerts, "publish", publish)
+def registered_pages(monkeypatch: pytest.MonkeyPatch, check_id: str) -> Mock:
+    row = {"source": check_id, "class": "check_failure", "tier": "page"}
+    monkeypatch.setattr(alerts.alert_tiers, "_load_registry", lambda: {"entries": [row]})
+    monkeypatch.setattr(alerts, "takedown_for", lambda *a, **kw: None)
+    monkeypatch.setattr(alerts, "_check_dedup_marker", lambda *a, **kw: (False, "missing"))
+    monkeypatch.setattr(alerts, "_write_dedup_marker", lambda *a, **kw: None)
+    monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: None)
+    monkeypatch.setattr(alerts, "_publish_telegram", lambda *a, **kw: alerts.ChannelResult(ok=True))
+    emit = Mock(return_value=True)
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", emit)
+    return emit
+
+
+def test_registered_unit_failure_page_does_not_report_registry_drift(monkeypatch: pytest.MonkeyPatch) -> None:
     check_id = slot.check_id("worker")
+    emit = registered_pages(monkeypatch, check_id)
 
     failure_page.default_page(TEXT, check_id)
 
-    publish.assert_called_once_with(TEXT, source=f"agent-unit:{check_id}", severity="error",
-                                    dedup_key=f"{check_id}:unit-failure")
+    emit.assert_called_once()
+    event = emit.call_args.kwargs
+    assert event["source"] == check_id and event["alert_class"] == "check_failure"
+    assert event["registry_drift"] is False
+    assert event["dedup_key"] == f"{check_id}:unit-failure"
+
+
+def test_job_failure_published_seconds_before_exit_code_pages_only_once(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_id = job.check_id("worker", "report")
+    s3 = test_agent_slot.ObjectStore()
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    assert publish_agens_health.publish_failure(
+        s3, settings, publish_agens_health.load_builder(), check_id=check_id, label="Report",
+        cadence_minutes=job.FAILED_CADENCE_MINUTES, line={"outcome": "error", "reason": "rows_failed"},
+        now=datetime.now(timezone.utc) - timedelta(seconds=3))
+    published = s3.objects.copy()
+    verdict = json.loads(published[settings.bucket, settings.check_path(f"{check_id}/latest.json")])
+    emit = registered_pages(monkeypatch, check_id)
+    alerts.publish(verdict["summary"], source=check_id)
+
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "job", s3, check_id, job_name="report") == []
+    emit.assert_called_once()
+    assert s3.objects == published
+
+
+@pytest.mark.parametrize("same_run", [True, False])
+def test_a_recent_failure_only_silences_its_own_job_invocation(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+        same_run: bool) -> None:
+    check_id = job.check_id("worker", "report")
+    s3 = test_agent_slot.ObjectStore()
+    monkeypatch.setenv("INVOCATION_ID", "a" * 32)
+    line: dict[str, object] = {"outcome": "error", "reason": "rows_failed"}
+    failure_page.publish_run_failure(1, line, settings=settings, agents={}, agent="worker", unit="job",
+                                     job_name="report", s3=s3, build=publish_agens_health.load_builder())
+    assert line["failure_published"] is True
+    if not same_run:
+        monkeypatch.setenv("INVOCATION_ID", "b" * 32)
+    pages = stop_post(tmp_path, settings, deployment, monkeypatch, "job", s3, check_id, job_name="report")
+    assert pages == ([] if same_run else [(TEXT, check_id)])
+
+
+def test_job_fallback_envelope_does_not_suppress_a_page_retry(tmp_path: Path, settings: Settings) -> None:
+    check_id = job.check_id("worker", "report")
+    (tmp_path / f"{check_id}.yaml").write_text(json.dumps({"unit_failure_alert": PAGE}))
+    s3 = test_agent_slot.ObjectStore()
+    page = Mock(side_effect=[OSError, None])
+    for seconds, outcome in enumerate(("page_error:OSError", "paged")):
+        event = failure_page.stop_post(
+            settings=settings, check_id=check_id, cadence=job.FAILED_CADENCE_MINUTES, label="Report",
+            env={"SERVICE_RESULT": "exit-code", "UNIT_FAILURE_ALERT_REGISTRY": str(tmp_path)},
+            s3=s3, page=page, now=NOW + timedelta(seconds=seconds), is_job=True)
+        assert event["outcome"] == outcome
 
 
 def test_missing_page_file_logs_and_does_not_page(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,

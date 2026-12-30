@@ -2,11 +2,10 @@
 publish a failure envelope when the run left none of its own.
 
 systemd sets `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS` for `ExecStopPost=` (systemd.exec(5)).
-A failed result always pages, with the operator's text from
-`$UNIT_FAILURE_ALERT_REGISTRY/<check_id>.yaml` (`unit_failure_alert`), even when the run published
-its own verdict first: the health unit fails on purpose, after its error envelope, when the agent is
-down. The envelope is written only when the check's `latest.json` is not fresh, so a verdict the run
-published is never replaced."""
+A failed result pages with the operator's text from
+`$UNIT_FAILURE_ALERT_REGISTRY/<check_id>.yaml` (`unit_failure_alert`), unless a job already published
+its own fresh failure. The health unit still relies on this hook to page after its error envelope.
+The hook writes a fallback envelope only when there is no fresh error."""
 from __future__ import annotations
 
 import json
@@ -28,7 +27,7 @@ from .settings import LeadSettings, LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
 NOT_FAILED = frozenset({"success", "exec-condition"})
-#: An envelope at most this old belongs to the run now stopping (the operator writer's rule).
+#: Maximum age of the stopping run's envelope (the operator writer's rule).
 FRESH_S = 900
 
 Page = Callable[[str, str], None]
@@ -92,6 +91,8 @@ def publish_run_failure(status: int, line: dict[str, object], *, settings: Setti
     if not status:
         return
     check, cadence, title = identity(settings, agents, agent, unit, job_name, op=op)
+    if unit == "job" and (invocation := os.environ.get("INVOCATION_ID")):
+        line["invocation_id"] = invocation
     line["failure_published"] = publish_failure(s3, settings, build, check_id=check, label=title,
                                                 cadence_minutes=cadence, line=line, now=datetime.now(timezone.utc))
 
@@ -107,10 +108,15 @@ def page_text(registry: str | None, check_id: str) -> str | None:
     return f"{rule.headline}\nImpact: {rule.impact}\nAuto-fix: {rule.auto_fix}\nYou: {rule.action}"
 
 
-def fresh(s3: slot.ObjectStore, settings: Settings, check_id: str, now: datetime) -> bool:
+def _fallback_key(check_id: str) -> str:
+    return f"{check_id}/killed"
+
+
+def fresh(s3: slot.ObjectStore, settings: Settings, check_id: str, now: datetime, *,
+          invocation_id: str | None = None) -> bool:
     """Whether the check's latest envelope is a failure verdict published within FRESH_S, which the stopping run
     may have written itself. An ok envelope is never kept for a failed run, however recent: it is an earlier run's.
-    Unreadable is not fresh."""
+    A systemd job must match the stopping invocation. Unreadable is not fresh."""
     try:
         body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
                                             Key=f"{settings.check_path(check_id)}/latest.json")["Body"])
@@ -125,17 +131,26 @@ def fresh(s3: slot.ObjectStore, settings: Settings, check_id: str, now: datetime
             return False
     except Exception:  # noqa: BLE001 - no object, no access, malformed: publish the failure
         return False
-    return latest.get("status") != "ok" and now - at <= timedelta(seconds=FRESH_S)
+    if invocation_id:
+        findings = latest.get("findings")
+        if not isinstance(findings, list) or {"key": "invocation_id", "detail": invocation_id} not in findings:
+            return False
+    # Our fallback can precede a failed page delivery. Let the shared dedup marker decide a retry.
+    match latest.get("findings"):
+        case [{"key": str(key)}] if key == _fallback_key(check_id):
+            return False
+        case _:
+            return latest.get("status") == "error" and timedelta(0) <= now - at <= timedelta(seconds=FRESH_S)
 
 
 def default_page(message: str, check_id: str) -> None:
     from krepis.alerts import publish
 
-    _ = publish(message, source=f"agent-unit:{check_id}", severity="error", dedup_key=f"{check_id}:unit-failure")
+    _ = publish(message, source=check_id, severity="error", dedup_key=f"{check_id}:unit-failure")
 
 
 def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, env: Mapping[str, str],
-              s3: slot.ObjectStore, page: Page, now: datetime) -> dict[str, object]:
+              s3: slot.ObjectStore, page: Page, now: datetime, is_job: bool = False) -> dict[str, object]:
     """Handle one stopping run; the structured log line it returns is printed by `main`."""
     result = env.get("SERVICE_RESULT", "unknown")
     event: dict[str, object] = {"event": "unit_failure_page", "check_id": check_id, "result": result,
@@ -145,11 +160,14 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
     status = f"result={result} exit_code={env.get('EXIT_CODE', '')} exit_status={env.get('EXIT_STATUS', '')}"
     event["envelope"] = "kept"
     try:
-        if not fresh(s3, settings, check_id, now):
+        if fresh(s3, settings, check_id, now, invocation_id=env.get("INVOCATION_ID") if is_job else None):
+            if is_job:
+                return {**event, "outcome": "already_published"}
+        else:
             envelope = {"schema_version": 1, "check_id": check_id, "label": label,
                         "ran_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "cadence_minutes": cadence,
                         "status": "error", "summary": f"{check_id}: stopped before publishing its own verdict ({status})",
-                        "deep_link": None, "findings": [{"key": f"{check_id}/killed", "detail": f"systemd {status}"}]}
+                        "deep_link": None, "findings": [{"key": _fallback_key(check_id), "detail": f"systemd {status}"}]}
             s3.put_object(Bucket=settings.bucket, Key=f"{settings.check_path(check_id)}/latest.json",
                           Body=json.dumps(envelope, sort_keys=True).encode(), ContentType="application/json")
             event["envelope"] = "published"
@@ -179,7 +197,8 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, p
     settings, agents = Settings.load(args.config)
     check_id, cadence, label = identity(settings, agents, args.agent, args.unit, args.job, op=args.op)
     line = stop_post(settings=settings, check_id=check_id, cadence=cadence, label=label, env=os.environ,
-                     s3=s3 or slot.s3_client(settings.region), page=page, now=datetime.now(timezone.utc))
+                     s3=s3 or slot.s3_client(settings.region), page=page, now=datetime.now(timezone.utc),
+                     is_job=args.unit == "job")
     print(json.dumps(line, sort_keys=True))
     return 0
 
