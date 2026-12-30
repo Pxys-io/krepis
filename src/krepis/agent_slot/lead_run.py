@@ -406,10 +406,13 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
     records, failure, _ = _apply(actions, ask, apply)
+    refused = [r for r in records if r["outcome"] == "refused"]
     done = {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
             "planned": len(actions), "applied": sum(r["outcome"] == "applied" for r in records),
-            "refused": sum(r["outcome"] == "refused" for r in records), "run_id": fire, **proof}
-    if failure is not None:
+            "refused": len(refused), "run_id": fire, **proof}
+    if refused:
+        done["bot_reason"] = _bot_token(refused[0].get("reason"))
+    if failure is not None and (not done["applied"] or any(r["outcome"] == "unanswered" for r in records)):
         failure.detail.update(done)
         raise failure
     with contextlib.suppress(FileNotFoundError):
@@ -420,7 +423,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
 
 def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
            ) -> tuple[list[dict[str, object]], Refused | None, dict[str, object]]:
-    """Apply the plan in order; return its records, first failure, and last reply (for single-action writes)."""
+    """Apply the plan in order; return its records, failure, and last reply (for single-action writes)."""
     records = [{**action, "outcome": "planned"} for action in actions]
     failure: Refused | None = None
     answer: dict[str, object] = {}
@@ -438,13 +441,17 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
                 break
             if answer.get("outcome") == "ok":
                 record["outcome"] = "applied"
-            else:
+            elif answer.get("outcome") == "refused":
                 record["outcome"] = "refused"
                 reason = answer.get("reason")
                 if isinstance(reason, str):
                     record["reason"] = reason[:MAX_REASON]
                 if failure is None:
                     failure = Refused(f"bot_{name}_refused")
+            else:
+                record["outcome"] = "unanswered"
+                failure = Refused(f"bot_{name}_unanswered")
+                break
     return records, failure, answer
 
 
