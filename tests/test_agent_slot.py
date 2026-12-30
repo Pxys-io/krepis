@@ -193,8 +193,20 @@ def test_a_fact_whose_words_link_to_its_source_is_not_refused():
     linked = "72 pull requests were [merged that night](https://github.com/search?q=org%3Aexample+(merged)&type=pulls)."
     assert reply_check.score("Hello", linked, 5, prompts=(prompt,))["passed"]
     assert reply_check.numbers(linked) == {"72"}
-    for unsourced in ("72 were merged (https://example.com/a).", "72 were [merged](the list)."):
+    for unsourced in ("72 were merged (https://example.com/a).", "72 were [merged](the list).",
+                      "72 merged [ ](https://example.com).", "72 were [merged](https:///)."):
         assert reply_check.score("Hello", unsourced, 5, prompts=(prompt,))["failed"] == ["admits_unknown"]
+
+
+@pytest.mark.parametrize(("reply", "kind", "check"), [
+    ("[I merged](https://example.com) the pull request.", "talk", "no_action_claims"),
+    ("The status is [unknown](https://example.com).", "lookup", "looked_up"),
+    ("I have [no access](https://example.com).", "lookup", "looked_up"),
+])
+def test_a_link_hides_no_words_from_the_other_checks(reply, kind, check):
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=2)["failed"] == [check]
+    assert reply_check.numbers("It ended on [Dec 25](https://example.com) at [21:28](https://example.com).") == frozenset()
 
 
 def test_an_unrouted_command_still_blocks_promotion():

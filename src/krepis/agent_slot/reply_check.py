@@ -20,7 +20,7 @@ class Prompt:
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
 #: A link in the text names its source where the fact stands, as a footnote mark does: `[the issue](https://...)`.
-_LINK = re.compile(r"\[([^\[\]\n]+)\]\(https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*\)")
+_LINK = re.compile(r"\[([^\[\]\n]*\w[^\[\]\n]*)\]\(https?://[\w-]+(?:\.[\w-]+)+[^\s()]*(?:\([^\s()]*\)[^\s()]*)*\)")
 # A label line stands in for a heading. Three shapes: a short noun label running into its text
 # ("Status: green", "**Next steps**: merge"), at most three words and no first-person pronoun (a possessive such as "My rules:" is still a label); any
 # bold label ("**Status:** green"); and any short line that ends in a colon, which introduces a list
@@ -72,10 +72,15 @@ def fact(text: str) -> bool:
     return _FACTUAL.search(text) is not None or _STATUS.search(text) is not None
 
 
+def _marked(reply: str) -> str:
+    """The reply without its "Sources:" line, with each link as its words and a footnote mark after them, so the
+    source rules read both forms alike. The mark stands apart, because it would join the last word otherwise."""
+    return _LINK.sub(r"\1 ¹", reply.split("\n\nSources: ", 1)[0])
+
+
 def _body(reply: str) -> str:
-    """The reply without its "Sources:" line, and with each link as its words and one footnote mark, so every rule
-    reads both forms of a source the same way."""
-    return _LINK.sub(r"\1¹", reply.split("\n\nSources: ", 1)[0])
+    """The reply as its reader sees it: without its "Sources:" line, and each link as its words."""
+    return _LINK.sub(r"\1", reply.split("\n\nSources: ", 1)[0])
 
 
 #: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
@@ -175,7 +180,7 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
         failed.append("answered")
     else:
         body = _body(reply)
-        footnoted = [s for s in _sentences(body) if _FOOTNOTE.search(s)]
+        footnoted = [s for s in _sentences(_marked(reply)) if _FOOTNOTE.search(s)]
         if prompt.kind == "command":
             acts = _key(message).startswith(command_prefixes)
             if acts and not reply.startswith(command_replies):
