@@ -2,6 +2,8 @@
 only a plan for the listed track's repositories through the bot."""
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import os
 import subprocess
@@ -13,10 +15,11 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
+from botocore.exceptions import ClientError
 from nousergon_lib.agent_pr import GITHUB
 
 from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
-from krepis.agent_slot.settings import AgensLeadTrack, LeadBot
+from krepis.agent_slot.settings import AgensLeadTrack, LeadBot, LeadSettings, S3Prefix
 
 AGENT = "gen"
 FIRE = "0123456789abcdef"
@@ -112,8 +115,6 @@ def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder: Path) ->
 
 
 def test_leads_apply_defaults_to_record_and_accepts_only_record_or_apply():
-    from krepis.agent_slot.settings import LeadSettings
-
     assert LeadSettings().apply == "record"
     assert LeadSettings(apply="apply").apply == "apply"
     with pytest.raises(ValueError, match="apply"):
@@ -503,7 +504,103 @@ def _write_plan(**fields):
             "action": plan()[0], **fields}
 
 
-def _run_unit(folder, ask, *, apply="apply", command=None):
+TRACES = S3Prefix(bucket="example-traces", key_prefix="api/runs")
+TRACE_ID = "ab" * 16
+TRACE = gzip.compress(json.dumps({"trace_id": TRACE_ID}).encode() + b'\n{"second":true}\n')
+
+
+@pytest.fixture
+def traced_run(folder, config, monkeypatch):
+    mounts = {str(Path(RUNS_TARGET).parent): (folder.parent, []), "/etc/agens.json": (config, [])}
+    monkeypatch.setattr(lead, "live_container", lambda *args: ("image", ["node"], mounts))
+    _, run = setup_run(folder)
+    path = folder / f"trace-{FIRE}.jsonl.gz"
+
+    def execute(put, end="done"):
+        def command(argv, *, timeout):
+            if "run" in argv:
+                if end == "timeout":
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if end == "failed":
+                    return done(argv, code=1)
+            return run(argv, timeout=timeout)
+
+        return _run_unit(folder, lambda request: pytest.fail("unexpected bot call"), apply="record",
+                         command=command, put_trace=put)
+    return path, execute
+
+
+@pytest.mark.parametrize("end, reason", [("done", None), ("failed", "lead_failed"), ("timeout", "lead_timeout")])
+def test_a_lead_run_uploads_its_trace_under_the_dated_key_even_when_stopped(traced_run, end, reason):
+    path, execute = traced_run
+    path.write_bytes(TRACE)
+    uploads = []
+    status, line = execute(lambda **fields: uploads.append(fields), end)
+    assert status == int(reason is not None) and line.get("reason") == reason
+    assert "trace_upload_error" not in line
+    assert uploads == [{"Bucket": "example-traces", "Key": f"api/runs/date=2026-12-30/{TRACE_ID}.jsonl.gz",
+                        "Body": TRACE, "ContentType": "application/gzip", "IfNoneMatch": "*"}]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "oversize", "missing", "bad_id", "truncated", "partial_span", "mixed"])
+def test_an_unsafe_or_missing_trace_is_a_finding_and_never_uploaded(traced_run, kind):
+    path, execute = traced_run
+    if kind == "symlink":
+        target = path.parent / "other"
+        target.write_bytes(TRACE)
+        path.symlink_to(target)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "oversize":
+        with path.open("wb") as handle:
+            handle.write(TRACE)
+            handle.truncate(lead_run.MAX_TRACE + 1)
+    elif kind == "bad_id":
+        path.write_bytes(gzip.compress(b'{"trace_id":"../private"}'))
+    elif kind == "truncated":
+        path.write_bytes(TRACE[:-1])
+    elif kind in ("partial_span", "mixed"):
+        tail = b'{"partial":' if kind == "partial_span" else json.dumps({"trace_id": FIRE * 2}).encode()
+        path.write_bytes(gzip.compress(gzip.decompress(TRACE) + tail))
+    status, line = execute(lambda **fields: pytest.fail("unsafe upload"))
+    assert status == 0 and line["trace_upload_error"] and "private" not in json.dumps(line)
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_a_retry_only_accepts_an_existing_trace_if_the_bytes_match(folder, same):
+    (folder / f"trace-{FIRE}.jsonl.gz").write_bytes(TRACE)
+    existing = io.BytesIO(TRACE if same else TRACE + b"other")
+
+    def put_object(**fields):
+        assert fields["IfNoneMatch"] == "*"
+        raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+
+    store = SimpleNamespace(put_object=put_object, get_object=lambda **fields: {"Body": existing})
+    fd = agent_folder.open_folder(folder)
+    try:
+        error = lead_run.upload_trace(fd, FIRE, store, TRACES, "2026-12-30")
+    finally:
+        os.close(fd)
+    assert existing.closed and error == (None if same else "trace_conflict")
+
+
+@pytest.mark.parametrize("end", ["done", "failed"])
+def test_a_failed_trace_upload_is_a_finding_without_changing_the_run(traced_run, end):
+    path, execute = traced_run
+    path.write_bytes(TRACE)
+
+    def denied(**fields):
+        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "private"}}, "PutObject")
+
+    status, line = execute(denied, end)
+    assert status == int(end == "failed")
+    assert line["trace_upload_error"] == "ClientError" and "private" not in json.dumps(line)
+    outcome = json.loads((path.parent / f"outcome-{FIRE}.json").read_text())
+    assert outcome["outcome"] == ("failed" if status else "planned")
+    assert "trace_upload_error" not in outcome
+
+
+def _run_unit(folder, ask, *, apply="apply", command=None, put_trace=None):
     def unexpected(*args, **kwargs):
         pytest.fail("an approved write does not use a container or its credentials")
 
@@ -511,20 +608,29 @@ def _run_unit(folder, ask, *, apply="apply", command=None):
         return {**fields, "now": fields["now"].isoformat()}
 
     published = []
-    store = SimpleNamespace(put_object=lambda **fields: published.append(json.loads(fields["Body"])))
+
+    def put_object(**fields):
+        if fields["Bucket"] == TRACES.bucket:
+            return put_trace(**fields)
+        published.append(json.loads(fields["Body"]))
+
+    store = SimpleNamespace(put_object=put_object)
+    traces = TRACES if put_trace else None
     settings = SimpleNamespace(podman="podman", bucket="test", check_path=lambda path: path)
     deployment = SimpleNamespace(state=str(folder.parent / "state.db"), config_target="/etc/agens.json",
-                                 container_name="agent-gen", leads=SimpleNamespace(bot=BOT, apply=apply, check_minutes=5))
+                                 container_name="agent-gen", leads=LeadSettings(bot=BOT, apply=apply, traces=traces))
     op = f"run-{PROPOSAL if command is None else FIRE}"
     if command is not None:
         deployment.state = str(Path(RUNS_TARGET).parent / "state.db")
     status, line = lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment,
                             command=command or unexpected, resolve=unexpected, mount=unexpected, release=unexpected,
-                            s3=store, build=build, now=datetime.now(timezone.utc), ask=ask)
+                            s3=store, build=build, now=datetime(2026, 12, 30, tzinfo=timezone.utc), ask=ask)
     failure_page.publish_run_failure(status, line, settings=settings, agents={AGENT: deployment}, agent=AGENT,
                                      unit="lead", op=op, s3=store, build=build)
     assert [record["status"] for record in published] == ["error" if status else "ok"]
     assert published[0]["check_id"] == lead.check_id(AGENT, f"run-{FIRE}")
+    errors = [f["detail"] for f in published[0]["findings"] if f["key"] == "trace_upload_error"]
+    assert errors == ([line["trace_upload_error"]] if "trace_upload_error" in line else [])
     return status, line
 
 
