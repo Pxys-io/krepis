@@ -452,10 +452,13 @@ def test_a_request_that_the_router_wrote_no_line_for_goes_unseen(router, run, jo
     # Too new to have both lines, and so old that the router's may be gone.
     journal(one, other, asked=[("1a", 30), ("2b", 30), ("3c", 1), ("4d", 3 * 24 * 60)])
     assert run(**both)[:2] == (0, None)
-    journal(one, other, asked=[("1a", 30), ("5e", 30)])
-    assert "1 request(s) that the entrance passed on have no line, the first 5e" in run(**both)[1]
-    journal(one)
-    assert "the entrance names no request" in run(**both)[1]
+    journal(one, other, asked=[("1a", 30), ("5e", 45), ("6f", 30)])
+    error = run(**both)[1]
+    assert re.search(r"2 request\(s\) that the entrance passed on have no line, the first at [-\d]+ [:\d]+ UTC$", error)
+    for asked in (), [("1a", 1)]:
+        journal(one, asked=asked)
+        assert "none could be compared" in run(**both)[1]
+    assert run(entrance_identifier="entrance")[0] == 2
 
 
 def test_a_journal_without_the_requests_of_today_reads_as_healthy(router, run, journal):

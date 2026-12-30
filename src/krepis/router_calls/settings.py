@@ -28,9 +28,11 @@ class Settings(StrictModel):
         "request that it passed on, and nothing else, to the journal. The router's line has the same id as `request_id`.")
 
     @model_validator(mode="after")
-    def _one_source(self) -> Settings:
+    def _complete(self) -> Settings:
         if (self.source_dsn_parameter is None) == (self.source_dsn is None):
             raise PydanticCustomError("one_source", "set source_dsn_parameter or source_dsn")
+        if self.entrance_identifier and not self.gateway_unit:
+            raise PydanticCustomError("no_gateway", "entrance_identifier needs gateway_unit")
         return self
 
     @classmethod

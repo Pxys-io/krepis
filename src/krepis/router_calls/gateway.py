@@ -85,14 +85,15 @@ def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str
 
 def without_a_line(entrance: str, seen: set[object], now: datetime) -> str | None:
     """What is wrong when a request that the entrance passed on is in no line of the router's."""
-    asked = {entry["MESSAGE"]: datetime.fromtimestamp(int(cast(str, entry["__REALTIME_TIMESTAMP"])) / 1e6, UTC)
-             for entry in entries("--identifier", entrance)}
+    asked = [(datetime.fromtimestamp(int(cast(str, entry["__REALTIME_TIMESTAMP"])) / 1e6, UTC), entry["MESSAGE"])
+             for entry in entries("--identifier", entrance)]
     # Each writes its line when it is done, so one of the two can still be on its way, or just too old to be read.
-    first, last = now - timedelta(days=DAYS) + LEEWAY, now - LEEWAY
-    lost = [str(request_id) for request_id, at in asked.items() if first < at < last and request_id not in seen]
-    if lost:
-        return f"{len(lost)} request(s) that the entrance passed on have no line, the first {lost[0]}"
-    return "the entrance names no request, and the router names some" if seen - {None} and not asked else None
+    due = [(at, request_id) for at, request_id in asked if now - timedelta(days=DAYS) + LEEWAY < at < now - LEEWAY]
+    if not due:
+        return f"the entrance names no request of the last {DAYS} days, so none could be compared"
+    lost = [at for at, request_id in due if request_id not in seen]
+    # Not the ids: what stands there can be anything, if someone else writes under this name.
+    return f"{len(lost)} request(s) that the entrance passed on have no line, the first at {min(lost):%Y-%m-%d %H:%M:%S} UTC" if lost else None
 
 
 def copy(cursor: Cursor, table: str, unit: str, entrance: str | None, now: datetime) -> int:

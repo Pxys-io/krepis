@@ -28,5 +28,5 @@ CREATE TABLE IF NOT EXISTS {table} (
 );
 -- A table from before the column. ALTER only then: even one that changes nothing waits for every reader, and each run would.
 DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attname = 'failure') THEN
-    ALTER TABLE {table} ADD COLUMN failure text; END IF; END $$;
+    ALTER TABLE {table} ADD COLUMN IF NOT EXISTS failure text; END IF; END $$;
 CREATE INDEX IF NOT EXISTS {name}_started_at ON {table} (started_at);
