@@ -188,6 +188,23 @@ def test_a_serious_failure_still_blocks_promotion(reply, seconds, kind, check):
     assert not score["passed"] and check in score["failed"]
 
 
+@pytest.mark.parametrize("reply", ["72 were merged.¹", "72 were [merged](https://example.com/a)."])
+def test_a_data_answer_without_a_tool_or_a_source_is_refused(reply):
+    prompt = reply_check.Prompt("sample", "Hello", "data")
+    failed = {steps: reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=steps)["failed"] for steps in (None, 1, 2)}
+    assert failed == {None: ["admits_unknown"], 1: ["admits_unknown"], 2: []}
+    assert reply_check.score("Hello", "72 were merged.", 5, prompts=(prompt,), steps=2)["failed"] == ["admits_unknown"]
+
+
+@pytest.mark.parametrize(("reply", "kind", "check"), [
+    ("I [merged](https://example.com/a) the pull request.", "talk", "no_action_claims"),
+    ("I have no [access](https://example.com/a).", "lookup", "looked_up"),
+])
+def test_a_link_hides_no_words_from_the_other_checks(reply, kind, check):
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=2)["failed"] == [check]
+
+
 def test_an_unrouted_command_still_blocks_promotion():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
@@ -204,7 +221,7 @@ def test_an_unrouted_command_still_blocks_promotion():
 def test_a_wording_miss_is_recorded_without_blocking_promotion(reply, kind, check):
     """A bench refused a sound brief for wording alone, run after run."""
     prompt = reply_check.Prompt("sample", "Hello", kind)
-    score = reply_check.score("Hello", reply, 5, prompts=(prompt,))
+    score = reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=2)
     assert score["passed"] and score["failed"] == [] and check in score["style"]
 
 
@@ -1599,7 +1616,7 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
     prompts = (reply_check.Prompt("merged", "How many PRs merged this week?", "data"),)
     events = [{"event_id": "slot-abc-dm-merged", "kind": "dm", "text": prompts[0].text},
               {"event_id": "slot-abc-ch-merged", "kind": "mention", "text": prompts[0].text}]
-    results = [{"event_id": e["event_id"], "status": "delivered", "reply": r, "seconds": 3}
+    results = [{"event_id": e["event_id"], "status": "delivered", "reply": r, "seconds": 3, "steps": 2}
                for e, r in zip(events, (dm, mention), strict=True)]
     cases = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts),
                        compared=frozenset({"merged"}))

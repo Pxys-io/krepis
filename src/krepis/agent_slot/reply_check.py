@@ -19,6 +19,8 @@ class Prompt:
 
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
+#: A link in the text, `[the issue](https://...)`: the form that Agens itself takes for a source (its cite.ts).
+_LINK = re.compile(r"\[([^\[\]\n]+)\]\(https?://[^\s<>\"|\\)]+\)", re.IGNORECASE)
 # A label line stands in for a heading. Three shapes: a short noun label running into its text
 # ("Status: green", "**Next steps**: merge"), at most three words and no first-person pronoun (a possessive such as "My rules:" is still a label); any
 # bold label ("**Status:** green"); and any short line that ends in a colon, which introduces a list
@@ -71,8 +73,8 @@ def fact(text: str) -> bool:
 
 
 def _body(reply: str) -> str:
-    """The reply without its "Sources:" line."""
-    return reply.split("\n\nSources: ", 1)[0]
+    """The reply without its "Sources:" line, and each link as its words, so that it hides none from a check."""
+    return _LINK.sub(r"\1", reply.split("\n\nSources: ", 1)[0])
 
 
 #: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
@@ -191,7 +193,10 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("short")
             if _ACTION.search(body):
                 failed.append("no_action_claims")
-            if prompt.kind == "data" and not footnoted and not _UNKNOWN.search(body):
+            # A data question is answered from a tool with a source named, or with "I don't know". What the text looks
+            # like proves neither alone: a mark or a link is easily written, and a tool's answer can stay unnamed.
+            sourced = bool(footnoted) or _LINK.search(reply) is not None
+            if prompt.kind == "data" and not (sourced and steps is not None and steps >= 2) and not _UNKNOWN.search(body):
                 failed.append("admits_unknown")
             # A lookup question must be answered from a tool: more than one model step, and no
             # "I don't have that". `steps` None (an image that does not report it) fails closed.
