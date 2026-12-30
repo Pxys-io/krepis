@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections import Counter
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import islice
 from typing import cast
 
@@ -19,6 +20,7 @@ DAYS = 3
 BATCH = 1000
 #: The deploy's check asks the router every half hour, so a longer silence means that its lines are missing.
 SILENCE = timedelta(hours=2)
+LEEWAY = timedelta(minutes=10)
 
 
 def request(entry: dict[str, object]) -> dict[str, object] | None:
@@ -60,8 +62,8 @@ def row(cursor: object, line: dict[str, object]) -> dict[str, object] | None:
     }
 
 
-def entries(unit: str) -> Iterator[dict[str, object]]:
-    with subprocess.Popen(["journalctl", "--unit", unit, "--since", f"-{DAYS}d", "--output", "json", "--output-fields", "MESSAGE",
+def entries(*match: str) -> Iterator[dict[str, object]]:
+    with subprocess.Popen(["journalctl", *match, "--since", f"-{DAYS}d", "--output", "json", "--output-fields", "MESSAGE",
                            "--all", "--quiet"], stdout=subprocess.PIPE) as journal:
         assert journal.stdout
         yield from map(json.loads, journal.stdout)
@@ -82,16 +84,34 @@ def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str
         return store(cursor, table, rows[:half]) + store(cursor, table, rows[half:]) if half else [failure(exc)]
 
 
-def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
+def without_a_line(entrance: str, seen: Counter[object], now: datetime) -> str | None:
+    """What is wrong when a request that the entrance passed on is in no line of the router's."""
+    asked = [(datetime.fromtimestamp(int(cast(str, entry["__REALTIME_TIMESTAMP"])) / 1e6, UTC), entry["MESSAGE"])
+             for entry in entries("--identifier", entrance)]
+    # Each writes its line when it is done, so one of the two can still be on its way, or just too old to be read.
+    due = [(at, request_id) for at, request_id in asked if now - timedelta(days=DAYS) + LEEWAY < at < now - LEEWAY]
+    if not due:
+        return f"the entrance names no request of the last {DAYS} days, so none could be compared"
+    lost = list[datetime]()
+    for at, request_id in due:
+        seen[request_id] -= 1  # A line answers for one request, also when two come with the same id.
+        lost += [at] if seen[request_id] < 0 else []
+    # Not the ids: what stands there can be anything, if someone else writes under this name.
+    return f"{len(lost)} request(s) that the entrance passed on have no line, the first at {min(lost):%Y-%m-%d %H:%M:%S} UTC" if lost else None
+
+
+def copy(cursor: Cursor, table: str, unit: str, entrance: str | None, now: datetime) -> int:
     """How many calls the journal holds. All of them are in our table afterwards, or it raises once the rest are."""
     calls, newest, unkept = 0, now - timedelta(days=DAYS), list[str]()
-    journal = entries(unit)
+    seen = Counter[object]()
+    journal = entries("--unit", unit)
     while batch := [*islice(journal, BATCH)]:
         rows = list[dict[str, object]]()
         for entry in batch:
             try:
                 if not (line := request(entry)):
                     continue
+                seen[line.get("request_id")] += 1
                 newest = max(newest, datetime.fromisoformat(cast(str, line["time"])))
                 rows += [call] if (call := row(entry["__CURSOR"], line)) else []
             except Exception as exc:  # noqa: BLE001 - the others are kept, and the check tells of this one
@@ -102,4 +122,6 @@ def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
         raise Unmeasured(f"{len(unkept)} call(s) in the lines of {unit} could not be kept, the first with {unkept[0]}")
     if now - newest > SILENCE:
         raise Unmeasured(f"the journal shows no request to {unit} since {newest:%Y-%m-%d %H:%M} UTC")
+    if entrance and (wrong := without_a_line(entrance, seen, now)):
+        raise Unmeasured(wrong)
     return calls
