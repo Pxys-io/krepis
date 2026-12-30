@@ -108,7 +108,8 @@ SELECT d.*, source, coalesce(seen, 0) AS seen, coalesce(elsewhere, 0) AS elsewhe
               OR EXISTS (SELECT 1 FROM gaps WHERE gaps.source = s.source AND since < day_end AND until > day_start)
               OR (s.source = 'router' AND EXISTS (SELECT 1 FROM usage_calls c WHERE c.day = d.day AND unrecorded))
             THEN 'partial' ELSE 'complete' END AS state
-FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source)
+FROM usage_days d JOIN unnest(ARRAY['router', 'trace']) s (source)
+     ON source = 'router' OR day < coalesce(%(trace_ends)s::date, 'infinity')  -- From then on the router alone decides.
 LEFT JOIN (SELECT day, source, count(*) AS seen, count(*) FILTER (WHERE NOT counted) AS elsewhere
            FROM usage_calls GROUP BY day, source) c USING (day, source);
 

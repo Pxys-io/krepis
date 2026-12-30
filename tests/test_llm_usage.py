@@ -337,6 +337,23 @@ def test_a_quiet_source_is_unknown_in_the_table_and_named_with_every_day_it_touc
         "; partial since earlier: 2030-03-08, 2030-03-09, 2030-03-10")
 
 
+def test_a_source_that_has_ended_does_not_leave_every_later_day_unknown(connection, settings):
+    steady(connection, "router")
+    steady(connection, "trace", end=MIDDAY)
+    router(connection, "r-1")
+    trace(connection, "before", at=START - timedelta(hours=5))
+    trace(connection, "after")
+    rows, error = run(connection, settings)
+    assert error == "usage unknown for 2030-03-09: no complete record from trace"
+    ended = changed(settings, trace_ends=DAY)
+    rows, error = run(connection, ended)
+    assert error is None
+    assert {source for day, source, *_ in rows if day == str(DAY - timedelta(days=1))} == {"ALL", "router", "trace"}
+    assert {source for day, source, *_ in rows if day == str(DAY)} == {"ALL", "router"}
+    assert calls(rows) == 1
+    assert run(connection, ended, now=NOW + timedelta(days=2))[1] is None
+
+
 @pytest.mark.parametrize(("stopped", "resumed", "partial_days"), [
     (START + timedelta(hours=5), END + timedelta(hours=2), [0, 1]),  # 20 hours across the day's end.
     (START - timedelta(days=3), END - timedelta(hours=1), [-2, -1, 0]),  # Four days, ending within the day.

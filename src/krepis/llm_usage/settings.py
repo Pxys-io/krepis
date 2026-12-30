@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from datetime import date
 from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
@@ -32,6 +33,9 @@ class DailySettings(StrictModel):
     table: Relation = Field(description="Table this package creates and owns.")
     router_calls_table: Relation = Field(description="Existing table that krepis.router_calls fills.")
     trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
+    trace_ends: date | None = Field(
+        default=None, description="The first day without the traces, once nothing writes them any more. That day and the later "
+        "ones count the router's calls alone. The days before keep both.")
     console_schema: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*$")] = Field(
         default="console", description="Schema of the view through which a console reads the table, under the table's name.")
     timezone: Name = Field(description="Fixed for the life of the table, like day_start_hour: a changed one is refused. "
