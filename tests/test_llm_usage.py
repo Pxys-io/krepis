@@ -10,6 +10,7 @@ import threading
 import types
 from contextlib import closing, suppress
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -642,6 +643,60 @@ def test_a_router_call_without_a_call_site_is_named_by_its_key(connection, setti
         "drafts": 1, "batch": 1, "reviews": 1, "unattributed": 1}
 
 
+@pytest.mark.parametrize("day", [0, 29])
+def test_a_credit_cannot_start_on_a_day_missing_in_some_months(settings, day):
+    credit = dict(source="example", amount_usd=100, day_of_month=day, model_prefix="paid")
+    with pytest.raises(ValueError, match="day_of_month"):
+        DailySettings.model_validate({**settings.daily.model_dump(), "credits": [credit]})
+
+
+def test_two_credits_cannot_share_a_daily_source(settings):
+    credit = dict(source="example", amount_usd=100, day_of_month=8, model_prefix="paid")
+    with pytest.raises(ValueError, match="credit sources must be distinct"):
+        DailySettings.model_validate({**settings.daily.model_dump(), "credits": [credit, credit]})
+
+
+@pytest.fixture
+def credited(connection, tmp_path):
+    settings = Settings.load(write(tmp_path, CONFIG + """
+    credits:
+      - {source: example, amount_usd: 100, day_of_month: 8, model_prefix: 'paid_'}
+"""))
+    start = datetime(2030, 4, 8, tzinfo=timezone.utc)
+    for source in ("router", "trace"):
+        steady(connection, source, start - timedelta(days=2), start + timedelta(days=33))
+    router(connection, "first", at=start, model="paid_a", spend=12)
+    router(connection, "last", at=start + timedelta(days=14), model="paid_b", spend=8)
+    router(connection, "other", at=start, model="paidX", spend=0)
+    assert run(connection, changed(settings, timezone="UTC", day_start_hour=0),
+               since=start.date(), now=start + timedelta(days=31))[1] is None
+    return connection.cursor()
+
+
+def test_credit_pace_counts_only_matching_details_and_resets_at_renewal(credited):
+    credited.execute("SELECT day, source, unit, used, round(even, 2), will_lapse, ends FROM console.credit_day "
+                     "WHERE day IN ('2030-04-22', '2030-05-08') ORDER BY day")
+    assert credited.fetchall() == [
+        (date(2030, 4, 22), "example", "usd", 20, 50, 60, date(2030, 5, 7)),
+        (date(2030, 5, 8), "example", "usd", 0, Decimal("3.23"), 100, date(2030, 6, 7)),
+    ]
+
+
+@pytest.mark.parametrize(("damage", "remaining"), [
+    ("DELETE FROM usage.calls_day WHERE day = '2030-04-22'", 15),
+    ("DELETE FROM usage.calls_day WHERE day = '2030-04-22' AND source = 'router' AND category = 'ALL'", 16),
+    ("UPDATE usage.calls_day SET state = 'partial' WHERE day = '2030-04-22' AND source = 'router'", 16),
+    ("UPDATE usage.calls_day SET calls_unpriced = 1 WHERE model = 'paid_b'", 16),
+    ("UPDATE usage.calls_day SET calls_unpriced = NULL WHERE model = 'paid_b'", 16),
+])
+def test_missing_partial_or_unpriced_usage_invalidates_the_rest_of_the_credit_period(credited, damage, remaining):
+    credited.execute(damage)
+    credited.execute("SELECT used, will_lapse FROM console.credit_day WHERE day BETWEEN '2030-04-22' AND '2030-05-07'")
+    assert credited.fetchall() == [(None, None)] * remaining
+    credited.execute("SELECT used FROM console.credit_day WHERE day IN ('2030-04-21', '2030-05-08') ORDER BY day")
+    assert credited.fetchall() == [(12,), (0,)]
+
+
 def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connection, settings):
     """A call site shared by two apps is split by their keys; without a key the configured category names the app."""
     history(connection)
@@ -659,6 +714,8 @@ def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connect
         assert run(connection, settings)[1] is None
     connection.commit()
     cursor.execute("SET ROLE usage_console_read")
+    cursor.execute("SELECT * FROM console.credit_day")
+    assert cursor.fetchall() == []
     cursor.execute("SELECT app, category, calls, calls_failed, spend_usd FROM console.calls_day "
                    "WHERE day = %s AND category NOT IN ('ALL', 'beat') ORDER BY spend_usd", (DAY,))
     seen = cursor.fetchall()
