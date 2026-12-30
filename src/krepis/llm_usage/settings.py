@@ -33,8 +33,7 @@ class DailySettings(StrictModel):
     router_calls_table: Relation = Field(description="Existing table that krepis.router_calls fills.")
     trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
     traces_ended: bool = Field(
-        default=False, description="Nothing writes traces any more, so a day is complete without them. Those that are there "
-        "still count. An older day keeps its state until a run with --since computes it.")
+        default=False, description="Nothing writes traces any more, so the time after the last one is no outage.")
     console_schema: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*$")] = Field(
         default="console", description="Schema of the view through which a console reads the table, under the table's name.")
     timezone: Name = Field(description="Fixed for the life of the table, like day_start_hour: a changed one is refused. "

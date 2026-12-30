@@ -338,18 +338,21 @@ def test_a_quiet_source_is_unknown_in_the_table_and_named_with_every_day_it_touc
 
 
 def test_traces_that_have_ended_do_not_leave_every_later_day_unknown(connection, settings):
-    steady(connection, "router")
-    router(connection, "r-1")
-    trace(connection, "last", at=MIDDAY - timedelta(days=1))
-    rows, error = run(connection, settings)
-    assert error.endswith("no complete record from trace") and states(rows) == ["complete", "partial", "partial"]
+    steady(connection, "router", end=NOW)
+    steady(connection, "trace", end=START - timedelta(days=3))  # Then an outage of a day, which stays on record.
+    steady(connection, "trace", start=START - timedelta(days=2), end=START - timedelta(hours=12))
+    trace(connection, "last", at=START - timedelta(hours=12))
+
+    def partial(settings, now=NOW):
+        rows, error = run(connection, settings, now=now, since=DAY - timedelta(days=3))
+        assert calls(rows, DAY - timedelta(days=1)) == 1  # The last trace.
+        return [n for n in range(-3, 1) if "partial" in states(rows, DAY + timedelta(days=n))], error
+
     ended = changed(settings, traces_ended=True)
-    rows, error = run(connection, ended)
-    assert (error, states(rows), calls(rows)) == (None, ["complete"] * 3, 1)
-    assert calls(rows, DAY - timedelta(days=1)) == 1  # The last trace.
-    connection.cursor().execute("DELETE FROM usage.router_calls WHERE started_at > %s", (START + timedelta(hours=1),))
-    rows, error = run(connection, ended, now=NOW + timedelta(days=1))
-    assert error and "no complete record from router" in error
+    assert partial(settings) == ([-3, -1, 0], "usage unknown for 2030-03-06, 2030-03-08, 2030-03-09: no complete record from trace")
+    assert partial(ended) == ([-3], "usage unknown for 2030-03-06: no complete record from trace")
+    assert run(connection, ended)[1] is None  # As in the daily run, which leaves the older day alone.
+    assert "no complete record from router" in str(run(connection, ended, now=NOW + timedelta(days=2))[1])
 
 
 @pytest.mark.parametrize(("stopped", "resumed", "partial_days"), [

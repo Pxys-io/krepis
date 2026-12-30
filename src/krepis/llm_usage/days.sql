@@ -94,15 +94,15 @@ LEFT JOIN usage_days ON started_at >= day_start AND started_at < day_end;
 -- neighbouring calls touches. The time after its last call so far is a gap too, and so is the time before its first.
 -- The router is partial too for a day with an unrecorded call: its row may be on that day or the next, or lost.
 -- Another outage no longer than that limit looks like a quiet spell and cannot be told apart from one.
--- Once the traces have ended, their silence says nothing. What they hold still counts.
+-- Once the traces have ended, the time after the last one is no gap.
 CREATE TEMP TABLE usage_states ON COMMIT DROP AS
 WITH gaps AS MATERIALIZED (
     SELECT * FROM (
         SELECT source, at AS until, coalesce(lag(at) OVER (PARTITION BY source ORDER BY at), '-infinity') AS since
         FROM (SELECT source, started_at AS at FROM usage_calls
               UNION ALL SELECT source, max(read_to) FROM usage_days, unnest(ARRAY['router', 'trace']) source
-              GROUP BY source) stamps) neighbours
-    WHERE until > since + make_interval(hours => %(gap)s) AND NOT (source = 'trace' AND %(traces_ended)s)
+              WHERE source = 'router' OR NOT %(traces_ended)s GROUP BY source) stamps) neighbours
+    WHERE until > since + make_interval(hours => %(gap)s)
 )
 SELECT d.*, source, coalesce(seen, 0) AS seen, coalesce(elsewhere, 0) AS elsewhere,
        CASE WHEN NOT held
