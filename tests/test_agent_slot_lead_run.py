@@ -146,8 +146,14 @@ def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_l
     assert lead_run.ledger(folder, AGENT, ended + lead_run.LEDGER_KEEP_S + 1) == []
 
 
-def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, config):
-    calls, command = setup_run(folder)
+@pytest.mark.parametrize("repo_field", [
+    pytest.param({}, id="omitted-action-repo"),
+    pytest.param({"repo": None}, id="null-action-repo"),
+])
+def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, config, repo_field):
+    actions = plan()
+    actions[0].update(repo_field)
+    _, command = setup_run(folder, result(actions=actions))
     asked = []
     outcome = finish(folder, config, command, asked, apply="apply")
     assert asked == sent()

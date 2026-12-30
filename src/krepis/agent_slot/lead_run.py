@@ -5,8 +5,8 @@ inside the live container's sandbox, which holds no GitHub write credential. Its
 in the agent's state folder under RUNS; after each successful `lead check`, `dispatch` claims every start file once
 (an atomic rename) and starts `agent-lead-<agent>@run-<fire>`. That unit (`finish`) proves the live container
 isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
-changes. It checks the plan against the agent's own listed tracks, so a run can name no other repository and no
-unknown action, then records each action or sends it through the operator's bot as one request, in order.
+changes. It checks the plan against the agent's own listed tracks, so a run can name only the track's allowed
+repositories and known actions, then records each action or sends it through the operator's bot as one request, in order.
 An approved `write-<proposal>.json` is claimed by the same dispatcher, but already contains its one-action plan."""
 from __future__ import annotations
 
@@ -340,9 +340,8 @@ def _request(raw: object, default: str, allowed: dict[str, str], track: str | No
     command = ACTIONS.get(name) if isinstance(name, str) else None
     if command is None:
         raise Refused("lead_result_refused")
-    target = action.get("repo", default)
-    # Approved writes also accept null for the proposal's own repository.
-    repo = default if track is None and target is None else _target(target, allowed)
+    target = action.get("repo")
+    repo = default if target is None else _target(target, allowed)
     request = {"action": command, "repo": repo, **{field: action[field] for field in FIELDS[command] if field in action}}
     if track is not None and command == "issue-blocked-by" and "by_repo" in action:
         by_repo = _target(action["by_repo"], allowed)
