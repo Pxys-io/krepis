@@ -1,5 +1,8 @@
 //! agentgateway asks this program about each request before it leaves: 200 lets it go on, anything else is the caller's
-//! answer. It refuses a request that holds a secret. If it doesn't answer, agentgateway refuses the request itself.
+//! answer. It refuses a request that holds a secret, and new work on a plan at its limit. If it doesn't answer, agentgateway
+//! refuses the request itself.
+
+mod limit;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -7,6 +10,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
 };
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -173,7 +177,7 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
             "the request can't be scanned".into(),
         ),
     };
-    // agentgateway sets it, and passes no header of the caller's own but the encoding. Anything but a name isn't written.
+    // agentgateway sets it, and passes on only the headers that its settings name. Anything but a name isn't written.
     let caller = headers.get("krepis-caller").and_then(|name| name.to_str().ok());
     let caller = caller.filter(|name| name.len() <= 20 && name.bytes().all(|byte| byte.is_ascii_lowercase()));
     println!(
@@ -215,7 +219,14 @@ async fn main() -> Result<()> {
         !found(&scanner, secret.as_bytes())?.is_empty(),
         "the scan doesn't find a made-up secret"
     );
-    let app = app(scanner);
+    let mut app = app(scanner);
+    // How the plans stand. Without it no plan has a limit.
+    if let Some(plans) = std::env::args_os().nth(2) {
+        app = app.layer(from_fn_with_state(
+            Arc::new(limit::Limits::new(plans.into())),
+            limit::check,
+        ));
+    }
     let socket = ListenFd::from_env()
         .take_unix_listener(0)?
         .context("start it with a systemd socket")?;
