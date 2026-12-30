@@ -42,7 +42,7 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 
 
 #: The fields of a failed run's structured line that its error envelope shows: fixed codes and numbers, never text.
-FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
+FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out", "invocation_id")
 #: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
