@@ -388,8 +388,8 @@ class TestDedupMarkerKey:
     """``_dedup_marker_key`` is the deterministic S3 key derivation."""
 
     def test_deterministic_for_same_input(self):
-        a = alerts._dedup_marker_key("cost-anomaly-2026-05-09-abc1234")
-        b = alerts._dedup_marker_key("cost-anomaly-2026-05-09-abc1234")
+        a = alerts._dedup_marker_key("cost-anomaly")
+        b = alerts._dedup_marker_key("cost-anomaly")
         assert a == b
 
     def test_different_inputs_yield_different_keys(self):
@@ -597,13 +597,13 @@ class TestPublishWithDedup:
                     "anomaly",
                     severity="error",
                     source="cost_report.py",
-                    dedup_key="cost-anomaly-2026-05-09-abc1234",
+                    dedup_key="cost-anomaly",
                 )
         assert result.dedup_skipped is False
         assert result.any_ok is True
         assert sns.publish.call_count == 1
         # Marker landed in S3.
-        marker_key = alerts._dedup_marker_key("cost-anomaly-2026-05-09-abc1234")
+        marker_key = alerts._dedup_marker_key("cost-anomaly")
         assert marker_key in store
 
     def test_second_publish_within_window_is_suppressed(self, fake_boto3_with_s3):
