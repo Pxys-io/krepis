@@ -448,16 +448,18 @@ def test_a_table_from_before_a_column_stops_the_copy(router, run):
 def test_a_request_that_the_router_wrote_no_line_for_goes_unseen(router, run, journal):
     serve(router, "a")
     both = {"gateway_unit": "gateway.service", "entrance_identifier": "entrance"}
-    one, other = at(GATEWAY[0], request_id="1a"), at(GATEWAY[-4], request_id="2b")  # The other asks for the list of models.
-    # Too new to have both lines, and so old that the router's may be gone.
-    journal(one, other, asked=[("1a", 30), ("2b", 30), ("3c", 1), ("4d", 3 * 24 * 60)])
+    one, new = at(GATEWAY[0], hours=1, request_id="1a"), at(GATEWAY[0], request_id="2b")
+    other = at(GATEWAY[-4], hours=1, request_id="3c")  # It asks for the list of models.
+    # Two are too new to have both lines, and one is so old that the router's may be gone.
+    journal(one, new, other, at(GATEWAY[0], hours=1), asked=[("1a", 60), ("3c", 60), ("4d", 1), ("5e", 3 * 24 * 60)])
     assert run(**both)[:2] == (0, None)
-    journal(one, other, asked=[("1a", 30), ("5e", 45), ("1a", 30)])
-    error = run(**both)[1]
-    assert re.search(r"2 request\(s\) that the entrance passed on have no line, the first at [-\d]+ [:\d]+ UTC$", error)
-    for asked in (), [("1a", 1)]:
-        journal(one, asked=asked)
-        assert "none could be compared" in run(**both)[1]
+    for asked, wrong in (([("1a", 60), ("3c", 60), ("6f", 45)], 1),  # The router wrote no line,
+                         ([("1a", 60)], 1), ([], 2),  # or the entrance did not,
+                         ([("1a", 60), ("3c", 60), ("3c", 1)], 2)):  # or an id came twice, so one line would answer for two.
+        journal(one, new, other, asked=asked)
+        assert re.match(rf".*\b{wrong} line\(s\) of the entrance or the router have not .* at [-\d]+ [:\d]+ UTC$", run(**both)[1])
+    journal(new, asked=[("2b", 1)])
+    assert "none could be compared" in run(**both)[1]
     assert run(entrance_identifier="entrance")[0] == 2
 
 

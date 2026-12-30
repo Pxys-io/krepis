@@ -84,26 +84,25 @@ def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str
         return store(cursor, table, rows[:half]) + store(cursor, table, rows[half:]) if half else [failure(exc)]
 
 
-def without_a_line(entrance: str, seen: Counter[object], now: datetime) -> str | None:
-    """What is wrong when a request that the entrance passed on is in no line of the router's."""
+def without_a_line(entrance: str, answered: list[tuple[datetime, object]], now: datetime) -> str | None:
+    """What is wrong when a request is not once in the lines of the entrance, which passed it on, and once in the router's."""
     asked = [(datetime.fromtimestamp(int(cast(str, entry["__REALTIME_TIMESTAMP"])) / 1e6, UTC), entry["MESSAGE"])
              for entry in entries("--identifier", entrance)]
+    ours, theirs = (Counter(request_id for _, request_id in lines) for lines in (asked, answered))
     # Each writes its line when it is done, so one of the two can still be on its way, or just too old to be read.
-    due = [(at, request_id) for at, request_id in asked if now - timedelta(days=DAYS) + LEEWAY < at < now - LEEWAY]
+    first, last = now - timedelta(days=DAYS) + LEEWAY, now - LEEWAY
+    due = [(at, ours[request_id] == theirs[request_id] == 1) for at, request_id in asked + answered if first < at < last]
     if not due:
-        return f"the entrance names no request of the last {DAYS} days, so none could be compared"
-    lost = list[datetime]()
-    for at, request_id in due:
-        seen[request_id] -= 1  # A line answers for one request, also when two come with the same id.
-        lost += [at] if seen[request_id] < 0 else []
+        return f"neither the entrance nor the router names a request of the last {DAYS} days, so none could be compared"
     # Not the ids: what stands there can be anything, if someone else writes under this name.
-    return f"{len(lost)} request(s) that the entrance passed on have no line, the first at {min(lost):%Y-%m-%d %H:%M:%S} UTC" if lost else None
+    lost = [at for at, both in due if not both]
+    return f"{len(lost)} line(s) of the entrance or the router have not one of the other, the first at {min(lost):%Y-%m-%d %H:%M:%S} UTC" if lost else None
 
 
 def copy(cursor: Cursor, table: str, unit: str, entrance: str | None, now: datetime) -> int:
     """How many calls the journal holds. All of them are in our table afterwards, or it raises once the rest are."""
     calls, newest, unkept = 0, now - timedelta(days=DAYS), list[str]()
-    seen = Counter[object]()
+    answered = list[tuple[datetime, object]]()
     journal = entries("--unit", unit)
     while batch := [*islice(journal, BATCH)]:
         rows = list[dict[str, object]]()
@@ -111,8 +110,10 @@ def copy(cursor: Cursor, table: str, unit: str, entrance: str | None, now: datet
             try:
                 if not (line := request(entry)):
                     continue
-                seen[line.get("request_id")] += 1
-                newest = max(newest, datetime.fromisoformat(cast(str, line["time"])))
+                ended = datetime.fromisoformat(cast(str, line["time"]))
+                newest = max(newest, ended)
+                if request_id := line.get("request_id"):  # The router's own health check does not come through the entrance.
+                    answered.append((ended, request_id))
                 rows += [call] if (call := row(entry["__CURSOR"], line)) else []
             except Exception as exc:  # noqa: BLE001 - the others are kept, and the check tells of this one
                 unkept.append(failure(exc))
@@ -122,6 +123,6 @@ def copy(cursor: Cursor, table: str, unit: str, entrance: str | None, now: datet
         raise Unmeasured(f"{len(unkept)} call(s) in the lines of {unit} could not be kept, the first with {unkept[0]}")
     if now - newest > SILENCE:
         raise Unmeasured(f"the journal shows no request to {unit} since {newest:%Y-%m-%d %H:%M} UTC")
-    if entrance and (wrong := without_a_line(entrance, seen, now)):
+    if entrance and (wrong := without_a_line(entrance, answered, now)):
         raise Unmeasured(wrong)
     return calls
