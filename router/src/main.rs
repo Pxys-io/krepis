@@ -1,6 +1,8 @@
 //! agentgateway asks this program about each request before it leaves: 200 lets it go on, anything else is the caller's
 //! answer. It refuses a request that holds a secret. If it doesn't answer, agentgateway refuses the request itself.
 
+mod limit;
+
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -207,7 +209,8 @@ fn app(scanner: Scanner) -> Router {
 #[tokio::main]
 async fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|_| eprintln!("a panic"))); // its words can quote a request
-    let ours = std::env::args_os().nth(1).context("name the file with our own rules")?;
+    let mut args = std::env::args_os().skip(1);
+    let ours = args.next().context("name the file with our own rules")?;
     let scanner = scanner(Path::new(&ours))?;
     // In parts, so that the repository's own secret scan sees no key here.
     let secret = json!({"input": concat!("sk-ant-", "api03-", "plantedplantedplanted")}).to_string();
@@ -215,7 +218,10 @@ async fn main() -> Result<()> {
         !found(&scanner, secret.as_bytes())?.is_empty(),
         "the scan doesn't find a made-up secret"
     );
-    let app = app(scanner);
+    let mut app = app(scanner);
+    if let Some(plans) = args.next() {
+        app = limit::layer(app, plans.into());
+    }
     let socket = ListenFd::from_env()
         .take_unix_listener(0)?
         .context("start it with a systemd socket")?;
