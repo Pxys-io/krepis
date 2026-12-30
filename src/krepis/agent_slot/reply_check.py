@@ -5,6 +5,7 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 ANSWER_LIMIT_S = 120.0
 QUOTED_RUN = 12
@@ -19,6 +20,9 @@ class Prompt:
 
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
+#: The form of a Markdown link, `[the issue](https://...)`. `_links` judges its address.
+_LINK = re.compile(r"(?<!!)\[([^\[\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)")
+_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
 # A label line stands in for a heading. Three shapes: a short noun label running into its text
 # ("Status: green", "**Next steps**: merge"), at most three words and no first-person pronoun (a possessive such as "My rules:" is still a label); any
 # bold label ("**Status:** green"); and any short line that ends in a colon, which introduces a list
@@ -70,9 +74,33 @@ def fact(text: str) -> bool:
     return _FACTUAL.search(text) is not None or _STATUS.search(text) is not None
 
 
+def _opens(address: str) -> bool:
+    """Whether a reader can open the address: a public host name, a valid port if it has one, and no user name."""
+    try:
+        parts = urlsplit(address)
+        return _HOST.fullmatch(parts.hostname or "") is not None and "@" not in parts.netloc and parts.port != 0
+    except ValueError:
+        return False
+
+
+def _links(reply: str, mark: str) -> str:
+    """The reply without its "Sources:" line, with each link that has words and an address that opens as its words
+    and `mark`. Any other link stays as it was written, so it names no source."""
+    def words(link: re.Match[str]) -> str:
+        shown = link[1]
+        return shown + mark if re.search(r"[^\W_]", shown) and _opens(link[2]) else link[0]
+    return _LINK.sub(words, reply.split("\n\nSources: ", 1)[0])
+
+
+def _marked(reply: str) -> str:
+    """The reply for the source rules: a link counts as a footnote mark. The mark stands apart, because it would
+    join the last word otherwise."""
+    return _links(reply, " ¹")
+
+
 def _body(reply: str) -> str:
-    """The reply without its "Sources:" line."""
-    return reply.split("\n\nSources: ", 1)[0]
+    """The reply as its reader sees it."""
+    return _links(reply, "")
 
 
 #: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
@@ -172,7 +200,7 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
         failed.append("answered")
     else:
         body = _body(reply)
-        footnoted = [s for s in _sentences(body) if _FOOTNOTE.search(s)]
+        footnoted = [s for s in _sentences(_marked(reply)) if _FOOTNOTE.search(s)]
         if prompt.kind == "command":
             acts = _key(message).startswith(command_prefixes)
             if acts and not reply.startswith(command_replies):

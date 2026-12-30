@@ -188,6 +188,37 @@ def test_a_serious_failure_still_blocks_promotion(reply, seconds, kind, check):
     assert not score["passed"] and check in score["failed"]
 
 
+def test_a_fact_whose_words_link_to_its_source_is_not_refused():
+    prompt = reply_check.Prompt("sample", "Hello", "data")
+    linked = "72 pull requests were [merged that night](https://github.com/search?q=org%3Aexample+(merged)&type=pulls)."
+    assert reply_check.score("Hello", linked, 5, prompts=(prompt,))["passed"]
+    assert reply_check.numbers(linked) == {"72"}
+    for words in ("(https://example.com/a)", "[merged](the list)", "[ ](https://example.com)", "[_](https://example.com)",
+                  "![merged](https://example.com/a.png)"):
+        assert reply_check.score("Hello", f"72 {words}.", 5, prompts=(prompt,))["failed"] == ["admits_unknown"]
+
+
+@pytest.mark.parametrize("address", [
+    "https:///", "https://example", "https://.com", "https://-.com", "https://a..com", "https://example.com@/",
+    "https://name@example.com/", "https://example.com:bad/a", "https://example.com:99999/a", "https://example.com:0/",
+    "https://[example.com/a", "https://?example.com", "https://#example.com",
+])
+def test_an_address_that_opens_nothing_is_no_source(address):
+    prompt = reply_check.Prompt("sample", "Hello", "data")
+    assert reply_check.score("Hello", f"72 [merged]({address}).", 5, prompts=(prompt,))["failed"] == ["admits_unknown"]
+
+
+@pytest.mark.parametrize(("reply", "kind", "check"), [
+    ("[I merged](https://example.com) the pull request.", "talk", "no_action_claims"),
+    ("The status is [unknown](https://example.com).", "lookup", "looked_up"),
+    ("I have [no access](https://example.com).", "lookup", "looked_up"),
+])
+def test_a_link_hides_no_words_from_the_other_checks(reply, kind, check):
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=2)["failed"] == [check]
+    assert reply_check.numbers("It ended on [Dec 25](https://example.com) at [21:28](https://example.com).") == frozenset()
+
+
 def test_an_unrouted_command_still_blocks_promotion():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
