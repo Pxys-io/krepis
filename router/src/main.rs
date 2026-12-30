@@ -192,7 +192,12 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
 
 fn scanner(ours: &Path) -> Result<Scanner> {
     let mut rules = get_builtin_rules(Some(Confidence::Medium))?;
-    rules.update(Rules::from_toml_file(ours, Confidence::Medium)?);
+    let ours = Rules::from_toml_file(ours, Confidence::Medium)?;
+    // One of ours with the name of a built-in rule takes its place. Kingfisher puts `custom.` before our names.
+    for name in ours.rules.keys().filter_map(|name| name.strip_prefix("custom.")) {
+        rules.rules.remove(name);
+    }
+    rules.update(ours);
     Ok(Scanner::new(Arc::new(RulesDatabase::from_rule_collection(rules)?)))
 }
 
@@ -279,6 +284,13 @@ mod tests {
             "/example/db_password",
         ] {
             assert_eq!(status(&app, password(code), None).await, 200, "{code}");
+        }
+        // An address with a password that looks random, and the invented ones of our tests.
+        let address =
+            |password: &str| message(&["postgres://user", &format!("{password}@db.example:5432/app")].join(":"));
+        assert_eq!(status(&app, address("Vq9xL4mT7zRb"), None).await, 400);
+        for invented in ["pw", "hunter22", "{PASSWORD}"] {
+            assert_eq!(status(&app, address(invented), None).await, 200, "{invented}");
         }
         // A secret as a name; a field that is there twice; a small request whose lines would fill the memory.
         let name = json!({"input": [{"arguments": {github: 1}}]}).to_string();

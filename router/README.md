@@ -4,6 +4,7 @@ The secret scan of the model router. [agentgateway](https://agentgateway.dev) is
 
 - A request with a secret is refused with 400 and the names of the rules, never changed. If the scan can't answer, the request isn't sent.
 - `rules.toml` is what we add to Kingfisher's own rules at its default confidence, medium.
+- A rule there with the full name of a built-in one takes its place.
 - It writes one line per refusal: the caller, the size and the rules, never a word of the request.
 - It listens on the socket that systemd hands it: `krepis-scan rules.toml`, with `Accept=no` in the socket's unit.
 
