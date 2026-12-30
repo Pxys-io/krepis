@@ -1,5 +1,5 @@
 # Our own rules beside Kingfisher's, in Betterleaks' format, which Kingfisher reads. A finding is dropped if its `filter` is true.
-# The texts of a request are scanned as lines, so each pattern starts with (?m). Until LiteLLM goes, its scan reads most of these
+# The texts of a request are scanned as lines, so our own patterns start with (?m). Until LiteLLM goes, its scan reads most of these
 # patterns from src/krepis/dlp_config/gitleaks-custom.toml, in a format that Kingfisher refuses. A test holds the two together.
 
 [[rules]]
@@ -49,6 +49,14 @@ regex = '(?m)\bZXlK(?:aGJHY2lPaU|aGNIVWlPaU|aGNIWWlPaU|aGRXUWlPaU|aU5qUWlP|amNtb
 id = "microsoft-teams-webhook"
 keywords = ["webhook.office.com", "webhookb2", "incomingwebhook"]
 regex = '(?m)https://[a-z0-9]+\.webhook\.office\.com/webhookb2/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-(?:[a-z0-9]{4}-){3}[a-z0-9]{12}'
+
+# generic-credential-uri from kingfisher-rules 5.0.1. Only the filter is ours, so tests can use made-up passwords and placeholders.
+[[rules]]
+filter = '(entropy(finding["secret"]) <= 3.0) || (matchesAny(finding["secret"], [`^\$?\{`]))'
+id = "betterleaks.generic-credential-uri"
+keywords = ["http://", "https://", "postgres://", "postgresql://", "mysql://", "mariadb://", "mongodb://", "mongodb+srv://", "redis://", "rediss://", "amqp://", "amqps://", "ldap://", "ldaps://", "smtp://", "smtps://", "ftp://", "ftps://", "ssh://"]
+regex = '''(?i)\b(?P<uri>(?P<scheme>https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|ldaps?|smtps?|ftps?|ssh)://(?P<username>[^:/@\s'"\x60]{0,128}):(?P<password>[^/@\s'"\x60]{1,256})@(?P<host>(?:\[[0-9a-f:.%]+\]|[a-z0-9][a-z0-9._-]{0,252}))(?::[0-9]{1,5})?(?:,(?:\[[0-9a-f:.%]+\]|[a-z0-9][a-z0-9._-]{0,252})(?::[0-9]{1,5})?)*(?:[/?][a-z0-9._~!$&(*+,;=:@%/?-]*)?)(?:[\s'"\x60#<>{}\[\],;)]|\\[nr]|$)'''
+secretGroup = 4
 
 # Any random text under a name such as key, secret or token: gitleaks' rule of that name (8.30.1, MIT), whole. The last part of
 # its filter is ours: Codex sends its session's id, a UUID, under such a name in every request.
