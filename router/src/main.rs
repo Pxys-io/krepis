@@ -135,14 +135,13 @@ fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
     }
 }
 
-/// What a text looks like, without a letter, a digit or a length of it: a run of small letters is `a`, of capitals `A`, of
-/// digits `0`.
+/// The runs of character classes in a text: small letters are `a`, capitals `A`, digits `0`, and punctuation `·`.
 fn shape(text: &[u8]) -> String {
     let mut out = Vec::from_iter(text.iter().map(|byte| match byte {
         b'a'..=b'z' => 'a',
         b'A'..=b'Z' => 'A',
         b'0'..=b'9' => '0',
-        b' '..=b'~' => char::from(*byte),
+        b'!'..=b'~' => '·',
         _ => ' ',
     }));
     out.dedup();
@@ -195,7 +194,7 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
             "the request can't be scanned".into(),
-            vec[],
+            vec![],
         ),
     };
     // agentgateway sets it, and passes no header of the caller's own but the encoding. Anything but a name isn't written.
@@ -345,6 +344,7 @@ mod tests {
     #[test]
     fn a_secret_reaches_the_log() {
         let line = concat!("a-key.service: TO", "KEN=x7Kq2mZp9RtV+/4wé");
-        assert_eq!(shape(line.as_bytes()), "a-a.a: A=a0Aa0aAa0AaA+/0a ");
+        assert_eq!(shape(line.as_bytes()), "a·a·a· A·a0Aa0aAa0AaA·0a ");
+        assert_eq!(shape(b"!@#$%^&*"), "·");
     }
 }
