@@ -176,9 +176,10 @@ def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
     assert AgensLeadTrack(**TRACKS[0], repos=repos).repos == repos
     _track_repos(config, repos)
     fields = {"parent": "example/tools#7", "milestone": "First release"}
+    edit = {**fields, "state": "closed", "reason": "not_planned"}
     actions = [
         {"kind": "create_issue", "repo": "example/app", "title": "Ship", "body": "Ready", **fields},
-        {**plan()[1], **fields},
+        {**plan()[1], **edit},
         {**plan()[2], "by_repo": "example/app"},
         {**plan()[2], "repo": "example/app", "by_repo": "example/app"},
     ]
@@ -186,7 +187,7 @@ def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
     finish(folder, config, setup_run(folder, result(actions=actions))[1], asked, apply="apply")
     assert asked == [
         {"action": "issue-create", "repo": "app", "title": "Ship", "body": "Ready", **fields},
-        {**sent()[1], **fields},
+        {**sent()[1], **edit},
         {**sent()[2], "by_repo": "app"},
         {**sent()[2], "repo": "app"},
     ]
@@ -350,13 +351,7 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, co
     assert [request["action"] for request in asked] == ["issue-comment"]
 
 
-@pytest.mark.parametrize("reply", [
-    pytest.param(None, id="timeout"),
-    pytest.param({}, id="empty"),
-    pytest.param({"outcome": "failed"}, id="failed"),
-    pytest.param({"outcome": "failed", "reason": "github_http_500"}, id="server-error"),
-    pytest.param({"outcome": "failed", "reason": "github_http_422", "failed_step": "parent"}, id="half-written-issue"),
-])
+@pytest.mark.parametrize("reply", [None, {}, {"outcome": "failed"}], ids=["timeout", "empty", "failed"])
 def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config, reply):
     asked = []
 
@@ -382,36 +377,51 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
                                   {**sent()[2], "outcome": "planned"}]
 
 
-@pytest.mark.parametrize(("reply", "reason"), [
-    ("refused", "denied"),
-    ("failed", "github_http_404"),
-    ("failed", "github_http_410"),
-    ("failed", "github_http_422"),
-])
-def test_one_refused_wait_keeps_the_run_applied_and_check_ok(folder, config, monkeypatch, reply, reason):
+def test_one_refusal_keeps_the_run_applied_and_check_ok(folder, config, monkeypatch):
     state = str(Path(RUNS_TARGET).parent)
     mounts = {state: (folder.parent, []), "/etc/agens.json": (config, [])}
     monkeypatch.setattr(lead, "live_container", lambda *args: ("image", ["node", "cli.js"], mounts))
-    comment, edit, wait = plan()
-    _, command = setup_run(folder, result(actions=[comment, wait, edit]))
-    comment_request, edit_request, wait_request = sent()
-    asked = []
+    _, command = setup_run(folder, result(actions=plan()[:2]))
 
     def answer(request):
-        asked.append(request)
-        if request == wait_request:
-            return {"outcome": reply, "reason": reason}
+        if request == sent()[0]:
+            return {"outcome": "refused", "reason": "denied"}
         return {"outcome": "ok"}
 
     status, line = _run_unit(folder, answer, command=command)
     assert status == 0
-    assert asked == [comment_request, wait_request, edit_request]
-    assert (line["planned"], line["applied"], line["refused"], line["bot_reason"]) == (3, 2, 1, reason)
+    assert (line["planned"], line["applied"], line["refused"], line["bot_reason"]) == (2, 1, 1, "denied")
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == "applied"
-    assert outcome["actions"] == [{**comment_request, "outcome": "applied"},
-                                  {**wait_request, "outcome": "refused", "reason": reason},
-                                  {**edit_request, "outcome": "applied"}]
+    assert outcome["actions"] == [{**sent()[0], "outcome": "refused", "bot_reason": "denied"},
+                                  {**sent()[1], "outcome": "applied"}]
+
+
+def test_a_refusal_keeps_the_requested_reason_and_reports_only_the_bot_s_reason(folder, config):
+    edit = {**plan()[1], "state": "closed", "reason": "not_planned"}
+    _, command = setup_run(folder, result(actions=[edit]))
+
+    def refused(request):
+        return {"outcome": "refused", "reason": "denied"}
+
+    with pytest.raises(lead_run.Refused, match="bot_issue_edit_refused") as failed:
+        finish(folder, config, command, [], ask=refused, apply="apply")
+    assert failed.value.detail["bot_reason"] == "denied"
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["actions"] == [{**sent()[1], "state": "closed", "reason": "not_planned",
+                                   "outcome": "refused", "bot_reason": "denied"}]
+
+    _, command = setup_run(folder, result(actions=[edit]))
+
+    def refused_without_reason(request):
+        return {"outcome": "refused"}
+
+    with pytest.raises(lead_run.Refused, match="bot_issue_edit_refused") as failed:
+        finish(folder, config, command, [], ask=refused_without_reason, apply="apply")
+    assert failed.value.detail["bot_reason"] is None
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["actions"] == [{**sent()[1], "state": "closed", "reason": "not_planned",
+                                   "outcome": "refused"}]
 
 
 def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
@@ -429,7 +439,7 @@ def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == "failed"
     assert outcome["actions"] == [
-        {**action, "outcome": "refused", "reason": "denied"} for action in sent()]
+        {**action, "outcome": "refused", "bot_reason": "denied"} for action in sent()]
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
 
@@ -705,6 +715,53 @@ def test_write_applied(folder, action):
     assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
         "proposal": PROPOSAL, "outcome": "done", "url": f"{GITHUB}/{repo}/issues/32"}
     assert lead_run.ledger(folder, AGENT, time.time()) == []
+
+
+def test_write_loses_its_milestone(folder):
+    action = {**plan()[1], "milestone": "Next week", "state": "closed", "reason": "not_planned"}
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan(action=action))
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        return {"outcome": "ok", "number": 32}
+
+    status, line = _run_unit(folder, answer)
+    assert status == 0, line
+    assert asked == [{**sent()[1], "repo": "unlisted", "milestone": "Next week", "state": "closed",
+                      "reason": "not_planned"}]
+    assert line["fields"] == ["labels_add", "milestone", "number", "reason", "state"]
+
+
+def test_write_under_a_foreign_owner(folder):
+    _file(folder, f"claimed-{PROPOSAL}.json",
+          _write_plan(action={**plan()[1], "parent": "other/tools#7"}))
+    asked = []
+    status, line = _run_unit(folder, lambda request: asked.append(request) or {"outcome": "ok", "number": 32})
+    assert status == 1 and line["reason"] == "write_refused"
+    assert asked == []
+
+
+def test_write_keeps_an_empty_milestone_and_a_parent_under_the_bot_s_owner(folder):
+    action = {**plan()[1], "parent": "example/library#9", "milestone": ""}
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan(action=action))
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        return {"outcome": "ok", "number": 32}
+
+    status, line = _run_unit(folder, answer)
+    assert status == 0, line
+    assert asked == [{**sent()[1], "repo": "unlisted", "parent": "example/library#9", "milestone": ""}]
+
+
+def test_lead_moves_an_issue_to_another_track(folder, config):
+    asked = []
+    command = setup_run(folder, result(actions=[{**plan()[1], "parent": "example/library#9"}]))[1]
+    with pytest.raises(lead_run.Refused, match="lead_result_refused"):
+        finish(folder, config, command, asked, apply="apply")
+    assert asked == []
 
 
 @pytest.mark.parametrize(("fields", "apply", "requests"), [

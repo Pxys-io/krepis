@@ -338,7 +338,22 @@ def _target(value: object, allowed: dict[str, str]) -> str:
     return allowed[value]
 
 
-def _request(raw: object, default: str, allowed: dict[str, str], track: str | None = None) -> dict[str, object]:
+def _parent_under_owner(value: object, owner: str | None) -> bool:
+    """An issue reference `owner/name#N` whose owner is the bot's own."""
+    if owner is None or not isinstance(value, str):
+        return False
+    full, hash_sign, number = value.partition("#")
+    if hash_sign != "#" or re.fullmatch(r"[1-9][0-9]*", number) is None:
+        return False
+    try:
+        _repo_name(full, owner)
+    except Refused:
+        return False
+    return True
+
+
+def _request(raw: object, default: str, allowed: dict[str, str], track: str | None = None,
+             owner: str | None = None) -> dict[str, object]:
     if not isinstance(raw, dict):
         raise Refused("lead_result_refused")
     action = cast(dict[str, object], raw)
@@ -353,14 +368,21 @@ def _request(raw: object, default: str, allowed: dict[str, str], track: str | No
         by_repo = _target(action["by_repo"], allowed)
         if by_repo != repo:
             request["by_repo"] = by_repo
-    if track is not None and command in ("issue-create", "issue-edit"):
-        if "parent" in action and action["parent"] != track:
-            raise Refused("lead_result_refused")
+    if command in ("issue-create", "issue-edit"):
+        if "parent" in action:
+            parent = action["parent"]
+            if track is not None:
+                if parent != track:
+                    raise Refused("lead_result_refused")
+            elif not _parent_under_owner(parent, owner):
+                raise Refused("lead_result_refused")
         if "milestone" in action:
-            title = action["milestone"]
-            if not isinstance(title, str) or not title.strip():
+            milestone = action["milestone"]
+            if not isinstance(milestone, str) or (command == "issue-create" and not milestone.strip()):
                 raise Refused("lead_result_refused")
         request.update({key: action[key] for key in ("parent", "milestone") if key in action})
+    if command == "issue-edit":
+        request.update({key: action[key] for key in ("state", "reason") if key in action})
     return request
 
 
@@ -494,7 +516,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
             "planned": len(actions), "applied": sum(r["outcome"] == "applied" for r in records),
             "refused": len(refused), "run_id": fire, **proof}
     if refused:
-        done["bot_reason"] = _bot_token(refused[0].get("reason"))
+        done["bot_reason"] = _bot_token(refused[0].get("bot_reason"))
     if failure is not None and (not done["applied"] or any(r["outcome"] == "unanswered" for r in records)):
         failure.detail.update(done)
         raise failure
@@ -522,16 +544,13 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
                 failure = Refused(f"bot_{name}_unanswered", error=type(error).__name__)
                 answer = {}
                 break
-            status, reason = answer.get("outcome"), answer.get("reason")
-            if status == "ok":
+            if answer.get("outcome") == "ok":
                 record["outcome"] = "applied"
-            elif status == "refused" or (
-                status == "failed" and "failed_step" not in answer
-                and reason in ("github_http_404", "github_http_410", "github_http_422")
-            ):
+            elif answer.get("outcome") == "refused":
                 record["outcome"] = "refused"
+                reason = answer.get("reason")
                 if isinstance(reason, str):
-                    record["reason"] = reason[:MAX_REASON]
+                    record["bot_reason"] = reason[:MAX_REASON]
                 if failure is None:
                     failure = Refused(f"bot_{name}_refused")
             else:
@@ -558,7 +577,7 @@ def _finish_write(folder: int, agent: str, proposal: str, bot: LeadBot | None, a
         line["repo"] = full
         if apply != "apply":
             raise Refused("write_refused")
-        request = _request(claimed.get("action"), repo, {full: repo, repo: repo})
+        request = _request(claimed.get("action"), repo, {full: repo, repo: repo}, owner=bot.owner)
         body, attribution = request.get("body"), claimed.get("attribution")
         if body is not None and not isinstance(body, str):
             raise Refused("write_refused")
@@ -566,6 +585,7 @@ def _finish_write(folder: int, agent: str, proposal: str, bot: LeadBot | None, a
             raise Refused("write_refused")
         if isinstance(body, str) and isinstance(attribution, str):
             request["body"] = f"{attribution}\n\n{body}"
+        line["fields"] = sorted(key for key in request if key not in ("action", "repo"))
     except Refused:
         outcome: dict[str, object] = refused
     else:
