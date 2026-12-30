@@ -35,7 +35,7 @@ BEGIN
     IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attname = 'app') THEN
         ALTER TABLE {table} ADD app text NOT NULL DEFAULT 'unknown';
         UPDATE {table} SET app = 'ALL' WHERE category = 'ALL';
-        EXECUTE (SELECT format('ALTER TABLE {table} DROP CONSTRAINT %I', conname) FROM pg_constraint
+        EXECUTE (SELECT format('ALTER TABLE {table} DROP CONSTRAINT %%I', conname) FROM pg_constraint
                  WHERE conrelid = '{table}'::regclass AND contype = 'p');
         ALTER TABLE {table} ALTER app DROP DEFAULT, ADD PRIMARY KEY (day, source, category, model, app);
     END IF;
@@ -47,3 +47,32 @@ CREATE OR REPLACE VIEW {view} AS
 SELECT day, source, category, model, app, state, calls, calls_failed, calls_unknown, calls_unpriced, input_tokens,
        output_tokens, cached_tokens, latency_ms_p50, latency_ms_p95, spend_usd, day_start, day_end, written_at
 FROM {table};
+
+-- A PostgreSQL view keeps the credit in step with backfills and corrections to stored days.
+CREATE OR REPLACE VIEW {console_schema}.credit_day AS
+WITH daily AS (
+    SELECT t.day, c.source, c.amount_usd,
+           date_trunc('month', (t.day - (c.day_of_month - 1))::timestamp)::date + (c.day_of_month - 1) AS starts,
+           bool_or(t.source = 'router' AND t.category = 'ALL' AND t.state = 'complete') AS complete,
+           sum(t.spend_usd::numeric) FILTER (WHERE counted) AS spend,
+           bool_or(t.calls_unpriced IS DISTINCT FROM 0) FILTER (WHERE counted) AS unpriced
+    FROM {table} t CROSS JOIN jsonb_to_recordset(%(credits)s::jsonb)
+        AS c(source text, amount_usd numeric, day_of_month int, model_prefix text)
+    CROSS JOIN LATERAL (
+        SELECT t.source = 'router' AND t.category <> 'ALL' AND starts_with(t.model, c.model_prefix) AS counted
+    ) matched
+    GROUP BY t.day, c.source, c.amount_usd, c.day_of_month
+), periods AS (
+    SELECT *, day - starts + 1 AS passed, (starts + interval '1 month')::date - starts AS days
+    FROM daily
+), running AS (
+    -- A missing day leaves the count short for the rest of this period.
+    SELECT *, CASE WHEN count(*) FILTER (WHERE complete AND unpriced IS NOT TRUE) OVER period = passed
+                   THEN coalesce(sum(spend) OVER period, 0) END AS used
+    FROM periods
+    WINDOW period AS (PARTITION BY source, starts ORDER BY day)
+)
+SELECT day, source, 'usd'::text AS unit, used, amount_usd * passed / days AS even,
+       CASE WHEN used IS NOT NULL THEN greatest(0, amount_usd - used * days / passed) END AS will_lapse,
+       starts + days - 1 AS ends
+FROM running;

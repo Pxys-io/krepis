@@ -27,6 +27,13 @@ class S3Object(StrictModel):
     key: Name
 
 
+class Credit(StrictModel):
+    source: Name
+    amount_usd: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+    day_of_month: Annotated[int, Field(strict=True, ge=1, le=28)]
+    model_prefix: Name
+
+
 class DailySettings(StrictModel):
     dsn_parameter: Name
     table: Relation = Field(description="Table this package creates and owns.")
@@ -50,6 +57,7 @@ class DailySettings(StrictModel):
     categories: dict[Name, Name] = Field(
         default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins. "
         "Every daily run tries all of them first; check-config accepts one PostgreSQL would refuse.")
+    credits: list[Credit] = Field(default_factory=list)
     export: S3Object
     export_days: PositiveInt = 60
     check_id: CheckId = "llm_usage_daily"
@@ -70,6 +78,13 @@ class DailySettings(StrictModel):
         if self.recompute_days + 3 > self.retention_days:  # The day before, the open day and a changed clock.
             raise ValueError("retention_days must exceed recompute_days by 3")
         return self
+
+    @field_validator("credits")
+    @classmethod
+    def distinct_sources(cls, value: list[Credit]) -> list[Credit]:
+        if len({credit.source for credit in value}) != len(value):
+            raise ValueError("credit sources must be distinct")
+        return value
 
     @field_validator("categories")
     @classmethod

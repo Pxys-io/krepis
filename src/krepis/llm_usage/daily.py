@@ -68,7 +68,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
-    cursor.execute(_sql("schema.sql", settings))
+    cursor.execute(_sql("schema.sql", settings), {"credits": json.dumps([c.model_dump() for c in settings.credits])})
     connection.commit()
     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     values = {"now": now, "since": since, "recompute": settings.recompute_days, "gap": settings.max_gap_hours,
