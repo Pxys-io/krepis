@@ -168,12 +168,34 @@ LEDGER_KEEP_S = 7 * 24 * 3600
 LEDGER_FILE = 4 << 10
 #: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
 MAX_REASON = 256
+MAX_QUESTION = 300
 MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
 STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
 
 def _stamp(seconds: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+def _planned(track: object, actions: object) -> list[str]:
+    """Bot requests carry the short repository name. All targets share the track's owner."""
+    if actions == []:
+        return []
+    if not isinstance(track, str) or "/" not in track or not isinstance(actions, list):
+        raise Refused("lead_ledger_unreadable")
+    owner = track.partition("/")[0]
+    items: list[str] = []
+    for raw in cast(list[object], actions):
+        if not isinstance(raw, dict):
+            raise Refused("lead_ledger_unreadable")
+        action = cast(dict[str, object], raw)
+        repo, number = action.get("repo"), action.get("number")
+        if action.get("action") == "issue-create" and number is None:
+            continue
+        if not isinstance(repo, str) or not repo or type(number) is not int or number <= 0:
+            raise Refused("lead_ledger_unreadable")
+        items.append(f"{owner}/{repo}#{number}")
+    return list(dict.fromkeys(items))
 
 
 def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
@@ -186,6 +208,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
     if fd is None:
         return []
     files: dict[str, dict[str, tuple[os.stat_result, dict[str, object]]]] = {}
+    expired: set[str] = set()
     try:
         for name in os.listdir(fd):
             match = STEP.fullmatch(name)
@@ -200,14 +223,19 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
-            fields.pop("actions", None)
+            if match.group(1) == "outcome":
+                if now - info.st_mtime > LEDGER_KEEP_S:
+                    expired.add(match.group(2))
+                    continue
+                fields["planned"] = _planned(fields.get("track"), fields.pop("actions", []))
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
         raise Refused("lead_ledger_unreadable") from None
     finally:
         os.close(fd)
     rows: list[dict[str, object]] = []
-    for fire, steps in sorted(files.items()):
+    for fire in sorted(files.keys() - expired):
+        steps = files[fire]
         first = steps.get("start") or steps.get("claimed") or steps.get("done")
         outcome = steps.get("outcome")
         taken = first[0].st_mtime if first else None
@@ -215,7 +243,8 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
         row: dict[str, object] = {"table": "lead_run", "fire": fire, "item": None,
                                   "track": track if isinstance(track, str) else None, "who": agent,
                                   "taken": _stamp(taken) if taken is not None else None, "ended": None, "pull": None,
-                                  "reason": None, "run": None, "runs": None}
+                                  "reason": None, "run": None, "runs": None,
+                                  "planned": [], "needs_person": [], "model": None}
         if first is not None:
             for key in ("run", "runs"):
                 value = first[1].get(key)
@@ -223,17 +252,26 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
         claim = steps.get("claimed") or steps.get("done")
         if outcome is not None:
             ended = outcome[0].st_mtime
-            if now - ended > LEDGER_KEEP_S:
-                continue
             body = outcome[1]
             item, url = body.get("item"), body.get("url")
             ended_well = body.get("outcome") in ("opened", "planned", "applied")
             reason = body.get("reason")
+            model = body.get("model")
+            if model is not None and not isinstance(model, str):
+                raise Refused("lead_ledger_unreadable")
             row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
+                       planned=body["planned"], model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
                        reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
             if type(item) is int and isinstance(row["track"], str):
                 row["item"] = f"{str(row['track']).partition('#')[0]}#{item}"
+            needs = body.get("needs_person", [])
+            if needs != []:
+                match needs:
+                    case [{"item": str(target), "question": str(question)}] if target == row["item"] and question:
+                        row["needs_person"] = [{"item": target, "question": question[:MAX_QUESTION]}]
+                    case _:
+                        raise Refused("lead_ledger_unreadable")
         elif claim is not None:
             # A rename keeps the start file's mtime; its ctime is when the host claimed it.
             claimed = claim[0].st_ctime
@@ -443,25 +481,23 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
     try:
         if not write and apply not in ("record", "apply"):
             raise Refused("lead_apply_refused")
+        # Keep plan contents and questions in the outcome file, out of the caller's journal line.
+        outcome: dict[str, object] = {}
         try:
             done = _finish(agent=agent, fire=fire, command=command, podman=podman, container=container,
                            entrypoint=entrypoint, config_target=config_target, config_source=config_source, folder=fd,
-                           runs_target=runs_target, bot=bot, ask=ask, apply=apply, trace=trace)
+                           runs_target=runs_target, bot=bot, ask=ask, apply=apply, trace=trace, outcome=outcome)
         except Refused as refused:
             if write:
                 raise
-            outcome: dict[str, object] = {"outcome": "failed", "reason": refused.code}
-            if "actions" not in refused.detail:
+            outcome.update(outcome="failed", reason=refused.code)
+            if "actions" not in outcome:
                 refused.detail.update(fire=fire, planned=0, applied=0, refused=0, run_id=fire)
-            else:
-                outcome.update(actions=refused.detail.pop("actions"), item=refused.detail["item"],
-                               track=refused.detail["track"])
             _outcome(fd, fire, outcome)
             raise
         if not write:
-            # Only the run's file holds the actions; the caller logs the other fields.
-            _outcome(fd, fire, {"outcome": "planned" if apply == "record" else "applied",
-                                "actions": done.pop("actions"), "item": done["item"], "track": done["track"]})
+            outcome["outcome"] = "planned" if apply == "record" else "applied"
+            _outcome(fd, fire, outcome)
         return done
     finally:
         os.close(fd)
@@ -480,7 +516,8 @@ def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
 
 def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],
             config_target: str, config_source: Path, folder: int, runs_target: str, bot: LeadBot | None,
-            ask: Ask, apply: str, trace: Callable[[int], None] | None) -> dict[str, object]:
+            ask: Ask, apply: str, trace: Callable[[int], None] | None,
+            outcome: dict[str, object]) -> dict[str, object]:
     if PROPOSAL.fullmatch(fire) is not None:
         return _finish_write(folder, agent, fire, bot, ask, apply)
     assert bot is not None
@@ -511,8 +548,15 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
     records, failure, _ = _apply(actions, ask, apply)
+    outcome.update(actions=records, item=item, track=track)
+    served = result.get("served")
+    if isinstance(served, str):
+        outcome["model"] = served
+    decision = re.fullmatch(r"needs_decision #[0-9]+:[ \t]*(\S.*)", str(result["stopped"]).strip())
+    if decision and item:
+        outcome["needs_person"] = [{"item": f"{bot.owner}/{repo}#{item}", "question": decision[1][:MAX_QUESTION]}]
     refused = [r for r in records if r["outcome"] == "refused"]
-    done = {"fire": fire, "track": track, "repo": repo, "item": item, "actions": records,
+    done = {"fire": fire, "track": track, "repo": repo, "item": item,
             "planned": len(actions), "applied": sum(r["outcome"] == "applied" for r in records),
             "refused": len(refused), "run_id": fire, **proof}
     if refused:
@@ -546,6 +590,9 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
                 break
             if answer.get("outcome") == "ok":
                 record["outcome"] = "applied"
+                number = answer.get("number")
+                if action["action"] == "issue-create" and type(number) is int and number > 0:
+                    record["number"] = number
             elif answer.get("outcome") == "refused":
                 record["outcome"] = "refused"
                 reason = answer.get("reason")
