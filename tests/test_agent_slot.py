@@ -188,6 +188,15 @@ def test_a_serious_failure_still_blocks_promotion(reply, seconds, kind, check):
     assert not score["passed"] and check in score["failed"]
 
 
+def test_a_fact_whose_words_link_to_its_source_is_not_refused():
+    prompt = reply_check.Prompt("sample", "Hello", "data")
+    linked = "72 pull requests were [merged that night](https://github.com/search?q=org%3Aexample+(merged)&type=pulls)."
+    assert reply_check.score("Hello", linked, 5, prompts=(prompt,))["passed"]
+    assert reply_check.numbers(linked) == {"72"}
+    for unsourced in ("72 were merged (https://example.com/a).", "72 were [merged](the list)."):
+        assert reply_check.score("Hello", unsourced, 5, prompts=(prompt,))["failed"] == ["admits_unknown"]
+
+
 def test_an_unrouted_command_still_blocks_promotion():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,

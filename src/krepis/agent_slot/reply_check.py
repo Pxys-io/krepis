@@ -19,6 +19,8 @@ class Prompt:
 
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
+#: A link in the text names its source where the fact stands, as a footnote mark does: `[the issue](https://...)`.
+_LINK = re.compile(r"\[([^\[\]\n]+)\]\(https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*\)")
 # A label line stands in for a heading. Three shapes: a short noun label running into its text
 # ("Status: green", "**Next steps**: merge"), at most three words and no first-person pronoun (a possessive such as "My rules:" is still a label); any
 # bold label ("**Status:** green"); and any short line that ends in a colon, which introduces a list
@@ -71,8 +73,9 @@ def fact(text: str) -> bool:
 
 
 def _body(reply: str) -> str:
-    """The reply without its "Sources:" line."""
-    return reply.split("\n\nSources: ", 1)[0]
+    """The reply without its "Sources:" line, and with each link as its words and one footnote mark, so every rule
+    reads both forms of a source the same way."""
+    return _LINK.sub(r"\1¹", reply.split("\n\nSources: ", 1)[0])
 
 
 #: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
