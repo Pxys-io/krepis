@@ -4,8 +4,8 @@ The secret scan of the model router. [agentgateway](https://agentgateway.dev) is
 
 - A request with a secret is refused with 400 and the names of the rules, never changed. If the scan can't answer, the request isn't sent.
 - `rules.toml` is what we add to Kingfisher's own rules at its default confidence, medium.
-- A rule there with the full name of a built-in one takes its place.
-- It writes one line per refusal: the caller, the size and the rules, never a word of the request.
+- It writes one line per scan refusal: the caller, the size and the rules, never a word of the request.
 - It listens on the socket that systemd hands it: `krepis-scan rules.toml`, with `Accept=no` in the socket's unit.
+- With `krepis-scan rules.toml plans.json`, it reads the plans after each successful scan on a subscription. Agentgateway’s rate limits count requests or tokens, so its `extAuthz` hook checks the subscription’s own meter here. New work waits until `opens_at` and needs a fresh entry (before `until`). Sessions stay known for an hour after each allowed request, even when `krepis-caller` is missing or empty. A full plan stops even work in progress.
 
 Each release of krepis carries it as `krepis-scan.tar.gz`, built by `build.sh`.
