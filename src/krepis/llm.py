@@ -1745,13 +1745,17 @@ class LLMClient:
             logger.error("llm trace: could not resolve trace context: %s", exc)
             return TraceContext(trace_id=os.urandom(16).hex()), new_span_id()
 
-    def _edge_headers(self) -> dict[str, str]:
-        """Which part of a program calls, in which run and trace, as the router's log keeps it.
+    def _add_edge_headers(self, kwargs: dict[str, object]) -> None:
+        """Name to the router which part of a program calls, in which run and trace, for its log.
+
+        Called before the DLP scan, so that the scan sees them.
 
         In headers and not in the body: a gateway that passes the body on as it came would send
         them to the provider, and OpenAI refuses nested ``metadata``. ``krepis-call-site`` is the
         call site and then the run. LiteLLM logs its own header, which also names the trace.
         """
+        if self.spec.provider != ROUTER_EDGE_PROVIDER:
+            return
         run_id = self._trace_run_id()
         # One word each, in the characters that the gateway takes.
         words = [re.sub(r"[^A-Za-z0-9._/#:-]+", "-", word) for word in (self.callsite_id, run_id) if word]
@@ -1763,7 +1767,11 @@ class LLMClient:
             context, span_id = trace_ctx
             fields["trace_id"] = context.trace_id
             fields["span_id"] = span_id
-        return {"krepis-call-site": " ".join(words)[:80], "x-litellm-spend-logs-metadata": json.dumps(fields)}
+        kwargs["extra_headers"] = {
+            **cast("Mapping[str, str]", kwargs.get("extra_headers") or {}),
+            "krepis-call-site": " ".join(words)[:80],
+            "x-litellm-spend-logs-metadata": json.dumps(fields),
+        }
 
     def _emit_failed_call_trace(
         self,
@@ -2175,9 +2183,6 @@ class LLMClient:
     ) -> tuple[object, Mapping[str, str]]:
         """Return the parsed completion and its transport headers."""
         headers: Mapping[str, str] = {}
-        if self.spec.provider == ROUTER_EDGE_PROVIDER:
-            asked = cast("Mapping[str, str]", kwargs.get("extra_headers") or {})
-            kwargs = {**kwargs, "extra_headers": {**asked, **self._edge_headers()}}
         # getattr_static: a mock would synthesize the attribute.
         if (
             self.spec.provider == ROUTER_EDGE_PROVIDER
@@ -2500,6 +2505,7 @@ class LLMClient:
             kwargs["extra_body"] = extra_body
         if extra:
             kwargs.update(extra)
+        self._add_edge_headers(kwargs)
         if stream:
             kwargs = self._openai_stream_kwargs(kwargs)
         # Scanned last, so that the scan sees exactly what is sent.
@@ -2832,6 +2838,7 @@ class LLMClient:
                 )
             if extra_body:
                 kw["extra_body"] = extra_body
+            self._add_edge_headers(kw)
             if stream:
                 kw = self._openai_stream_kwargs(kw)
             return msgs, kw

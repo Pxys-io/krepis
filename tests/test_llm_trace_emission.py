@@ -279,6 +279,18 @@ class TestRouterEdgeAttribution:
         assert len(headers["krepis-call-site"]) == 80
         assert all(value.isascii() and value.isprintable() for value in headers.values())
 
+    @pytest.mark.parametrize("structured", [False, True])
+    def test_a_secret_in_a_run_name_does_not_pass_the_scan_in_a_header(self, structured, monkeypatch):
+        scanned: list[dict[str, object]] = []
+        monkeypatch.setattr(LLMClient, "_dlp_scan_request", lambda self, payload, *, context="": scanned.append(payload))
+        fake = FakeOpenAI([_resp('{"a": 1}')])
+        client = _client(EDGE_SPEC, fake)
+        if structured:
+            client.structured(system="s", user_content="u", schema={"type": "object"}, schema_name="x")
+        else:
+            client.complete(system="s", user_content="u")
+        assert [payload["extra_headers"] for payload in scanned] == [fake.kwargs[0]["extra_headers"]]
+
     def test_non_edge_requests_carry_no_edge_headers(self):
         fake = FakeOpenAI([_resp("hi")])
         _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")
