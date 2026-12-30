@@ -339,18 +339,19 @@ def test_a_quiet_source_is_unknown_in_the_table_and_named_with_every_day_it_touc
 
 def test_a_source_that_has_ended_does_not_leave_every_later_day_unknown(connection, settings):
     steady(connection, "router")
-    steady(connection, "trace", end=MIDDAY)
+    steady(connection, "trace", end=START)
     router(connection, "r-1")
-    trace(connection, "before", at=START - timedelta(hours=5))
-    trace(connection, "after")
+    trace(connection, "last", at=START - timedelta(hours=1))
     rows, error = run(connection, settings)
-    assert error == "usage unknown for 2030-03-09: no complete record from trace"
+    assert error == "usage unknown for 2030-03-08, 2030-03-09: no complete record from trace"
     ended = changed(settings, trace_ends=DAY)
+    trace(connection, "late", edge="lost", provider=ROUTER_EDGE_PROVIDER)  # No router row has this call.
     rows, error = run(connection, ended)
     assert error is None
-    assert {source for day, source, *_ in rows if day == str(DAY - timedelta(days=1))} == {"ALL", "router", "trace"}
+    before = DAY - timedelta(days=1)
+    assert {source for day, source, *_ in rows if day == str(before)} == {"ALL", "router", "trace"}
     assert {source for day, source, *_ in rows if day == str(DAY)} == {"ALL", "router"}
-    assert calls(rows) == 1
+    assert (calls(rows, before), calls(rows)) == (1, 1)
     assert run(connection, ended, now=NOW + timedelta(days=2))[1] is None
 
 

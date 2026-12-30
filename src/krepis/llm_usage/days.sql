@@ -29,7 +29,9 @@ WITH closed AS (
 )
 SELECT day, day_start, day_end, due, held,
        min(day_start) OVER () - interval '24 hours' AS read_from,
-       least(max(day_end) OVER () + interval '24 hours', %(now)s::timestamptz) AS read_to
+       least(max(day_end) OVER () + interval '24 hours', %(now)s::timestamptz) AS read_to,
+       -- When the traces ended: nothing after it is read from them or expected of them.
+       coalesce((%(trace_ends)s::date + make_time(%(hour)s, 0, 0)) AT TIME ZONE %(zone)s, 'infinity') AS trace_end
 FROM closed CROSS JOIN LATERAL (
     SELECT day_start - interval '24 hours' >= %(now)s::timestamptz - %(retention)s::int * interval '24 hours' AS held) h
 CROSS JOIN LATERAL (
@@ -75,6 +77,7 @@ WITH router AS MATERIALIZED (
                       count(*) FILTER (WHERE status IS DISTINCT FROM 'failure') AS answered
                FROM router GROUP BY 1, 2) routed ON routed.trace = trace_id AND routed.span = span_id
     WHERE started_at >= (SELECT min(read_from) FROM usage_days) AND started_at < (SELECT max(read_to) FROM usage_days)
+      AND started_at < (SELECT max(trace_end) FROM usage_days)
 )
 SELECT day, source, started_at, counted, unrecorded, coalesce(nullif(model, ''), 'unknown') AS model, ok, run_id, fell_back,
        CASE WHEN reported THEN input_tokens END AS input_tokens,
@@ -99,8 +102,8 @@ WITH gaps AS MATERIALIZED (
     SELECT * FROM (
         SELECT source, at AS until, coalesce(lag(at) OVER (PARTITION BY source ORDER BY at), '-infinity') AS since
         FROM (SELECT source, started_at AS at FROM usage_calls
-              UNION ALL SELECT source, max(read_to) FROM usage_days, unnest(ARRAY['router', 'trace']) source
-              GROUP BY source) stamps) neighbours
+              UNION ALL SELECT source, least(max(read_to), CASE source WHEN 'trace' THEN max(trace_end) END)
+              FROM usage_days, unnest(ARRAY['router', 'trace']) source GROUP BY source) stamps) neighbours
     WHERE until > since + make_interval(hours => %(gap)s)
 )
 SELECT d.*, source, coalesce(seen, 0) AS seen, coalesce(elsewhere, 0) AS elsewhere,
@@ -108,8 +111,8 @@ SELECT d.*, source, coalesce(seen, 0) AS seen, coalesce(elsewhere, 0) AS elsewhe
               OR EXISTS (SELECT 1 FROM gaps WHERE gaps.source = s.source AND since < day_end AND until > day_start)
               OR (s.source = 'router' AND EXISTS (SELECT 1 FROM usage_calls c WHERE c.day = d.day AND unrecorded))
             THEN 'partial' ELSE 'complete' END AS state
-FROM usage_days d JOIN unnest(ARRAY['router', 'trace']) s (source)
-     ON source = 'router' OR day < coalesce(%(trace_ends)s::date, 'infinity')  -- From then on the router alone decides.
+FROM usage_days d
+JOIN unnest(ARRAY['router', 'trace']) s (source) ON source = 'router' OR day_start < trace_end
 LEFT JOIN (SELECT day, source, count(*) AS seen, count(*) FILTER (WHERE NOT counted) AS elsewhere
            FROM usage_calls GROUP BY day, source) c USING (day, source);
 

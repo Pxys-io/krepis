@@ -35,7 +35,8 @@ class DailySettings(StrictModel):
     trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
     trace_ends: date | None = Field(
         default=None, description="The first day without the traces, once nothing writes them any more. That day and the later "
-        "ones count the router's calls alone. The days before keep both.")
+        "ones count the router's calls alone. The days before keep both. A run computes only the newest days again, so for an "
+        "earlier date, or to take one back, run once with --since that day.")
     console_schema: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*$")] = Field(
         default="console", description="Schema of the view through which a console reads the table, under the table's name.")
     timezone: Name = Field(description="Fixed for the life of the table, like day_start_hour: a changed one is refused. "
