@@ -123,8 +123,11 @@ def test_unwritten_report_falls_back_but_five_misses_keep_the_last_copy(
                            files={"summary.json": "reports/{newest}/summary.json"})
     s3.objects[inputs.bucket, keys[1]] = b"good"
     s3.objects[inputs.bucket, keys[-1]] = b"too old"
-    assert run(settings, deployment, s3, inputs)[0] == 0
-    assert s3.reads == keys[:2]
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 0 and s3.reads == keys[:2]
+    assert line["copied_keys"] == [keys[1]]
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{inputs.check_id}/latest.json")])
+    assert envelope["findings"][0]["key"] == keys[1]
     s3.reads.clear()
     del s3.objects[inputs.bucket, keys[1]]
     status, line = run(settings, deployment, s3, inputs)

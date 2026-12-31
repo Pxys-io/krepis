@@ -206,7 +206,7 @@ class InputSettings(StrictModel):
         if not self.files and self.pages is None:
             raise ValueError("inputs needs files, pages or both")
         if self.bucket is None and any(isinstance(source, str) for source in self.files.values()):
-            raise ValueError("inputs files need a bucket")
+            raise ValueError("plain input keys need a bucket")
         if any(name.endswith(JOB_ENDINGS) for name in self.files):
             raise ValueError("inputs files may not end in .new.json or .given.json: the jobs write those")
         if self.pages is not None and self.pages.folder in self.files:

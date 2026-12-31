@@ -98,7 +98,7 @@ def opened(deployment: LiveSettings, *below: str) -> Generator[int]:
         os.close(fd)
 
 
-def dated_keys(s3: slot.ObjectStore, bucket: str, prefix: str, suffix: str) -> list[str]:
+def dated_keys(s3: slot.InputStore, bucket: str, prefix: str, suffix: str) -> list[str]:
     """List every page before choosing the five newest calendar dates."""
     request = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
     folders: set[str] = set()
@@ -123,7 +123,7 @@ def dated_keys(s3: slot.ObjectStore, bucket: str, prefix: str, suffix: str) -> l
 
 
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: InputSettings,
-        s3: slot.ObjectStore, build: BuildEnvelope, now: datetime,
+        s3: slot.InputStore, build: BuildEnvelope, now: datetime,
         fetch: Fetch = http_get) -> tuple[int, dict[str, object]]:
     """One copy run: its exit status and the structured line `main` prints."""
     event: dict[str, object] = {"event": "agent_inputs", "agent": agent, "check_id": inputs.check_id,
@@ -188,7 +188,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
     return (1 if failed else 0), {**event, "outcome": status, "published": True}
 
 
-def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
+def main(argv: list[str] | None = None, *, s3: slot.InputStore | None = None) -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
