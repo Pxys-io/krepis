@@ -7,8 +7,9 @@ pinned prompt, config and credentials. Agens claims the run id before it posts, 
 on one UTC day never posts twice; release staging refuses a calendar with two starts on one date.
 
 A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
-file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
-start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
+file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`.
+If present, `day` beside `rows` must be today's date as `YYYY-MM-DD` text in the calendar's time zone or the run fails.
+Each start compares its rows with those the job was already given today. None new: no model is
 called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows],
 "later": count}`, which its prompt tells it to read. A start is given NEW_ROWS at most, in the file's order; the next
 start brings those that wait. Each such start has a run id of its own, and its rows are new again until a run with
@@ -231,7 +232,10 @@ class Rows:
         given: list[str] = []
         history = True
         with opened(deployment) as folder:
-            rows = cast(list[dict[str, object]], listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)[1])
+            document, entries = listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)
+            if document.get("day", day) != day:
+                raise ValueError("rows must be for today")
+            rows = cast(list[dict[str, object]], entries)
             try:
                 last, keys = listed(agent_folder.read(folder, f"{job}.given.json", MAX_BYTES), "keys", str)
                 given = cast(list[str], keys) if last.get("day") == day else []
