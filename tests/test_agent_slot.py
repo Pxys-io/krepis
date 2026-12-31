@@ -290,6 +290,15 @@ def test_a_link_hides_no_words_from_the_other_checks(reply, kind, check):
     assert reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=2)["failed"] == [check]
 
 
+@pytest.mark.parametrize(("reply", "kind", "failed"), [
+    ("I don\u2019t know the total.", "data", []),
+    ("I\u2019ve merged it.", "talk", ["no_action_claims"]),
+])
+def test_a_typographic_apostrophe_hides_no_words_from_the_checks(reply, kind, failed):
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,))["failed"] == failed
+
+
 def test_an_unrouted_command_still_blocks_promotion():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
