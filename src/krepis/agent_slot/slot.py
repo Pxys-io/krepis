@@ -626,9 +626,13 @@ class ObjectStore(Protocol):
                    IfNoneMatch: str = ...) -> object: ...
 
 
-def s3_client(region: str) -> ObjectStore:  # pragma: no cover - live
+class InputStore(ObjectStore, Protocol):
+    def list_objects_v2(self, **kwargs: str) -> Mapping[str, object]: ...
+
+
+def s3_client(region: str) -> InputStore:  # pragma: no cover - live
     import boto3  # pyright: ignore[reportMissingTypeStubs]
-    return cast(ObjectStore, boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+    return cast(InputStore, boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]
 
 
 def check_id(agent: str) -> str:

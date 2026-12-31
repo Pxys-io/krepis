@@ -1,6 +1,7 @@
 """Typed inputs for rendering and running an agent-slot deployment."""
 from __future__ import annotations
 
+import re
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, cast
 
@@ -175,14 +176,25 @@ class PageSource(StrictModel):
     folder: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
 
 
+#: A single {newest} folder may precede the file or any of its parent folders.
+NEWEST = "{newest}/"
+KEY_PART = r"[A-Za-z0-9_.-]+"
+InputKey = Annotated[str, StringConstraints(
+    pattern=rf"^(?:{KEY_PART}/)*(?:{re.escape(NEWEST)})?{KEY_PART}(?:/{KEY_PART})*$")]
+
+
+class InputSource(StrictModel):
+    bucket: S3BucketName
+    key: InputKey
+
+
 class InputSettings(StrictModel):
     """Records the agent judges from, copied by the host into `<state folder>/inputs/` every `every_minutes`
     (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
 
     bucket: S3BucketName | None = None
-    #: File name in the inputs folder -> S3 key.
-    files: dict[Annotated[str, StringConstraints(pattern=INPUT_NAME)],
-                Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
+    #: File name in the inputs folder -> key in the shared bucket or a source with its own bucket.
+    files: dict[Annotated[str, StringConstraints(pattern=INPUT_NAME)], InputKey | InputSource] = Field(
         default_factory=dict)
     pages: PageSource | None = None
     check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
@@ -193,8 +205,8 @@ class InputSettings(StrictModel):
     def _copies_something(self) -> InputSettings:
         if not self.files and self.pages is None:
             raise ValueError("inputs needs files, pages or both")
-        if self.files and self.bucket is None:
-            raise ValueError("inputs files need a bucket")
+        if self.bucket is None and any(isinstance(source, str) for source in self.files.values()):
+            raise ValueError("plain input keys need a bucket")
         if any(name.endswith(JOB_ENDINGS) for name in self.files):
             raise ValueError("inputs files may not end in .new.json or .given.json: the jobs write those")
         if self.pages is not None and self.pages.folder in self.files:
