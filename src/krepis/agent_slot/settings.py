@@ -11,8 +11,8 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt,
 from krepis.strict_config import yaml_document
 
 from .agent_folder import INPUT_NAME, JOB_ENDINGS
-from .context import (AGENT, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules, wiki_files,
-                      with_defaults)
+from .context import (AGENT, DEFAULT_AGAIN, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules,
+                      wiki_files, with_defaults)
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 SERVICE_NAME = r"^[A-Za-z0-9@._-]+\.service$"
@@ -455,6 +455,7 @@ class AgentLiveJob(StrictModel):
     prompt: str
     calendar: str
     rows: str | None = None
+    again: str = DEFAULT_AGAIN
 
 
 class AgentLiveWiki(StrictModel):
