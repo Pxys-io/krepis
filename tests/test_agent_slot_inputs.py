@@ -115,6 +115,44 @@ def test_newest_report_on_the_second_page_is_copied_and_named(
     assert envelope["findings"][0]["key"] == newest
 
 
+def test_newest_daily_file_on_the_second_page_is_copied_and_named(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    class Books(Reports):
+        def list_objects_v2(self, *, Bucket: str, Prefix: str, Delimiter: str,
+                            ContinuationToken: str | None = None) -> dict[str, object]:
+            assert (Bucket, Prefix, Delimiter) == ("other-records", "books/", "/")
+            if ContinuationToken is None:
+                return {"Contents": [{"Key": listed[0]}], "IsTruncated": True, "NextContinuationToken": "more"}
+            assert ContinuationToken == "more"
+            return {"Contents": [{"Key": key} for key in listed[1:]], "IsTruncated": False}
+
+    inputs = InputSettings(bucket="other-records", check_id=REPORT.check_id, label=REPORT.label,
+                           files={"day.json": "books/{newest}.json"})
+    s3 = Books()
+    newest = "books/2025-01-03.json"
+    listed = ["books/2025-01-02.json", newest, "books/2025-02-30.json", "books/latest.json"]
+    for key in listed:
+        s3.objects[inputs.bucket, key] = key.encode()
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 0 and line["copied_keys"] == s3.reads == [newest]
+    copy = Path(deployment.state).parent / "inputs/day.json"
+    assert copy.read_bytes() == newest.encode()
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{inputs.check_id}/latest.json")])
+    assert envelope["findings"][0]["key"] == newest
+
+    # A file that disappeared after listing must not be replaced by an older day.
+    del s3.objects[inputs.bucket, newest]
+    s3.reads.clear()
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 1 and s3.reads == [newest]
+    assert line["failed"] == [{"key": "books/{newest}.json", "reason": "read_failed", "error_code": "NoSuchKey"}]
+
+    del listed[:2]
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 1 and line["failed"] == [{"key": "books/{newest}.json", "reason": "no_dated_record"}]
+    assert copy.read_bytes() == newest.encode()
+
+
 def test_unwritten_report_falls_back_but_five_misses_keep_the_last_copy(
         settings: Settings, deployment: live.LiveSettings) -> None:
     s3 = Reports(6)
@@ -178,7 +216,8 @@ def test_access_denied_on_newest_report_never_reads_an_older_one(
                                "error_code": "AccessDenied"}]
 
 
-@pytest.mark.parametrize("key", ["{latest}/a", "{newest}/{newest}/a", "x{newest}/a", "a/{newest}", "a}"])
+@pytest.mark.parametrize("key", ["{latest}/a", "{newest}/{newest}/a", "x{newest}/a", "a/{newest}", "a}",
+                                 "x{newest}.json", "{newest}.csv", "{newest}/{newest}.json"])
 def test_bad_placeholders_are_never_treated_as_literal_keys(key: str) -> None:
     for source in (key, {"bucket": "other-records", "key": key}):
         with pytest.raises(ValueError):
