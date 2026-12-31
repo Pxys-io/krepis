@@ -2290,13 +2290,48 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                                     cadence_minutes=60, line={"outcome": "ok"}, now=now)
 
 
-def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
-                                                      deployment: live.LiveSettings,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def _lead_config(tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> Path:
     doc = cast("dict[str, dict[str, dict[str, object]]]", config_document(settings, deployment, agent=AGENT))
     doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
     config = tmp_path / "lead-config.json"
     config.write_text(json.dumps(doc))
+    return config
+
+
+def test_a_lead_check_skips_only_during_a_swap_when_the_container_is_down(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    def missing(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        assert argv[1:3] == ["container", "inspect"]
+        return subprocess.CompletedProcess(argv, 125, "", "no such container")
+
+    monkeypatch.setattr(slot, "run_command", missing)
+    monkeypatch.setattr(publish_agens_health, "load_builder", lambda: _envelope)
+    config = _lead_config(tmp_path, settings, deployment)
+    store = _Puts()
+    root = Path(deployment.root)
+
+    def check() -> tuple[int, str, str]:
+        status = lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store)
+        line = json.loads(capsys.readouterr().out)
+        return status, line["outcome"], line["reason"]
+
+    with swap.leads_lock(root, shared=False):
+        assert check() == (0, "skipped", "swap_in_progress")
+    swap.atomic_json(root / "pointer.json", {"pending": True})
+    assert check() == (0, "skipped", "swap_in_progress")
+    assert not store.bodies
+    swap.atomic_json(root / "pointer.json", {"pending": False})
+    assert check() == (1, "error", "container_not_running")
+    assert store.bodies
+    (root / "pointer.json").write_text("not json")
+    assert check() == (1, "error", "container_not_running")
+
+
+def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
+                                                      deployment: live.LiveSettings,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _lead_config(tmp_path, settings, deployment)
     failed: dict[str, object] = {"event": "agent_lead", "outcome": "error", "reason": "lead_tracks_unread"}
 
     def failing(**_: object) -> tuple[int, dict[str, object]]:

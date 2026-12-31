@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import lead_run, network, secret_files
+from . import lead_run, network, secret_files, swap
 from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
@@ -159,6 +159,10 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     else:
         live = live_container(settings, deployment, command)
         if live is None:
+            if op == "check":
+                with swap.in_progress(Path(deployment.root)) as swapping:
+                    if swapping:
+                        return 0, {**event, "outcome": "skipped", "reason": "swap_in_progress"}
             return failed("container_not_running")
         image, command_line, mounts_seen = live
         sources = {destination: source for destination, (source, _) in mounts_seen.items()}
