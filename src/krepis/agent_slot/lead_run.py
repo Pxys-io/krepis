@@ -107,16 +107,8 @@ def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path) -> t
     """Claim each start or approved write once and start its run unit: the ids started, and why any was not. Nothing is claimed
     while a swap of the agent's live container holds `swap.leads_lock` under `swap_root`, or its transaction is pending:
     its start files wait for the next check, so no run starts in a container about to restart."""
-    with swap.leads_lock(swap_root, shared=True) as held:
-        if not held:
-            return [], []
-        # A swap killed during its health watch leaves its transaction pending until `recover` rolls it back, which
-        # restarts the container: no run starts before that. An unreadable pointer is the same unknown.
-        try:
-            pending = swap.read_pointer(swap_root).get("pending")
-        except swap.Refused:
-            pending = True
-        if pending:
+    with swap.in_progress(swap_root) as swapping:
+        if swapping is not False:
             return [], []
         return _dispatch(folder, agent, command)
 
