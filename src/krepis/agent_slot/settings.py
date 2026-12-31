@@ -176,11 +176,11 @@ class PageSource(StrictModel):
     folder: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
 
 
-#: A single {newest} folder may precede the file or any of its parent folders.
-NEWEST = "{newest}/"
+#: A single {newest} names a dated folder or the stem of a dated JSON file.
+NEWEST = "{newest}"
 KEY_PART = r"[A-Za-z0-9_.-]+"
 InputKey = Annotated[str, StringConstraints(
-    pattern=rf"^(?:{KEY_PART}/)*(?:{re.escape(NEWEST)})?{KEY_PART}(?:/{KEY_PART})*$")]
+    pattern=rf"^(?:{KEY_PART}/)*(?:{KEY_PART}|{re.escape(NEWEST)}(?:\.json|(?:/{KEY_PART})+))$")]
 
 
 class InputSource(StrictModel):

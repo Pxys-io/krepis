@@ -99,27 +99,32 @@ def opened(deployment: LiveSettings, *below: str) -> Generator[int]:
 
 
 def dated_keys(s3: slot.InputStore, bucket: str, prefix: str, suffix: str) -> list[str]:
-    """List every page before choosing the five newest calendar dates."""
+    """List every page before choosing the newest file or up to five dated folders."""
     request = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
-    folders: set[str] = set()
+    if suffix.startswith("/"):
+        collection, field, ending, limit = "CommonPrefixes", "Prefix", "/", 5
+    else:
+        collection, field, ending, limit = "Contents", "Key", suffix, 1
+    dates: set[str] = set()
     while True:
         page = s3.list_objects_v2(**request)
-        for item in cast(list[dict[str, str]], page.get("CommonPrefixes", [])):
-            folder = item["Prefix"]
-            if not folder.startswith(prefix) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/", folder[len(prefix):]):
+        for item in cast(list[dict[str, str]], page.get(collection, [])):
+            key = item[field]
+            if not key.startswith(prefix) or not key.endswith(ending):
                 continue
+            day = key[len(prefix):-len(ending)]
             try:
-                date.fromisoformat(folder[len(prefix):-1])
+                if date.fromisoformat(day).isoformat() == day:
+                    dates.add(day)
             except ValueError:
                 continue
-            folders.add(folder)
         if page["IsTruncated"] is False:
             break
         token = page["NextContinuationToken"]
         if not isinstance(token, str) or not token or token == request.get("ContinuationToken"):
             raise ValueError("invalid S3 continuation token")
         request["ContinuationToken"] = token
-    return [folder + suffix for folder in sorted(folders, reverse=True)[:5]]
+    return [prefix + day + suffix for day in sorted(dates, reverse=True)[:limit]]
 
 
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: InputSettings,
@@ -142,7 +147,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
                 try:
                     response = s3.get_object(Bucket=bucket, Key=candidate)
                 except Exception as error:
-                    if dated and error_code(error) == "NoSuchKey":
+                    if dated and suffix.startswith("/") and error_code(error) == "NoSuchKey":
                         continue
                     raise
                 key = candidate
