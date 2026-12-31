@@ -1573,8 +1573,9 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
         def put_object(self, **kwargs):
             pass
 
-    def run(now, *items):
-        (inputs / "stuck.json").write_text(json.dumps({"rows": [{"kind": "review", "item": item} for item in items]}))
+    def run(now, *items, **fields):
+        rows = [{"kind": "review", "item": item} for item in items]
+        (inputs / "stuck.json").write_text(json.dumps({"rows": rows, **fields}))
         asked.clear()
         status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
                                s3=Store(), build=lambda **kwargs: statuses.append(kwargs["status"]) or {}, now=now)
@@ -1582,6 +1583,10 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
 
     morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
     assert run(morning) == (0, None, [])
+    assert run(morning + timedelta(hours=12), day="2026-12-24") == (0, None, [])
+    for day in ("2026-12-23", 5, None):
+        assert run(morning, day=day) == (1, "rows_failed", [])
+    assert not (inputs / "sweep.given.json").exists()
     # A run that failed, or whose end is unknown, was not given its rows: they come again.
     code = 3
     assert run(morning, "a") == (1, "job_failed", [(["a"], [])])
