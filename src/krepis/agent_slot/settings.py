@@ -344,6 +344,11 @@ class LiveSettings(StrictModel):
     inputs: InputSettings | None = None
     wiki: WikiSettings | None = None
 
+    @property
+    def approved_units(self) -> tuple[str, ...]:
+        """The operator's service list for checking and staging this agent's release."""
+        return tuple(self.leads.units) if self.leads else ()
+
 
 def deployment_document(path: Path) -> dict[str, object]:
     """The deployment file, with `live_defaults` (what every agent's `live` block shares) merged into each block."""

@@ -382,9 +382,10 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
 
 def pin_units(config: dict[str, object], units: tuple[str, ...]) -> dict[str, object]:
     """Pin the host's list before hashing so changing only the list also changes the release."""
-    if config.get("approvals") is None and not units:
+    value = config.get("approvals")
+    if value is None and not units:
         return config
-    approvals = mapping(config.get("approvals", {}), "approvals")
+    approvals = {} if value is None else mapping(value, "approvals")
     if "units" in approvals:
         raise ValueError("approvals.units comes only from live leads.units")
     return {**config, "approvals": {**approvals, "units": list(units)}}

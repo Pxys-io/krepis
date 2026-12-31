@@ -275,12 +275,15 @@ def test_only_the_operators_units_reach_the_release(
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config)])
     assert "approvals.units" in capsys.readouterr().err
+    (folder / "agens.json").write_text(json.dumps({**own, "approvals": None}))
+    assert main(["config", "check", "--config", str(config)]) == 0
     release = image.read_release(config, agent)
     before = context.stage(repo, sha, agent, tmp_path / "before", settings.layout, role=release.role,
                            digest=release.pin.digest)
     after = context.stage(repo, sha, agent, tmp_path / "after", settings.layout, role=release.role,
                           digest=release.pin.digest, units=release.units)
     assert before != after
+    assert context.pin_units({"approvals": None}, release.units) == {"approvals": {"units": units}}
     assert json.loads((tmp_path / "after/config.json").read_text())["approvals"]["units"] == units
     assert context.pin_units({"approvals": {"repos": []}}, ())["approvals"] == {"repos": [], "units": []}
 

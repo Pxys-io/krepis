@@ -73,7 +73,7 @@ def read_release(config: Path, agent: str) -> Release:
         path = config.resolve(strict=True)
         runtime = Runtime.read(path)
         live = runtime.live.get(agent)
-        units = tuple(live.leads.units) if live and live.leads else ()
+        units = live.approved_units if live else ()
         return Release(id=path.parent.parent.name, pin=runtime.image, role=(path.parent / agent / ROLE_BRIEF).read_bytes(),
                        directory=path.parent, units=units)
     except (OSError, ValueError, yaml.YAMLError) as error:

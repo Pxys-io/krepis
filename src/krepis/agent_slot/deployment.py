@@ -171,7 +171,7 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue
         try:
-            _ = pin_units(own, tuple(agent.leads.units) if agent.leads else ())
+            _ = pin_units(own, agent.approved_units)
         except ValueError as error:
             refusals.append(f"{name}: {error}")
         for key, expected in (("state_path", agent.state), ("health_path", agent.health_path)):

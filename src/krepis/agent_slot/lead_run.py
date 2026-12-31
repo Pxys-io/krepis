@@ -203,7 +203,7 @@ def _start_service(command: Runner, service: str) -> str:
         deadline = time.monotonic() + UNIT_WAIT_S
         remaining = float(UNIT_WAIT_S)
         while remaining > 0:
-            # A queued start can still show the previous invocation's inactive/success.
+            # A queued start can still show the previous invocation's state and result.
             shown = command(["systemctl", "show", "--property=ActiveState,Result,Job", "--", service],
                             timeout=remaining)
             if shown.returncode:
@@ -214,13 +214,14 @@ def _start_service(command: Runner, service: str) -> str:
             job = fields.get("Job", "0")
             if len(fields) != len(lines) or not state or not result or not re.fullmatch(r"[0-9]+", job):
                 raise Refused("unit_unread")
-            if state == "failed" or result != "success":
-                raise Refused("unit_failed")
-            if state == "active":
+            if state in ("active", "reloading"):
                 return "running"
-            if state == "inactive" and job == "0":
-                return "finished"
-            if state not in ("activating", "inactive"):
+            if state in ("inactive", "failed"):
+                if job == "0":
+                    if state == "failed" or result != "success":
+                        raise Refused("unit_failed")
+                    return "finished"
+            elif state not in ("activating", "deactivating"):
                 raise Refused("unit_unread")
             remaining = deadline - time.monotonic()
             if remaining > 0:

@@ -851,8 +851,13 @@ def test_a_failed_systemctl_command_never_reports_success(folder, step, reason, 
     assert "private" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("state", ["active", "activating"])
-def test_a_queued_start_does_not_report_the_previous_success(folder, monkeypatch, state):
+@pytest.mark.parametrize("previous, old_result, state, result", [
+    ("inactive", "success", "activating", "success"),
+    ("failed", "exit-code", "active", "success"),
+    ("deactivating", "success", "reloading", "success"),
+    ("inactive", "exit-code", "active", "exit-code"),
+])
+def test_a_queued_start_does_not_report_the_previous_result(folder, monkeypatch, previous, old_result, state, result):
     _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
     sleeps = []
     monkeypatch.setattr(lead_run, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
@@ -861,11 +866,11 @@ def test_a_queued_start_does_not_report_the_previous_success(folder, monkeypatch
         if argv[1] == "start":
             return done(argv)
         if not sleeps:
-            return done(argv, "ActiveState=inactive\nResult=success\nJob=123")
-        return done(argv, f"ActiveState={state}\nResult=success")
+            return done(argv, f"ActiveState={previous}\nResult={old_result}\nJob=123")
+        return done(argv, f"ActiveState={state}\nResult={result}")
 
     assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([PROPOSAL], [])
-    assert sum(sleeps) == (1 if state == "active" else 20)
+    assert sum(sleeps) == (20 if state == "activating" else 1)
     assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
         "proposal": PROPOSAL, "outcome": "done", "state": "running"}
 
